@@ -43,8 +43,13 @@ pub struct Sel {
 }
 
 impl Sel {
+    /// The selectors, parsed once per run.
+    #[expect(
+        clippy::expect_used,
+        reason = "the selectors are literals and always parse"
+    )]
     pub fn new() -> Self {
-        let p = |s: &str| Selector::parse(s).unwrap();
+        let p = |s: &str| Selector::parse(s).expect("literal selector");
         Sel {
             def: p(r#"[d\:def="1"]"#),
             forms: p(".infg"),
