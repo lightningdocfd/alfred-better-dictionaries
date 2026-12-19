@@ -23,9 +23,15 @@ const DAMAGED: (&str, &str) = (
     "It is being rebuilt: run lookup again in a moment",
 );
 
-/// True if the dictionary has a readable index of the current format.
+/// True if the dictionary has a readable index of the current format that matches its pack.
 pub fn index_ok(data: &DataDir, id: &str) -> bool {
-    Index::open(data.index(id)).is_ok()
+    let Ok(ix) = Index::open(data.index(id)) else {
+        return false;
+    };
+    match ix.pack_len() {
+        None => true,
+        Some(want) => std::fs::metadata(data.pack(id)).is_ok_and(|m| m.len() == want),
+    }
 }
 
 /// A dictionary with its opened index.
@@ -357,6 +363,27 @@ mod tests {
     }
 
     const HELLO: &[u8] = br#"<d:entry d:title="word">hello</d:entry>"#;
+
+    #[test]
+    fn index_ok_checks_the_recorded_pack_length() {
+        let data = temp();
+        std::fs::create_dir_all(data.dict_dir("d")).unwrap();
+        std::fs::write(data.pack("d"), [0u8; 30]).unwrap();
+        let build = |pack_len: Option<u64>| {
+            let mut b = Builder::new();
+            if let Some(l) = pack_len {
+                b.set_pack_len(l);
+            }
+            b.finish(data.index("d")).unwrap();
+        };
+        build(Some(30));
+        assert!(index_ok(&data, "d"));
+        build(Some(31));
+        assert!(!index_ok(&data, "d"));
+        // an index that records no pack length is still accepted
+        build(None);
+        assert!(index_ok(&data, "d"));
+    }
 
     #[test]
     fn every_result_offers_the_text_view_on_option() {

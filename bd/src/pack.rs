@@ -175,6 +175,7 @@ pub fn pack_and_index(
     sync(pack.into_inner().map_err(|e| e.into_error())?)?;
 
     ui::notify(data, "Writing the search index", "almost done…");
+    builder.set_pack_len(offset);
     builder.finish(&index_new)?;
     std::fs::rename(&pack_tmp, &pack_path)?;
     std::fs::rename(&index_new, &index_path)?;
@@ -222,6 +223,7 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
         let last_word = chunk.last().map_or("", |c| c.2.word.as_str());
         prog.update(pos, buf.len(), last_word);
     }
+    builder.set_pack_len(u64::try_from(buf.len())?);
     let n = builder.len();
     builder.finish(data.index(id))?;
     prog.done();
@@ -330,6 +332,25 @@ mod tests {
         assert_eq!(reindex_from_pack(&data, "dict").unwrap(), 12);
         assert_eq!(doc_names(&data), before);
         assert_pack_matches_index(&data, "dict");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn import_and_reindex_record_the_pack_length() {
+        let data = tmp_data("packlen");
+        pack_and_index(&data, "dict", colliding_words()).unwrap();
+        let want = std::fs::metadata(data.pack("dict")).unwrap().len();
+        let recorded = |data: &DataDir| index::Index::open(data.index("dict")).unwrap().pack_len();
+        assert_eq!(recorded(&data), Some(want));
+        assert!(crate::lookup::index_ok(&data, "dict"));
+        // an index from an older pack no longer matches
+        pack_and_index(&data, "dict", words_set("z", 5)).unwrap();
+        let newer = std::fs::metadata(data.pack("dict")).unwrap().len();
+        assert_ne!(newer, want);
+        assert_eq!(recorded(&data), Some(newer));
+        std::fs::remove_file(data.index("dict")).unwrap();
+        reindex_from_pack(&data, "dict").unwrap();
+        assert_eq!(recorded(&data), Some(newer));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
