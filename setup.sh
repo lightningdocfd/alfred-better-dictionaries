@@ -1,11 +1,15 @@
 #!/bin/bash
-
-# Make a copy of the original 'factory-version' workflow
-if [ ! -f info.plist.orig ]; then
-  cp info.plist info.plist.orig
-fi
+cd "$(dirname "$0")" || exit 1
 
 set -uo pipefail
+
+# Keep a copy of the original 'factory-version' workflow; concurrent first runs
+# copy to a private temp name and `mv -n` it into place, so the first one wins.
+if [ ! -f info.plist.orig ]; then
+  tmp=$(mktemp "info.plist.orig.XXXXXX") && cp info.plist "$tmp" \
+    && mv -n "$tmp" info.plist.orig
+  [ -z "${tmp:-}" ] || rm -f "$tmp"
+fi
 
 chmod +x ./bd
 
