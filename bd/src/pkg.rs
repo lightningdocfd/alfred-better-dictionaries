@@ -387,6 +387,13 @@ pub fn upgrade(
     if !dest.join(PLIST).exists() {
         bail!("{} has no {PLIST}", dest.display());
     }
+    // copying a file onto itself truncates it, so a workflow folder that is the checkout is refused
+    if dest.canonicalize()? == repo.canonicalize()? {
+        bail!(
+            "{} is the repository itself; point upgrade at the installed workflow folder",
+            dest.display()
+        );
+    }
     let new = Value::from_file(repo.join(PLIST))?;
     let ver = new
         .as_dictionary()
@@ -663,6 +670,21 @@ mod tests {
         assert!(!dest.join("AlfredExtraPane.app.new").exists());
         assert!(!dest.join("AlfredExtraPane.app.old").exists());
         assert!(dest.join("bd").exists());
+    }
+
+    #[test]
+    fn upgrading_the_checkout_onto_itself_is_refused_and_truncates_nothing() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let link = t.0.join("installed-link");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        let before = std::fs::read_to_string(repo.join("lookup.sh")).unwrap();
+        assert!(upgrade(&repo, Some(&link), |_| Ok(())).is_err());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lookup.sh")).unwrap(),
+            before
+        );
+        assert!(!before.is_empty());
     }
 
     #[test]

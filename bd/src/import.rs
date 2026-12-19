@@ -1,6 +1,6 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{register_dict, DataDir};
+use crate::store::{lock_exclusive, register_dict, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -27,6 +27,8 @@ pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects)
     // and the next import finds the keyword missing and adds it.
     let added = register_dict(data, &name, &id)?;
     if objects == Objects::Create {
+        // two imports at once must not both load, edit and save the same plist
+        let _wf_lock = lock_exclusive(&data.file("workflow.lock"))?;
         let plist = wf_dir.join("info.plist");
         if !Graph::load(&plist)?.has_search_for(&id) {
             create_workflow_objects(&plist, &name, &id)?;

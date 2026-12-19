@@ -6,7 +6,7 @@ use crate::jobs::{self, Banners};
 use crate::query::{self, Hit};
 use crate::retry::{next_attempts, setup_window_secs, MIGRATE_RETRY_SECS};
 use crate::scope::{parse_scope, search_order};
-use crate::store::{imported_dicts, modified_within, DataDir, DictRef, Job};
+use crate::store::{check_writable, imported_dicts, modified_within, DataDir, DictRef, Job};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -25,13 +25,17 @@ const DAMAGED: (&str, &str) = (
 
 /// True if the dictionary has a readable index of the current format that matches its pack.
 pub fn index_ok(data: &DataDir, id: &str) -> bool {
-    let Ok(ix) = Index::open(data.index(id)) else {
-        return false;
-    };
-    match ix.pack_len() {
+    open_paired(data, id).is_some()
+}
+
+/// The dictionary's index, if it opens and matches the pack it was built from.
+fn open_paired(data: &DataDir, id: &str) -> Option<Index> {
+    let ix = Index::open(data.index(id)).ok()?;
+    let paired = match ix.pack_len() {
         None => true,
         Some(want) => std::fs::metadata(data.pack(id)).is_ok_and(|m| m.len() == want),
-    }
+    };
+    paired.then_some(ix)
 }
 
 /// A dictionary with its opened index.
@@ -178,6 +182,12 @@ pub fn lookup(data: &DataDir, wf_dir: &Path, query: &str) -> Result<Value> {
 }
 
 fn lookup_with(data: &DataDir, wf_dir: &Path, query: &str, spawn: Spawn<'_>) -> Result<Value> {
+    if let Err(e) = check_writable(data) {
+        return Ok(message(
+            "The workflow data folder is not writable",
+            &format!("{e:#}"),
+        ));
+    }
     let dicts = imported_dicts(data);
     if let Some(waiting) = first_run(data, &dicts, spawn) {
         return Ok(waiting);
@@ -268,15 +278,15 @@ fn open_indexes(data: &DataDir, dicts: &[DictRef]) -> (Vec<Opened>, Vec<DictRef>
     let mut opened = vec![];
     let mut broken = vec![];
     for d in dicts {
-        match Index::open(data.index(&d.id)) {
-            Ok(index) => opened.push(Opened {
+        match open_paired(data, &d.id) {
+            Some(index) => opened.push(Opened {
                 dict: d.clone(),
                 index,
             }),
-            Err(_) if data.pack(&d.id).exists() || data.legacy_html(&d.id).is_dir() => {
+            None if data.pack(&d.id).exists() || data.legacy_html(&d.id).is_dir() => {
                 broken.push(d.clone());
             }
-            Err(_) => {}
+            None => {}
         }
     }
     (opened, broken)
@@ -587,6 +597,32 @@ mod tests {
         assert!(t[1].starts_with("Upgrading your dictionaries"));
         assert_eq!(*started.borrow(), [Job::Migrate]);
         std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_index_that_no_longer_matches_its_pack_is_rebuilt() {
+        let data = data_with_good_dict();
+        let mut pack = std::fs::read(data.pack("good")).unwrap();
+        pack.push(0);
+        std::fs::write(data.pack("good"), pack).unwrap();
+        assert!(!index_ok(&data, "good"));
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        assert!(titles(&v)[0].starts_with("Upgrading"));
+        assert_eq!(*started.borrow(), [Job::Migrate]);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_unwritable_data_folder_is_reported_not_papered_over() {
+        let data = data_with_good_dict();
+        std::fs::remove_dir_all(data.path()).unwrap();
+        std::fs::write(data.path(), "a file where the folder should be").unwrap();
+        let spawn = |_: &DataDir, _: Job, _: Banners| {};
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        assert!(titles(&v)[0].contains("not writable"));
+        std::fs::remove_file(data.path()).unwrap();
     }
 
     #[test]

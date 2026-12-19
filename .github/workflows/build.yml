@@ -30,6 +30,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
+      - name: Versions agree (Cargo.toml and info.plist)
+        run: |
+          set -euo pipefail
+          cargo_v=$(sed -n 's/^version = "\(.*\)"/\1/p' bd/Cargo.toml | head -1)
+          plist_v=$(python3 -c 'import plistlib;print(plistlib.load(open("info.plist","rb"))["version"])')
+          test "$cargo_v" = "$plist_v" || { echo "::error::bd/Cargo.toml is $cargo_v but info.plist is $plist_v"; exit 1; }
       - name: Format
         working-directory: bd
         run: cargo fmt --check
@@ -138,7 +144,7 @@ jobs:
         with:
           name: workflow
           path: dist
-      - name: Publish release (never overwrites an existing one)
+      - name: Publish release (skips, never overwrites, if the version exists)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -148,7 +154,7 @@ jobs:
           test -n "$VERSION"
           if gh release view "$VERSION" >/dev/null 2>&1 \
             || gh api "repos/$GH_REPO/git/ref/tags/$VERSION" >/dev/null 2>&1; then
-            echo "::error::Release or tag $VERSION already exists; bump the version in bd/Cargo.toml and info.plist."
-            exit 1
+            echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
+            exit 0
           fi
           gh release create "$VERSION" dist/*.alfredworkflow --title "$VERSION" --target "$GITHUB_SHA"

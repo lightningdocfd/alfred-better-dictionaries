@@ -127,6 +127,14 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<File>> {
     }
 }
 
+const PROBE_GRACE_TRIES: u32 = 20;
+const PROBE_GRACE_STEP: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Fail with the underlying error if the data folder cannot hold lock files.
+pub fn check_writable(data: &DataDir) -> Result<()> {
+    open_lock_file(&Job::Setup.lock_path(data)).map(drop)
+}
+
 /// A background job (`setup`, `migrate`) that holds its lock file for as long as it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
@@ -155,13 +163,21 @@ impl Job {
 
     /// True while some process holds the job's lock.
     pub fn is_running(self, data: &DataDir) -> bool {
-        // an unreadable lock file counts as running: starting a second job is the worse mistake
-        try_lock_exclusive(&self.lock_path(data)).map_or(true, |held| held.is_none())
+        // an unopenable lock file is reported by `check_writable`, not mistaken for a running job
+        try_lock_exclusive(&self.lock_path(data)).is_ok_and(|held| held.is_none())
     }
 
-    /// Take the job's lock, or `None` when the job is already running.
+    /// Take the job's lock, or `None` when the job is already running. Waits a moment first:
+    /// a lookup probing the lock (`is_running`) holds it for an instant and must not make a
+    /// starting job give up.
     pub fn acquire(self, data: &DataDir) -> Result<Option<File>> {
-        try_lock_exclusive(&self.lock_path(data))
+        for _ in 0..PROBE_GRACE_TRIES {
+            if let Some(held) = try_lock_exclusive(&self.lock_path(data))? {
+                return Ok(Some(held));
+            }
+            std::thread::sleep(PROBE_GRACE_STEP);
+        }
+        Ok(None)
     }
 }
 
