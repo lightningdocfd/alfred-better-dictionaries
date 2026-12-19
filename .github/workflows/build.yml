@@ -1,23 +1,57 @@
-name: Build and Release
+name: CI
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
-    name: Test (Linux)
+  lint:
+    name: Lint (fmt, clippy)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bd
+      - name: Format
+        working-directory: bd
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: bd
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
       - name: Unit tests
@@ -27,22 +61,39 @@ jobs:
   deny:
     name: Dependency audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: bd/Cargo.toml
           arguments: --locked
 
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck *.sh
+        run: shellcheck ./*.sh
+
   build:
     name: Build workflow (Apple silicon)
-    needs: test
+    needs: [lint, test, deny, shellcheck]
     runs-on: macos-latest
-    permissions:
-      contents: write
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
       - name: Build
@@ -51,26 +102,53 @@ jobs:
         run: |
           set -euo pipefail
           WF=$(ls ./*.alfredworkflow)
-          rm -rf /tmp/wf && mkdir /tmp/wf && unzip -q "$WF" -d /tmp/wf
-          file /tmp/wf/bd | grep -q arm64
-          /tmp/wf/bd version
-          plutil -lint /tmp/wf/info.plist
-          test -d /tmp/wf/AlfredExtraPane.app
-          for f in lookup.sh search.sh sayipa.sh setup.sh; do bash -n /tmp/wf/$f; done
+          T=$(mktemp -d)
+          unzip -q "$WF" -d "$T/wf"
+          [[ "$(file "$T/wf/bd")" == *arm64* ]]
+          "$T/wf/bd" version
+          plutil -lint "$T/wf/info.plist"
+          test -d "$T/wf/AlfredExtraPane.app"
+          for f in lookup.sh search.sh sayipa.sh setup.sh; do bash -n "$T/wf/$f"; done
           # no Python/uv left in the package
-          ! ls /tmp/wf | grep -E 'uv|pyapp|\.py$'
+          if [ -n "$(find "$T/wf" -maxdepth 1 \( -name '*uv*' -o -name '*pyapp*' -o -name '*.py' \) -print -quit)" ]; then
+            echo "Python/uv leftovers in package"; exit 1
+          fi
           # empty-data lookup prints valid Alfred JSON
-          mkdir -p /tmp/wfdata
-          alfred_workflow_data=/tmp/wfdata BD_WORKFLOW_DIR=/tmp/wf /tmp/wf/bd lookup "" | plutil -extract items.0 json -o - -
-      - uses: actions/upload-artifact@v4
+          mkdir -p "$T/wfdata"
+          alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" lookup "" | plutil -extract items.0 json -o - -
+      - name: Read version
+        id: version
+        run: echo "version=$(plutil -extract version raw -o - info.plist)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: workflow
           path: "*.alfredworkflow"
-      - name: Release
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: build
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workflow
+          path: dist
+      - name: Publish release (never overwrites an existing one)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          V=$(plutil -extract version raw -o - info.plist)
-          gh release create "$V" ./*.alfredworkflow --title "$V" --target "$GITHUB_SHA" \
-            || gh release upload "$V" ./*.alfredworkflow --clobber
+          set -euo pipefail
+          test -n "$VERSION"
+          if gh release view "$VERSION" >/dev/null 2>&1 \
+            || gh api "repos/$GH_REPO/git/ref/tags/$VERSION" >/dev/null 2>&1; then
+            echo "::error::Release or tag $VERSION already exists; bump the version in bd/Cargo.toml and info.plist."
+            exit 1
+          fi
+          gh release create "$VERSION" dist/*.alfredworkflow --title "$VERSION" --target "$GITHUB_SHA"
