@@ -251,17 +251,16 @@ fn execute(command: Command) -> Result<()> {
             Ok(())
         }
         Command::FactoryReset { data } => reset::run(&data_dir(data, &wf_dir)?, &wf_dir),
-        Command::Package { repo, out } => pkg::package(&repo, &out),
+        Command::Package { repo, out } => pkg::package(Path::new(&repo), Path::new(&out)),
         Command::Upgrade {
             repo,
             dest,
             migrate,
             backup,
-        } => pkg::upgrade(&repo, dest.as_deref(), |dest, _| {
+        } => pkg::upgrade(Path::new(&repo), dest.as_deref().map(Path::new), |dest| {
             if !migrate {
                 return Ok(());
             }
-            let dest = Path::new(dest);
             let data = env::data_dir(dest)?;
             if Job::Migrate.is_running(&data) {
                 bail!("an upgrade of the dictionaries is already running; try again when it has finished");
@@ -276,7 +275,16 @@ fn execute(command: Command) -> Result<()> {
             voice,
             out,
             play,
-        } => say::say_ipa(&ipa, &voice, out.as_deref(), play),
+        } => say::say_ipa(
+            &ipa,
+            &voice,
+            out.as_deref().map(Path::new),
+            if play {
+                say::Playback::Play
+            } else {
+                say::Playback::Skip
+            },
+        ),
         Command::Version => {
             println!("bd {}", env!("CARGO_PKG_VERSION"));
             Ok(())

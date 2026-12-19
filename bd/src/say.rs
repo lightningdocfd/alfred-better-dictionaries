@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const REGION: &str = "us-west-2";
@@ -124,26 +125,56 @@ fn curl_json(target: &str, body: &Value) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-/// Run `player` on the audio file, then delete the file unless the user asked to keep it with `--out`.
-fn play_then_clean(
-    path: &str,
-    user_out: bool,
-    player: impl FnOnce(&str) -> Result<()>,
-) -> Result<()> {
-    let r = player(path);
-    if !user_out {
-        let _ = std::fs::remove_file(path);
-    }
-    r
+/// Whether `say_ipa` plays the audio after downloading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Playback {
+    /// Play the audio with `afplay`.
+    Play,
+    /// Only download it.
+    Skip,
 }
 
-pub fn say_ipa(ipa: &str, voice: &str, out: Option<&str>, play: bool) -> Result<()> {
-    let tmp_out = std::env::temp_dir()
-        .join(format!("bd-ipa-{}.mp3", std::process::id()))
-        .to_string_lossy()
-        .into_owned();
-    let user_out = out.is_some();
-    let out = out.unwrap_or(&tmp_out);
+/// Deletes its file on drop unless it is a file the user asked to keep.
+struct AudioFile {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl AudioFile {
+    fn new(path: PathBuf, keep: bool) -> Self {
+        Self { path, keep }
+    }
+}
+
+impl Drop for AudioFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Run `afplay` on the file and fail if it cannot start or exits non-zero.
+fn afplay(path: &Path) -> Result<()> {
+    let st = Command::new("afplay")
+        .arg(path)
+        .status()
+        .context("running afplay")?;
+    if !st.success() {
+        bail!("afplay failed ({st})");
+    }
+    Ok(())
+}
+
+/// Speak `ipa` with Polly voice `voice`; save to `out` if given (kept), else a temp file removed afterwards.
+pub fn say_ipa(ipa: &str, voice: &str, out: Option<&Path>, playback: Playback) -> Result<()> {
+    let file = match out {
+        Some(p) => AudioFile::new(p.to_path_buf(), true),
+        None => AudioFile::new(
+            std::env::temp_dir().join(format!("bd-ipa-{}.mp3", std::process::id())),
+            false,
+        ),
+    };
     let id = curl_json("GetId", &json!({"IdentityPoolId": POOL_ID}))?;
     let id = id["IdentityId"].as_str().context("no IdentityId")?;
     let c = curl_json("GetCredentialsForIdentity", &json!({"IdentityId": id}))?;
@@ -173,21 +204,16 @@ pub fn say_ipa(ipa: &str, voice: &str, out: Option<&str>, play: bool) -> Result<
             "-H",
             &format!("Referer: {REFERER}"),
             "-o",
-            out,
         ])
+        .arg(&file.path)
         .arg(&url)
         .status()
         .context("running curl")?;
     if !st.success() {
         bail!("downloading audio failed");
     }
-    if play {
-        play_then_clean(out, user_out, |p| {
-            Command::new("afplay").arg(p).status().context("afplay")?;
-            Ok(())
-        })?;
-    } else if !user_out {
-        let _ = std::fs::remove_file(out);
+    if playback == Playback::Play {
+        afplay(&file.path)?;
     }
     Ok(())
 }
@@ -217,30 +243,49 @@ mod tests {
         assert_eq!(amz_time(1709210096).1, "20240229T123456Z");
     }
 
-    fn scratch(name: &str) -> String {
-        let p = format!(
-            "{}/bd-say-{}-{name}.mp3",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+    fn scratch(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("bd-say-{}-{name}.mp3", std::process::id()));
         std::fs::write(&p, b"audio").unwrap();
         p
     }
 
     #[test]
-    fn user_out_file_survives_playback() {
+    fn user_out_file_survives_the_guard() {
         let p = scratch("keep");
-        play_then_clean(&p, true, |_| Ok(())).unwrap();
-        assert!(std::path::Path::new(&p).exists());
-        let _ = std::fs::remove_file(&p);
+        drop(AudioFile::new(p.clone(), true));
+        assert!(p.exists());
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]
-    fn temp_file_is_removed_even_when_playback_fails() {
+    fn temp_file_is_removed_when_the_guard_drops() {
         let p = scratch("tmp");
-        let r = play_then_clean(&p, false, |_| bail!("no player"));
-        assert!(r.is_err());
-        assert!(!std::path::Path::new(&p).exists());
+        drop(AudioFile::new(p.clone(), false));
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn temp_file_is_removed_on_an_early_error_return() {
+        let p = scratch("early");
+        let run = |path: PathBuf| -> Result<()> {
+            let _g = AudioFile::new(path, false);
+            bail!("curl failed")
+        };
+        assert!(run(p.clone()).is_err());
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn dropping_a_guard_for_a_missing_file_is_harmless() {
+        drop(AudioFile::new(
+            std::env::temp_dir().join("bd-say-never-created.mp3"),
+            false,
+        ));
+    }
+
+    #[test]
+    fn playback_variants_are_distinct() {
+        assert_ne!(Playback::Play, Playback::Skip);
     }
 
     #[test]
