@@ -38,6 +38,7 @@ pub fn base16(s: &str) -> String {
 pub struct Sel {
     def: Selector,
     forms: Selector,
+    inflections: Selector,
     ipa_solitary: Selector,
     ipa: Selector,
 }
@@ -53,6 +54,7 @@ impl Sel {
         Sel {
             def: p(r#"[d\:def="1"]"#),
             forms: p(".infg"),
+            inflections: p(".infg .inf"),
             ipa_solitary: p(r#"[d\:prn="IPA solitary"]"#),
             ipa: p(r#"[d\:prn="IPA"]"#),
         }
@@ -80,14 +82,29 @@ pub struct Prepared {
     pub full_terms: Vec<String>,
 }
 
+/// Every inflected form of the entry: each `.inf` inside its `.infg` groups (the dictionary puts
+/// "runs", "running" and the past "ran" in separate groups, with pronunciations beside them).
+/// An entry whose groups carry no `.inf` keeps the first group's text.
+fn inflections(sel: &Sel, doc: &Html) -> String {
+    let forms: Vec<String> = doc
+        .select(&sel.inflections)
+        .map(|e| text_of(e.text()).trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    if !forms.is_empty() {
+        return forms.join(", ");
+    }
+    doc.select(&sel.forms)
+        .next()
+        .map(|e| text_of(e.text()))
+        .unwrap_or_default()
+}
+
+/// The index record and search terms of one definition.
 pub fn prepare(sel: &Sel, word: &str, name: &str, definition: &str) -> Prepared {
     let doc = Html::parse_fragment(definition);
     let fulltext = trunc(&text_of(doc.root_element().text()), FULLTEXT_MAX_CHARS);
-    let forms = doc
-        .select(&sel.forms)
-        .next()
-        .map(|e| text_of(e.text()))
-        .unwrap_or_default();
+    let forms = inflections(sel, &doc);
     let mut full_terms: Vec<String> = text::tokens(&fulltext)
         .into_iter()
         .filter(|t| t.len() <= 40)
@@ -214,6 +231,22 @@ fn break_before(e: &Element) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The run entry's inflection groups as the New Oxford American Dictionary writes them.
+    const RUN: &str = r#"<d:entry d:title="run"><span class="hg"><span class="hw">run</span><span class="infg"><span class="gp tg_infg">(</span><span class="inf">runs</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span>, <span class="inf">running </span><span class="pr"> | <span d:prn="IPA" class="ph t_IPA">ˈrənɪŋ</span> |</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span><span class="sy">past</span>; <span class="inf">ran </span><span class="pr"> | <span d:prn="IPA" class="ph t_IPA">ræn</span> |</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span><span class="sy">past participle</span>; <span class="inf">run </span></span></span><span class="se2">move fast</span></d:entry>"#;
+
+    #[test]
+    fn every_inflection_group_is_indexed_without_its_pronunciation() {
+        let p = prepare(&Sel::new(), "run", "n0.html", RUN);
+        let forms = crate::text::tokens(&p.rec.forms);
+        assert_eq!(forms, ["runs", "running", "ran", "run"]);
+    }
+
+    #[test]
+    fn groups_without_inf_spans_keep_their_text() {
+        let defn = r#"<d:entry d:title="x"><span class="infg">(exes)</span></d:entry>"#;
+        assert_eq!(prepare(&Sel::new(), "x", "n", defn).rec.forms, "(exes)");
+    }
 
     #[test]
     fn plain_text_puts_each_sense_on_its_own_line() {

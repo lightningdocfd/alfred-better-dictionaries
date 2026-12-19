@@ -1,5 +1,6 @@
 //! `bd factory-reset`: forget every import and restore the workflow's original `info.plist`.
-use crate::store::{DataDir, Job};
+use crate::graph;
+use crate::store::{copy_atomic, is_lock_file, try_own_data, DataDir, Job};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -26,24 +27,59 @@ fn checked_target(data: &DataDir) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Delete the data folder and put the original workflow plist back (keeping the current one as
-/// `info.plist.bkp`). Refuses while a setup or migration is running.
+/// Delete everything in `dir` except lock files, which other processes may hold or wait on.
+fn clear_except_locks(dir: &Path) -> Result<()> {
+    let mut failed = vec![];
+    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let e = e?;
+        let is_dir = e.file_type()?.is_dir();
+        if !is_dir && is_lock_file(&e.file_name()) {
+            continue;
+        }
+        let path = e.path();
+        let res = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match res {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                failed.push(format!("{}: {err}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    if !failed.is_empty() {
+        bail!("could not delete {}", failed.join("; "));
+    }
+    Ok(())
+}
+
+/// Put the original workflow plist back (keeping the current one as `info.plist.bkp`), then empty
+/// the data folder. Refuses while a setup, upgrade or import is running; the plist is replaced
+/// first so a failure there deletes nothing, and lock files stay so their holders keep excluding
+/// each other.
 pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
     let target = checked_target(data)?;
     let original = wf_dir.join("info.plist.orig");
-    if !original.exists() {
+    if !original.is_file() {
         bail!("{} is missing; nothing was deleted", original.display());
     }
-    let (Some(_setup), Some(_migrate)) = (Job::Setup.acquire(data)?, Job::Migrate.acquire(data)?)
-    else {
-        bail!("a setup or upgrade is still running; try again when it has finished");
+    let busy = || {
+        anyhow::anyhow!(
+            "a setup, import or upgrade is still running; try again when it has finished"
+        )
     };
-    std::fs::remove_dir_all(&target)?;
-    let plist = wf_dir.join("info.plist");
-    std::fs::copy(&plist, wf_dir.join("info.plist.bkp"))?;
-    std::fs::copy(&original, &plist)?;
-    std::fs::create_dir_all(&target)?;
-    Ok(())
+    let _setup = Job::Setup.acquire(data)?.ok_or_else(busy)?;
+    let _migrate = Job::Migrate.acquire(data)?.ok_or_else(busy)?;
+    let _alone = try_own_data(data)?.ok_or_else(busy)?;
+    {
+        let _wf = graph::lock_workflow(wf_dir)?;
+        let plist = wf_dir.join("info.plist");
+        copy_atomic(&plist, &wf_dir.join("info.plist.bkp"))?;
+        copy_atomic(&original, &plist)?;
+    }
+    clear_except_locks(&target)
 }
 
 #[cfg(test)]
@@ -118,6 +154,56 @@ mod tests {
         let _held = Job::Setup.acquire(&data).unwrap().unwrap();
         assert!(run(&data, &wf).is_err());
         assert!(data.file("imported.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_refuses_while_an_import_writes() {
+        let (root, wf, data) = workflow_with_data("importing");
+        let _writing = crate::store::share_data(&data).unwrap();
+        assert!(run(&data, &wf).is_err());
+        assert!(data.file("imported.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+            "changed"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_plist_that_cannot_be_backed_up_deletes_nothing() {
+        let (root, wf, data) = workflow_with_data("badbkp");
+        std::fs::create_dir_all(wf.join("info.plist.bkp").join("x")).unwrap();
+        assert!(run(&data, &wf).is_err());
+        assert!(data.file("imported.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+            "changed"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_keeps_lock_files_so_their_holders_still_exclude_each_other() {
+        let (root, wf, data) = workflow_with_data("locks");
+        std::fs::create_dir_all(data.dict_dir("oxford")).unwrap();
+        std::fs::write(data.file("oxford.lock"), "").unwrap();
+        std::fs::create_dir_all(data.dict_dir("odd.lock")).unwrap();
+        run(&data, &wf).unwrap();
+        assert!(!data.dict_dir("oxford").exists());
+        assert!(
+            !data.dict_dir("odd.lock").exists(),
+            "only lock files are kept"
+        );
+        assert!(data.file("oxford.lock").exists());
+        assert!(Job::Setup.lock_path(&data).exists());
+        let names: Vec<_> = std::fs::read_dir(data.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| !is_lock_file(n))
+            .collect();
+        assert!(names.is_empty(), "left behind: {names:?}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

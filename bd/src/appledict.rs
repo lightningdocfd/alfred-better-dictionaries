@@ -44,7 +44,8 @@ fn split_records(dec: &[u8], out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Parse the whole file, capping each decompressed section at `cap` bytes.
+/// Parse the whole file, capping each decompressed section at `cap` bytes. A file shorter than
+/// the body its header declares is an error, so a truncated copy never imports as a partial one.
 fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
     let limit = 0x40usize.saturating_add(int_at(data, 0x40)?.max(0) as usize);
     // Two header layouts: body at 0x60 or at 0x44.
@@ -53,7 +54,13 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
     } else {
         0x44
     };
-    let limit = limit.min(data.len());
+    if limit > data.len() {
+        bail!(
+            "Body.data truncated: its body runs past end of file ({limit} bytes declared, {} present)",
+            data.len()
+        );
+    }
+    let data = &data[..limit];
     let mut out = Vec::new();
     while pos < limit {
         let compressed_size = int_at(data, pos)? as i64 - 8;
@@ -65,7 +72,7 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
         let start = pos.checked_add(12).context("corrupt section")?;
         let comp = data
             .get(start..start.saturating_add(compressed_size))
-            .context("section runs past end of file")?;
+            .context("section runs past the end of the body")?;
         let mut dec = inflate(comp, cap).with_context(|| format!("section at offset {pos}"))?;
         dec.truncate(decompressed_size);
         pos = start + compressed_size;
@@ -176,6 +183,18 @@ mod tests {
         d.truncate(d.len() - 3);
         let err = parse(&d, MAX_SECTION_BYTES).unwrap_err().to_string();
         assert!(err.contains("past end of file"), "{err}");
+    }
+
+    #[test]
+    fn a_file_cut_after_a_complete_section_is_not_a_smaller_dictionary() {
+        let (a, b) = (entry(1), entry(2));
+        let mut d = body_data(
+            &[section(&a, a.len() as i32), section(&b, b.len() as i32)],
+            true,
+        );
+        d.truncate(0x60 + section(&a, a.len() as i32).len());
+        let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+        assert!(err.contains("truncated"), "{err}");
     }
 
     #[test]

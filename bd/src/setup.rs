@@ -17,7 +17,7 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
         let _ = std::fs::write(Job::Setup.failed_path(data), format!("{e}"));
         ui::log_line(data, &format!("SETUP ERROR: {e:?}"));
         // a user who already has dictionaries gets no repeated pop-up on each retry
-        if imported_ids(data).is_empty() {
+        if imported_ids(data).map_or(true, |ids| ids.is_empty()) {
             ui::notify(data, "Setup failed", &format!("{e}"));
         }
     }
@@ -29,7 +29,7 @@ fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
     if found.is_empty() {
         bail!("No built-in dictionary found. Open Dictionary.app > Settings and tick New Oxford American Dictionary and the Thesaurus, then try again (or .dict-import another)");
     }
-    let have = imported_ids(data);
+    let have = imported_ids(data)?;
     let mut failed = vec![];
     for (path, id) in &found {
         if have.contains(id) {

@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The folder holding every imported dictionary, its caches, locks and logs.
@@ -90,11 +91,65 @@ pub fn modified_within(path: &Path, secs: u64) -> bool {
         .is_some_and(|e| e.as_secs() < secs)
 }
 
-/// Write `bytes` to `path` through a temp file and a rename, so readers never see half a file.
+/// The private temp file a writer of `path` uses before renaming it into place.
+pub fn temp_path(path: &Path) -> PathBuf {
+    sibling(path, &format!("{}.tmp", std::process::id()))
+}
+
+/// Whether an atomic write also flushes the new contents to disk before the rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    Sync,
+    Buffered,
+}
+
+/// Write `path` through this process's temp file and a rename, so readers never see half a file;
+/// the temp file is removed if `fill` or the rename fails.
+pub fn write_atomic_with(
+    path: &Path,
+    durability: Durability,
+    fill: impl FnOnce(&mut std::io::BufWriter<File>) -> Result<()>,
+) -> Result<()> {
+    let tmp = temp_path(path);
+    let res = (|| {
+        let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let mut w = std::io::BufWriter::new(file);
+        fill(&mut w).with_context(|| format!("writing {}", tmp.display()))?;
+        w.flush()?;
+        if durability == Durability::Sync {
+            w.get_ref()
+                .sync_all()
+                .with_context(|| format!("syncing {}", tmp.display()))?;
+        }
+        drop(w);
+        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Replace `to` with a copy of `from` through a temp file and a rename, so a reader (or a running
+/// script) never sees it half-written; a failure leaves `to` as it was.
+pub fn copy_atomic(from: &Path, to: &Path) -> Result<()> {
+    let tmp = temp_path(to);
+    let res = std::fs::copy(from, &tmp)
+        .with_context(|| format!("copying {}", from.display()))
+        .and_then(|_| {
+            std::fs::rename(&tmp, to).with_context(|| format!("replacing {}", to.display()))
+        });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Write `bytes` to `path` atomically (see [`write_atomic_with`]).
 pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
-    let tmp = sibling(path, &format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    write_atomic_with(path, Durability::Buffered, |w| {
+        Ok(w.write_all(bytes.as_ref())?)
+    })
 }
 
 /// Open `path` (creating it) and take an exclusive lock, released when the file drops.
@@ -125,6 +180,30 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<File>> {
             Err(e).with_context(|| format!("locking {}", path.display()))
         }
     }
+}
+
+/// Lock every writer of the data folder holds shared while it runs, and factory reset exclusively.
+fn data_lock_path(data: &DataDir) -> PathBuf {
+    data.file("data.lock")
+}
+
+/// Hold the data folder for writing alongside other writers; waits while a factory reset runs.
+pub fn share_data(data: &DataDir) -> Result<File> {
+    let path = data_lock_path(data);
+    let f = open_lock_file(&path)?;
+    f.lock_shared()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(f)
+}
+
+/// Hold the data folder alone, or `None` while an import or upgrade is writing to it.
+pub fn try_own_data(data: &DataDir) -> Result<Option<File>> {
+    try_lock_exclusive(&data_lock_path(data))
+}
+
+/// True for the lock files that must outlive a factory reset (their holders keep the inode).
+pub fn is_lock_file(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|e| e == "lock")
 }
 
 const PROBE_GRACE_TRIES: u32 = 20;
@@ -192,35 +271,42 @@ fn registry_path(data: &DataDir) -> PathBuf {
     data.file("imported.json")
 }
 
-fn read_registry(data: &DataDir) -> Value {
-    std::fs::read_to_string(registry_path(data))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|v| v["items"].is_array())
-        .unwrap_or_else(|| json!({"items": []}))
+/// The registry; a missing file is an empty one, an unreadable or malformed one is an error
+/// (so a damaged list is reported, never silently replaced).
+fn read_registry(data: &DataDir) -> Result<Value> {
+    let path = registry_path(data);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"items": []})),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let v: Value =
+        serde_json::from_str(&text).with_context(|| format!("{} is damaged", path.display()))?;
+    if !v["items"].is_array() {
+        bail!("{} is damaged: it has no items list", path.display());
+    }
+    Ok(v)
 }
 
 /// The imported dictionaries, in import order.
-pub fn imported_dicts(data: &DataDir) -> Vec<DictRef> {
-    read_registry(data)["items"]
+pub fn imported_dicts(data: &DataDir) -> Result<Vec<DictRef>> {
+    let registry = read_registry(data)?;
+    Ok(registry["items"]
         .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|i| {
-                    Some(DictRef {
-                        title: i["title"].as_str()?.to_string(),
-                        id: i["arg"].as_str()?.to_string(),
-                    })
-                })
-                .collect()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            Some(DictRef {
+                title: i["title"].as_str()?.to_string(),
+                id: i["arg"].as_str()?.to_string(),
+            })
         })
-        .unwrap_or_default()
+        .collect())
 }
 
 /// Ids of the imported dictionaries.
-pub fn imported_ids(data: &DataDir) -> Vec<String> {
-    imported_dicts(data).into_iter().map(|d| d.id).collect()
+pub fn imported_ids(data: &DataDir) -> Result<Vec<String>> {
+    Ok(imported_dicts(data)?.into_iter().map(|d| d.id).collect())
 }
 
 /// Run `edit` on the registry under its lock; it returns true when it changed the list,
@@ -230,7 +316,7 @@ pub fn update_registry<T>(
     edit: impl FnOnce(&mut Vec<Value>) -> Result<(T, bool)>,
 ) -> Result<T> {
     let _lock = lock_exclusive(&data.file("imported.lock"))?;
-    let mut registry = read_registry(data);
+    let mut registry = read_registry(data)?;
     let Some(items) = registry["items"].as_array_mut() else {
         bail!("imported.json has no items list");
     };
@@ -305,7 +391,7 @@ mod tests {
         assert!(register_dict(&data, "Oxford", "oxford").unwrap());
         assert!(!register_dict(&data, "Oxford", "oxford").unwrap());
         assert_eq!(
-            imported_dicts(&data),
+            imported_dicts(&data).unwrap(),
             vec![DictRef {
                 title: "Oxford".into(),
                 id: "oxford".into()
@@ -328,7 +414,57 @@ mod tests {
         for h in hs {
             h.join().unwrap();
         }
-        assert_eq!(imported_ids(&data).len(), 8);
+        assert_eq!(imported_ids(&data).unwrap().len(), 8);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_registry_is_an_error_and_is_never_overwritten() {
+        let data = tmp("badreg");
+        assert!(
+            imported_dicts(&data).unwrap().is_empty(),
+            "no file is empty"
+        );
+        for bad in ["{not json", r#"{"items": "x"}"#] {
+            std::fs::write(registry_path(&data), bad).unwrap();
+            assert!(imported_dicts(&data).is_err());
+            assert!(register_dict(&data, "New", "new").is_err());
+            assert_eq!(std::fs::read_to_string(registry_path(&data)).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_atomic_write_leaves_the_old_file_and_no_temp() {
+        let data = tmp("atomicfail");
+        let p = data.file("x.json");
+        write_atomic(&p, "old").unwrap();
+        let r = write_atomic_with(&p, Durability::Sync, |w| {
+            w.write_all(b"half")?;
+            bail!("disk full")
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
+        assert!(!temp_path(&p).exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_shared_data_hold_keeps_reset_out_and_frees_on_drop() {
+        let data = tmp("datalock");
+        let a = share_data(&data).unwrap();
+        let b = share_data(&data).unwrap();
+        assert!(try_own_data(&data).unwrap().is_none());
+        drop((a, b));
+        // a process another test thread is forking at this instant holds a copy of the lock until it execs
+        let freed = (0..200).any(|_| {
+            let free = try_own_data(&data).unwrap().is_some();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            free
+        });
+        assert!(freed);
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

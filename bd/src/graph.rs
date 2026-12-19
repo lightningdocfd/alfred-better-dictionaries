@@ -1,7 +1,20 @@
-//! Alfred workflow graph editing (port of WorkflowGraph.py).
+//! Alfred workflow graph editing (port of WorkflowGraph.py), and the one way `bd` writes a plist.
+use crate::store::{lock_exclusive, write_atomic_with, Durability};
 use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
+use std::fs::File;
 use std::path::{Path, PathBuf};
+
+/// Lock serialising every editor of the plists in the workflow folder `wf_dir`; it lives in that
+/// folder, so processes using different data folders still exclude each other.
+pub fn lock_workflow(wf_dir: &Path) -> Result<File> {
+    lock_exclusive(&wf_dir.join(".info.plist.lock"))
+}
+
+/// Write `value` to `path` as XML atomically; a failure leaves `path` untouched.
+pub fn write_plist(path: &Path, value: &Value) -> Result<()> {
+    write_atomic_with(path, Durability::Sync, |w| Ok(value.to_writer_xml(w)?))
+}
 
 pub const CMD: i64 = 1048576;
 pub const ALT: i64 = 524288;
@@ -41,12 +54,9 @@ impl Graph {
         })
     }
 
-    /// Write the plist through a temp file and a rename, so Alfred never reads half of it.
+    /// Write the plist atomically, so Alfred never reads half of it. Callers hold [`lock_workflow`].
     pub fn save(&self) -> Result<()> {
-        let tmp = crate::store::sibling(&self.path, "tmp");
-        plist::to_file_xml(&tmp, &Value::Dictionary(self.root.clone()))?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("replacing {}", self.path.display()))
+        write_plist(&self.path, &Value::Dictionary(self.root.clone()))
     }
 
     /// True if some script filter already searches the dictionary `id` (its script ends with the id).

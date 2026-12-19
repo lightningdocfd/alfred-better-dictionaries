@@ -439,9 +439,12 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
 
     // E. few results: documents containing some of the words; rare words and title
     // hits count more, so "atrial fibrillation treatment" favours "atrial" and "fibrillation".
+    // A document must match some word that is not a function word, unless the query has none.
     if best.len() < limit && qt.len() >= 2 {
         let full = ix.full();
         let mut scores: HashMap<u32, f64> = HashMap::new();
+        let mut content: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let all_function_words = qt.iter().all(|t| STOPWORDS.contains(&t.as_str()));
         let mut total = 0.0;
         for (j, t) in qt.iter().enumerate() {
             // doc -> (in_title, exact); the last word may also match as a prefix, which counts less
@@ -463,19 +466,26 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                     .or_insert((false, true));
             }
             let df = seen.values().filter(|v| v.1).count().max(1);
-            let weight = if STOPWORDS.contains(&t.as_str()) {
+            let function_word = STOPWORDS.contains(&t.as_str());
+            let weight = if function_word {
                 0.15
             } else {
                 ((ix.n as f64 + 1.0) / (df as f64 + 1.0)).ln() + 0.1
             };
             total += 2.0 * weight;
+            if !function_word || all_function_words {
+                content.extend(seen.keys());
+            }
             for (d, (in_title, exact)) in seen {
                 let part = if exact { 1.0 } else { 0.4 };
                 *scores.entry(d).or_insert(0.0) += weight * part * if in_title { 2.0 } else { 1.0 };
             }
         }
         // keep the best-scoring candidates; ties go to the lower doc id so output is stable
-        let mut ranked: Vec<(u32, f64)> = scores.into_iter().collect();
+        let mut ranked: Vec<(u32, f64)> = scores
+            .into_iter()
+            .filter(|(d, _)| content.contains(d))
+            .collect();
         ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         ranked.truncate(CANDIDATE_CAP);
         for (doc, sc) in ranked {
@@ -574,6 +584,16 @@ mod tests {
                 "an african animal with black and white stripes",
             ),
         ])
+    }
+
+    #[test]
+    fn a_function_word_alone_never_brings_in_a_result() {
+        let (_d, ix) = build(&[
+            ("the", "", "definite article"),
+            ("zebra", "", "striped animal"),
+        ]);
+        assert!(titles(&ix, "zzzzzzzz the").is_empty());
+        assert_eq!(titles(&ix, "zzzzzzzz the zebra")[0], "zebra");
     }
 
     #[test]

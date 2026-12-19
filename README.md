@@ -109,7 +109,9 @@ search, and also gets its own keyword and hotkey, which you can assign in
 the workflow editor to search only that dictionary.
 
 `.dict-factory-reset` removes everything imported; the next `lookup` sets
-the built-in dictionary and thesaurus up again.
+the built-in dictionary and thesaurus up again. It refuses while an import,
+setup or upgrade is still running, and restores the original workflow
+(keeping the current one as `info.plist.bkp`) before deleting anything.
 
 
 ### Notes and Warnings
@@ -132,7 +134,8 @@ the built-in dictionary and thesaurus up again.
  - Definitions are stored in one compressed pack file per dictionary
    (`<dict>/defs.pack`) next to its search index (`<dict>/index.bin`); the
    HTML that Alfred previews is generated on demand for the few results
-   shown and cached under `cache/` (pruned after a week of disuse).
+   shown and cached under `cache/` (pruned after a week of disuse; a cached
+   page is rewritten whenever the definition behind it has changed).
 
 ### Building and upgrading without re-importing
 You need only Rust (`rustup`). `./build.sh` makes
@@ -149,4 +152,6 @@ It builds `bd`, patches the installed workflow's scripts, builds the new
 search index from your existing dictionaries, then deletes the old
 Meilisearch server and database and any leftover Python/`uv` files
 (`--keep-backup` keeps the database; `--no-migrate` lets the first `lookup`
-do the conversion in the background).
+do the conversion in the background, still honouring `--keep-backup`).
+`upgrade.sh` only touches a folder holding the Better Dictionaries workflow,
+and an edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`.

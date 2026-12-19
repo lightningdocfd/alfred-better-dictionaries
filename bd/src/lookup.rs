@@ -3,10 +3,14 @@ use crate::cache::{materialize, page_path, read_definition};
 use crate::index::{DocView, Index};
 use crate::item::{self, Sel};
 use crate::jobs::{self, Banners};
+use crate::pack::open_paired;
 use crate::query::{self, Hit};
 use crate::retry::{next_attempts, setup_window_secs, MIGRATE_RETRY_SECS};
 use crate::scope::{parse_scope, search_order};
-use crate::store::{check_writable, imported_dicts, modified_within, DataDir, DictRef, Job};
+use crate::store::{
+    check_writable, imported_dicts, modified_within, try_lock_exclusive, DataDir, DictRef, Job,
+};
+use crate::text::unescape_entities;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -28,16 +32,6 @@ pub fn index_ok(data: &DataDir, id: &str) -> bool {
     open_paired(data, id).is_some()
 }
 
-/// The dictionary's index, if it opens and matches the pack it was built from.
-fn open_paired(data: &DataDir, id: &str) -> Option<Index> {
-    let ix = Index::open(data.index(id)).ok()?;
-    let paired = match ix.pack_len() {
-        None => true,
-        Some(want) => std::fs::metadata(data.pack(id)).is_ok_and(|m| m.len() == want),
-    };
-    paired.then_some(ix)
-}
-
 /// A dictionary with its opened index.
 #[derive(Debug)]
 struct Opened {
@@ -47,7 +41,7 @@ struct Opened {
 
 fn item_json(sel: &Sel, data: &DataDir, id: &str, d: &DocView<'_>, label: Option<&str>) -> Value {
     let Ok(html) = read_definition(data, id, d) else {
-        return json!({"title": d.title, "subtitle": "Definition unavailable (try again)", "valid": false});
+        return json!({"title": unescape_entities(d.title), "subtitle": "Definition unavailable (try again)", "valid": false});
     };
     let path = materialize(data, id, d, &html)
         .unwrap_or_else(|_| page_path(data, id, d.name))
@@ -58,8 +52,8 @@ fn item_json(sel: &Sel, data: &DataDir, id: &str, d: &DocView<'_>, label: Option
         Some(l) => format!("[{l}] {sub}"),
         None => sub,
     };
-    let mut item =
-        json!({"title": d.title, "subtitle": subtitle, "arg": path, "quicklookurl": path});
+    let title = unescape_entities(d.title);
+    let mut item = json!({"title": title, "subtitle": subtitle, "arg": path, "quicklookurl": path});
     let mut mods = json!({"alt": {"subtitle": TEXT_VIEW_SUBTITLE}});
     if !pron.is_empty() {
         mods["cmd"] = json!({"arg": pron, "subtitle": format!("🗣 {pron}")});
@@ -85,38 +79,56 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
-/// Delete a damaged index so the next lookup rebuilds it from the pack.
+/// Delete a damaged index so the next lookup rebuilds it from the pack; left alone while a writer
+/// holds the dictionary, since that writer is replacing it anyway.
 fn discard_index(data: &DataDir, id: &str) {
-    let _ = std::fs::remove_file(data.index(id));
+    if let Ok(Some(_lock)) = try_lock_exclusive(&data.dict_lock(id)) {
+        let _ = std::fs::remove_file(data.index(id));
+    }
 }
 
-/// `bd search <dict_id> <query>`
+/// The message shown when lock files cannot be created in the data folder.
+fn unwritable(e: &anyhow::Error) -> Value {
+    message(
+        "The workflow data folder is not writable",
+        &format!("{e:#}"),
+    )
+}
+
+/// `bd search <dict_id> <query>`: one dictionary's own keyword, with the same pairing check and
+/// background repair as the combined lookup.
 pub fn search_dict(data: &DataDir, id: &str, q: &str) -> Result<Value> {
-    let ix = match Index::open(data.index(id)) {
-        Ok(ix) => ix,
-        Err(_) => {
-            if !data.pack(id).exists() && !data.legacy_html(id).is_dir() {
-                return Ok(message(
-                    "This dictionary's files are missing",
-                    "Re-import it with .dict-import",
-                ));
-            }
-            return Ok(message(
-                "This dictionary needs a one-time upgrade",
-                "Run: lookup — it will upgrade in the background",
-            ));
-        }
+    search_dict_with(data, id, q, &jobs::spawn)
+}
+
+fn search_dict_with(data: &DataDir, id: &str, q: &str, spawn: Spawn<'_>) -> Result<Value> {
+    if let Err(e) = check_writable(data) {
+        return Ok(unwritable(&e));
+    }
+    let dict = DictRef {
+        title: String::new(),
+        id: id.to_string(),
     };
-    let sel = Sel::new();
-    let Some(hits) = guarded(|| query::search(&ix, q, LIMIT)) else {
-        discard_index(data, id);
-        return Ok(message(DAMAGED.0, DAMAGED.1));
-    };
-    let items: Vec<Value> = hits
-        .iter()
-        .filter_map(|h| guarded(|| item_json(&sel, data, id, &ix.doc(h.doc), None)))
-        .collect();
-    Ok(json!({ "items": items }))
+    let (opened, broken) = open_indexes(data, std::slice::from_ref(&dict));
+    if !broken.is_empty() {
+        let mut result = json!({ "items": [] });
+        attach_repair_notice(&mut result, start_repair(data, spawn));
+        return Ok(result);
+    }
+    if opened.is_empty() {
+        return Ok(message(
+            "This dictionary's files are missing",
+            "Re-import it with .dict-import",
+        ));
+    }
+    Ok(search_all(data, &opened, q, Labels::Hide))
+}
+
+/// Whether merged results name the dictionary they came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Labels {
+    Show,
+    Hide,
 }
 
 /// Order merged hits best first, across dictionaries.
@@ -126,7 +138,7 @@ fn order_hits(all: &mut [(usize, Hit)]) {
 }
 
 /// One merged result list across several opened dictionaries, in search order.
-fn search_all(data: &DataDir, opened: &[Opened], q: &str) -> Value {
+fn search_all(data: &DataDir, opened: &[Opened], q: &str, labels: Labels) -> Value {
     let mut all: Vec<(usize, Hit)> = vec![];
     let mut damaged = false;
     for (i, o) in opened.iter().enumerate() {
@@ -151,7 +163,7 @@ fn search_all(data: &DataDir, opened: &[Opened], q: &str) -> Value {
                     data,
                     &o.dict.id,
                     &o.index.doc(h.doc),
-                    Some(&o.dict.title),
+                    (labels == Labels::Show).then_some(o.dict.title.as_str()),
                 )
             })
         })
@@ -183,12 +195,9 @@ pub fn lookup(data: &DataDir, wf_dir: &Path, query: &str) -> Result<Value> {
 
 fn lookup_with(data: &DataDir, wf_dir: &Path, query: &str, spawn: Spawn<'_>) -> Result<Value> {
     if let Err(e) = check_writable(data) {
-        return Ok(message(
-            "The workflow data folder is not writable",
-            &format!("{e:#}"),
-        ));
+        return Ok(unwritable(&e));
     }
-    let dicts = imported_dicts(data);
+    let dicts = imported_dicts(data)?;
     if let Some(waiting) = first_run(data, &dicts, spawn) {
         return Ok(waiting);
     }
@@ -219,7 +228,7 @@ fn lookup_with(data: &DataDir, wf_dir: &Path, query: &str, spawn: Spawn<'_>) -> 
                 Some(indexes.swap_remove(at))
             })
             .collect();
-        search_all(data, &picked, word)
+        search_all(data, &picked, word, Labels::Show)
     };
     if let Some(repair) = repair {
         attach_repair_notice(&mut result, repair);
@@ -626,6 +635,58 @@ mod tests {
     }
 
     #[test]
+    fn a_dictionary_keyword_repairs_a_mismatched_index_like_lookup_does() {
+        let data = data_with_good_dict();
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
+        let v = search_dict_with(&data, "good", "word", &spawn).unwrap();
+        assert_eq!(titles(&v), ["word"]);
+        assert!(started.borrow().is_empty());
+        let mut pack = std::fs::read(data.pack("good")).unwrap();
+        pack.push(0);
+        std::fs::write(data.pack("good"), pack).unwrap();
+        let v = search_dict_with(&data, "good", "word", &spawn).unwrap();
+        assert!(titles(&v)[0].starts_with("Upgrading"));
+        assert_eq!(v["rerun"], 2);
+        assert_eq!(*started.borrow(), [Job::Migrate]);
+        let v = search_dict_with(&data, "never-imported", "word", &spawn).unwrap();
+        assert!(titles(&v)[0].contains("missing"));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_index_is_left_to_the_writer_holding_its_dictionary() {
+        let data = data_with_good_dict();
+        let held = crate::store::lock_exclusive(&data.dict_lock("good")).unwrap();
+        discard_index(&data, "good");
+        assert!(data.index("good").exists(), "an import is replacing it");
+        drop(held);
+        discard_index(&data, "good");
+        assert!(!data.index("good").exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn entity_escaped_titles_are_shown_decoded() {
+        let data = temp();
+        let words = vec![(
+            "Q &amp; A".to_string(),
+            vec![r#"<d:entry d:title="Q &amp; A">questions</d:entry>"#.to_string()],
+        )];
+        pack_and_index(&data, "d", words).unwrap();
+        register_dict(&data, "D", "d").unwrap();
+        std::fs::write(data.file("setup.done"), "").unwrap();
+        let spawn = |_: &DataDir, _: Job, _: Banners| {};
+        let v = lookup_with(&data, &data.file("wf"), "Q&A", &spawn).unwrap();
+        assert_eq!(titles(&v), ["Q & A"]);
+        assert_ne!(
+            v["items"][0]["valid"], false,
+            "the definition still pairs with its entry"
+        );
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
     fn a_recent_upgrade_failure_is_shown_not_retried() {
         let data = data_with_good_dict();
         add_broken_dict(&data);
@@ -678,16 +739,16 @@ mod tests {
     #[test]
     fn imported_dicts_need_an_items_array() {
         let data = temp();
-        assert!(imported_dicts(&data).is_empty());
+        assert!(imported_dicts(&data).unwrap().is_empty());
         std::fs::write(data.file("imported.json"), r#"{"items": "x"}"#).unwrap();
-        assert!(imported_dicts(&data).is_empty());
+        assert!(imported_dicts(&data).is_err());
         std::fs::write(
             data.file("imported.json"),
             r#"{"items": [{"title": "A", "arg": "a"}, {"title": "no arg"}]}"#,
         )
         .unwrap();
         assert_eq!(
-            imported_dicts(&data),
+            imported_dicts(&data).unwrap(),
             vec![DictRef {
                 title: "A".into(),
                 id: "a".into()

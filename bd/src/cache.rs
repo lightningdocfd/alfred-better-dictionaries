@@ -2,7 +2,7 @@
 //! `.html` files Alfred (quicklook, the extra pane, "open") needs.
 use crate::index::DocView;
 use crate::pack::gunzip_member;
-use crate::store::{modified_within, DataDir};
+use crate::store::{modified_within, write_atomic_with, DataDir, Durability};
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -45,12 +45,24 @@ fn names_title(html: &[u8], title: &str) -> bool {
     head.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
-/// Write the page for `html` once and return its path; a page of the right size is reused and
-/// its mtime refreshed, anything else is (re)written.
+/// True if the cached page at `path` holds exactly the page for `html`.
+fn is_page_of(path: &Path, html: &[u8]) -> bool {
+    let size = (PAGE_HEAD.len() + html.len() + PAGE_TAIL.len()) as u64;
+    if !std::fs::metadata(path).is_ok_and(|m| m.len() == size) {
+        return false;
+    }
+    std::fs::read(path).is_ok_and(|page| {
+        let (head, rest) = page.split_at(PAGE_HEAD.len());
+        let (body, tail) = rest.split_at(html.len());
+        head == PAGE_HEAD && body == html && tail == PAGE_TAIL
+    })
+}
+
+/// Write the page for `html` once and return its path; a page with the same content is reused
+/// and its mtime refreshed, anything else (such as a page from before a re-import) is rewritten.
 pub fn materialize(data: &DataDir, id: &str, d: &DocView<'_>, html: &[u8]) -> Result<PathBuf> {
     let path = page_path(data, id, d.name);
-    let size = (PAGE_HEAD.len() + html.len() + PAGE_TAIL.len()) as u64;
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() == size) {
+    if is_page_of(&path, html) {
         // a use counts as a touch, so pruning drops only entries unused for a week
         if let Ok(f) = std::fs::File::options().write(true).open(&path) {
             let _ = f.set_modified(SystemTime::now());
@@ -58,14 +70,12 @@ pub fn materialize(data: &DataDir, id: &str, d: &DocView<'_>, html: &[u8]) -> Re
         return Ok(path);
     }
     std::fs::create_dir_all(data.cache_of(id))?;
-    let tmp = crate::store::sibling(&path, &format!("{}.tmp", std::process::id()));
-    {
-        let mut o = std::fs::File::create(&tmp)?;
+    write_atomic_with(&path, Durability::Buffered, |o| {
         o.write_all(PAGE_HEAD)?;
         o.write_all(html)?;
         o.write_all(PAGE_TAIL)?;
-    }
-    std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })?;
     Ok(path)
 }
 
@@ -149,6 +159,28 @@ mod tests {
         set_age(&old, 10);
         prune(&data);
         assert!(old.exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_same_size_page_with_other_content_is_rewritten() {
+        let data = tmp();
+        let ix_path = data.file("index.bin");
+        std::fs::create_dir_all(data.cache_of("d")).unwrap();
+        let mut b = crate::index::Builder::new();
+        b.add(&crate::item::Prepared {
+            rec: crate::item::DocRec {
+                title: "w".into(),
+                name: "n0.html".into(),
+                ..Default::default()
+            },
+            full_terms: vec![],
+        });
+        b.finish(&ix_path).unwrap();
+        let ix = crate::index::Index::open(&ix_path).unwrap();
+        let path = materialize(&data, "d", &ix.doc(0), b"red").unwrap();
+        materialize(&data, "d", &ix.doc(0), b"new").unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

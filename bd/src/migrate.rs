@@ -1,8 +1,8 @@
 //! `bd migrate`: bring every imported dictionary to the current pack-and-index layout.
 use crate::pack::{group_by_title, pack_and_index, reindex_from_pack, title_of};
-use crate::store::{imported_ids, DataDir, Job};
+use crate::store::{imported_ids, share_data, DataDir, Job};
 use crate::{lookup, ui};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -22,17 +22,42 @@ pub enum Backup {
 static BODY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<body>(.*)</body>").expect("literal pattern"));
 
+/// Marker recording that the old data must be kept, for a migration that runs later in the
+/// background (`bd upgrade --no-migrate --keep-backup`, or a retry after a failed run).
+fn keep_marker(data: &DataDir) -> std::path::PathBuf {
+    data.file("migrate.keep-backup")
+}
+
+/// Remember `backup` for every later migration until one succeeds.
+pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
+    if backup == Backup::Keep {
+        std::fs::write(keep_marker(data), "")?;
+    }
+    Ok(())
+}
+
 /// Upgrade every imported dictionary, from the old HTML-folder layout or from the
 /// Meilisearch-era pack (no re-import from Apple's files). Holds the migrate lock while it
-/// runs; a second run while one is active returns at once.
+/// runs; a second run while one is active returns at once. A remembered `--keep-backup`
+/// applies even when `backup` says discard.
 pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     let Some(_running) = Job::Migrate.acquire(data)? else {
         return Ok(());
     };
+    let _writing = share_data(data)?;
+    remember_backup(data, backup)?;
+    let backup = if keep_marker(data).exists() {
+        Backup::Keep
+    } else {
+        Backup::Discard
+    };
     let _ = std::fs::remove_file(Job::Migrate.failed_path(data));
     let r = migrate_all(data, wf_dir, backup);
     match &r {
-        Ok(()) => ui::notify(data, "Dictionaries upgraded", "search is ready"),
+        Ok(()) => {
+            let _ = std::fs::remove_file(keep_marker(data));
+            ui::notify(data, "Dictionaries upgraded", "search is ready");
+        }
         Err(e) => {
             ui::log_line(data, &format!("MIGRATE ERROR: {e:?}"));
             let _ = std::fs::write(Job::Migrate.failed_path(data), format!("{e}"));
@@ -42,30 +67,54 @@ pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     r
 }
 
+/// Whether one dictionary needed work.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Upgraded,
+    Skipped,
+}
+
+/// Bring one dictionary to the current layout.
+fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
+    if lookup::index_ok(data, id) {
+        return Ok(Outcome::Skipped);
+    }
+    let html = data.legacy_html(id);
+    if data.pack(id).exists() {
+        println!("[{id}] building search index from the existing pack…");
+        let n = reindex_from_pack(data, id)?;
+        println!("[{id}] {n} entries indexed");
+    } else if html.is_dir() {
+        println!("[{id}] reading old HTML files…");
+        let words = read_legacy_html_dir(&html)?;
+        println!("[{id}] {} words; packing and indexing…", words.len());
+        pack_and_index(data, id, words)?;
+        if backup == Backup::Discard {
+            let _ = std::fs::remove_dir_all(&html);
+        }
+    } else {
+        println!("[{id}] no data found, skipping");
+        return Ok(Outcome::Skipped);
+    }
+    Ok(Outcome::Upgraded)
+}
+
+/// Upgrade every dictionary, carrying on past a failed one so it cannot hold the others back;
+/// the failures are reported together at the end.
 fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     let mut done_any = false;
-    for id in &imported_ids(data) {
-        if lookup::index_ok(data, id) {
-            continue;
-        }
-        let html = data.legacy_html(id);
-        if data.pack(id).exists() {
-            println!("[{id}] building search index from the existing pack…");
-            let n = reindex_from_pack(data, id)?;
-            println!("[{id}] {n} entries indexed");
-        } else if html.is_dir() {
-            println!("[{id}] reading old HTML files…");
-            let words = read_legacy_html_dir(&html)?;
-            println!("[{id}] {} words; packing and indexing…", words.len());
-            pack_and_index(data, id, words)?;
-            if backup == Backup::Discard {
-                let _ = std::fs::remove_dir_all(&html);
+    let mut failed = vec![];
+    for id in &imported_ids(data)? {
+        match migrate_one(data, id, backup) {
+            Ok(outcome) => done_any |= outcome == Outcome::Upgraded,
+            Err(e) => {
+                ui::log_line(data, &format!("MIGRATE ERROR [{id}]: {e:?}"));
+                failed.push(format!("{id}: {e}"));
             }
-        } else {
-            println!("[{id}] no data found, skipping");
-            continue;
         }
-        done_any = true;
+    }
+    if !failed.is_empty() {
+        bail!("{}", failed.join("; "));
     }
     if !done_any {
         println!("Nothing to migrate.");
@@ -146,6 +195,51 @@ mod tests {
         );
         drop(held);
         run(&data, &dir, Backup::Keep).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_broken_dictionary_does_not_stop_the_others_being_rebuilt() {
+        let dir = std::env::temp_dir().join(format!("bd-mig3-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let d = |w: &str| format!("<d:entry d:title=\"{w}\">x</d:entry>");
+        for id in ["bad", "good"] {
+            pack_and_index(&data, id, vec![("a".into(), vec![d("a")])]).unwrap();
+            crate::store::register_dict(&data, id, id).unwrap();
+            std::fs::remove_file(data.index(id)).unwrap();
+        }
+        std::fs::write(data.pack("bad"), b"not a gzip member").unwrap();
+        let err = run(&data, &dir, Backup::Keep).unwrap_err();
+        assert!(format!("{err}").contains("bad"));
+        assert!(
+            lookup::index_ok(&data, "good"),
+            "the second dictionary was still rebuilt"
+        );
+        assert!(Job::Migrate.failed_path(&data).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_remembered_keep_backup_survives_into_a_later_migration() {
+        let dir = std::env::temp_dir().join(format!("bd-mig4-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let html = data.legacy_html("old");
+        std::fs::create_dir_all(&html).unwrap();
+        std::fs::write(
+            html.join("a.html"),
+            "<html><body><d:entry d:title=\"a\">x</d:entry></body></html>",
+        )
+        .unwrap();
+        crate::store::register_dict(&data, "Old", "old").unwrap();
+        remember_backup(&data, Backup::Keep).unwrap();
+        // the background job started by a later lookup passes the default policy
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(lookup::index_ok(&data, "old"));
+        assert!(html.join("a.html").exists(), "the old pages were kept");
+        assert!(
+            !keep_marker(&data).exists(),
+            "forgotten once a migration succeeds"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

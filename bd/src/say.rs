@@ -284,11 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn playback_variants_are_distinct() {
-        assert_ne!(Playback::Play, Playback::Skip);
-    }
-
-    #[test]
     fn encoding() {
         assert_eq!(uri_encode("<a b='é'>"), "%3Ca%20b%3D%27%C3%A9%27%3E");
     }

@@ -1,5 +1,5 @@
 //! Writing a dictionary's data: the compressed definition pack and its search index.
-use crate::store::{lock_exclusive, sibling, DataDir};
+use crate::store::{lock_exclusive, sibling, temp_path, DataDir};
 use crate::{index, item, ui};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -111,11 +111,64 @@ fn sync(file: std::fs::File) -> Result<()> {
     file.sync_all().context("syncing to disk")
 }
 
+/// The dictionary's index, if it opens and matches the pack it was built from.
+pub fn open_paired(data: &DataDir, id: &str) -> Option<index::Index> {
+    let ix = index::Index::open(data.index(id)).ok()?;
+    let paired = match ix.pack_len() {
+        None => true,
+        Some(want) => std::fs::metadata(data.pack(id)).is_ok_and(|m| m.len() == want),
+    };
+    paired.then_some(ix)
+}
+
+/// One step of publishing a new pack and index.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    RemoveIndex,
+    RenamePack,
+    RenameIndex,
+}
+
+/// The order a rebuild is published in. The old index goes first, so whatever point a crash
+/// stops at, `index.bin` is either missing (rebuilt from the pack by the next lookup) or pairs
+/// with `defs.pack`; it never describes a pack it was not built from.
+const PUBLISH: [Step; 3] = [Step::RemoveIndex, Step::RenamePack, Step::RenameIndex];
+
+/// Paths a rebuild publishes from and to.
+#[derive(Debug)]
+struct Publish {
+    pack_tmp: PathBuf,
+    pack: PathBuf,
+    index_new: PathBuf,
+    index: PathBuf,
+}
+
+impl Publish {
+    fn run(&self, steps: &[Step]) -> Result<()> {
+        for step in steps {
+            match step {
+                Step::RemoveIndex => match std::fs::remove_file(&self.index) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e)
+                            .with_context(|| format!("removing {}", self.index.display()));
+                    }
+                    _ => {}
+                },
+                Step::RenamePack => std::fs::rename(&self.pack_tmp, &self.pack)
+                    .with_context(|| format!("replacing {}", self.pack.display()))?,
+                Step::RenameIndex => std::fs::rename(&self.index_new, &self.index)
+                    .with_context(|| format!("replacing {}", self.index.display()))?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Compress every definition into one pack file (one gzip member each) and
 /// build the search index. Returns the number of documents.
-/// Holds the dictionary's lock throughout; the new pack and index are renamed into place back to
-/// back, pack first. A lookup that pairs the old index with the new pack fails the title check in
-/// `lookup::read_definition` and shows "Definition unavailable" for that hit.
+/// Holds the dictionary's lock throughout and publishes in [`PUBLISH`] order. A lookup that had
+/// the old index open and reads the new pack fails the title check in `cache::read_definition`
+/// and shows "Definition unavailable" for that hit.
 pub fn pack_and_index(
     data: &DataDir,
     id: &str,
@@ -123,15 +176,13 @@ pub fn pack_and_index(
 ) -> Result<usize> {
     std::fs::create_dir_all(data.dict_dir(id))?;
     let _lock = lock_exclusive(&data.dict_lock(id))?;
-    let pack_path = data.pack(id);
-    let pack_tmp = sibling(&pack_path, "tmp");
-    let index_path = data.index(id);
-    let index_new = sibling(&index_path, "new");
-    let _cleanup = RemoveOnDrop(vec![
-        pack_tmp.clone(),
-        index_new.clone(),
-        sibling(&index_new, "tmp"),
-    ]);
+    let publish = Publish {
+        pack_tmp: temp_path(&data.pack(id)),
+        pack: data.pack(id),
+        index_new: sibling(&data.index(id), "new"),
+        index: data.index(id),
+    };
+    let _cleanup = RemoveOnDrop(vec![publish.pack_tmp.clone(), publish.index_new.clone()]);
 
     let mut namer = Namer::default();
     let docs: Vec<Doc> = words
@@ -149,7 +200,7 @@ pub fn pack_and_index(
     let mut prog = ui::Progress::new(data, "Packing definitions & building index");
     let sel = item::Sel::new();
     let mut builder = index::Builder::new();
-    let mut pack = std::io::BufWriter::new(std::fs::File::create(&pack_tmp)?);
+    let mut pack = std::io::BufWriter::new(std::fs::File::create(&publish.pack_tmp)?);
     let mut offset: u64 = 0;
     let mut done = 0;
     for group in docs.chunks(CHUNK) {
@@ -176,17 +227,20 @@ pub fn pack_and_index(
 
     ui::notify(data, "Writing the search index", "almost done…");
     builder.set_pack_len(offset);
-    builder.finish(&index_new)?;
-    std::fs::rename(&pack_tmp, &pack_path)?;
-    std::fs::rename(&index_new, &index_path)?;
+    builder.finish(&publish.index_new)?;
+    publish.run(&PUBLISH)?;
     prog.done();
     Ok(total)
 }
 
 /// Rebuild only the search index of a dictionary from its existing pack
-/// (the pack alone holds every definition, in import order).
+/// (the pack alone holds every definition, in import order). Does nothing when, once the
+/// dictionary's lock is held, the index already pairs with the pack (an import just wrote it).
 pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     let _lock = lock_exclusive(&data.dict_lock(id))?;
+    if let Some(ix) = open_paired(data, id) {
+        return Ok(ix.n);
+    }
     let pack_path = data.pack(id);
     let buf =
         std::fs::read(&pack_path).with_context(|| format!("reading {}", pack_path.display()))?;
@@ -336,6 +390,17 @@ mod tests {
     }
 
     #[test]
+    fn a_reindex_queued_behind_an_import_keeps_the_index_it_wrote() {
+        use std::os::unix::fs::MetadataExt;
+        let data = tmp_data("requeue");
+        pack_and_index(&data, "dict", words_set("w", 5)).unwrap();
+        let before = std::fs::metadata(data.index("dict")).unwrap().ino();
+        assert_eq!(reindex_from_pack(&data, "dict").unwrap(), 5);
+        assert_eq!(std::fs::metadata(data.index("dict")).unwrap().ino(), before);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
     fn import_and_reindex_record_the_pack_length() {
         let data = tmp_data("packlen");
         pack_and_index(&data, "dict", colliding_words()).unwrap();
@@ -357,16 +422,81 @@ mod tests {
     #[test]
     fn failed_build_leaves_no_temp_files() {
         let data = tmp_data("failbuild");
-        // a non-empty directory where the final index goes makes the last rename fail
+        // a non-empty directory where the final index goes makes publishing fail
         std::fs::create_dir_all(data.index("dict").join("x")).unwrap();
         assert!(pack_and_index(&data, "dict", words_set("w", 5)).is_err());
-        for f in ["defs.pack.tmp", "index.bin.new", "index.bin.new.tmp"] {
-            assert!(
-                !data.dict_dir("dict").join(f).exists(),
-                "{f} was left behind"
-            );
-        }
+        let left: Vec<_> = std::fs::read_dir(data.dict_dir("dict"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["index.bin"], "temp files were left behind");
         std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    /// Titles of every index entry as read back from the pack, or `None` when there is no index.
+    fn pack_titles(data: &DataDir, id: &str) -> Option<Vec<bool>> {
+        let idx = index::Index::open(data.index(id)).ok()?;
+        let pack = std::fs::read(data.pack(id)).unwrap();
+        Some(
+            (0..idx.n as u32)
+                .map(|i| {
+                    let d = idx.doc(i);
+                    let end = (d.off + d.len) as usize;
+                    end <= pack.len()
+                        && gunzip_member(&pack[d.off as usize..end]).is_ok_and(|(h, _)| {
+                            String::from_utf8_lossy(&h)
+                                .contains(&format!("d:title=\"{}\"", d.title))
+                        })
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_rebuild_stopped_at_any_step_never_pairs_an_index_with_another_pack() {
+        // same entries reordered: the new pack has exactly the old pack's length
+        let a = vec![
+            ("a".to_string(), vec![defn("a", 3)]),
+            ("b".to_string(), vec![defn("b", 5)]),
+        ];
+        let b: Vec<_> = a.iter().rev().cloned().collect();
+        for stop in 0..=PUBLISH.len() {
+            let data = tmp_data("publish");
+            pack_and_index(&data, "dict", a.clone()).unwrap();
+            let old_len = std::fs::metadata(data.pack("dict")).unwrap().len();
+            // build the new generation's files, then publish only the first `stop` steps
+            let mut builder = index::Builder::new();
+            let sel = item::Sel::new();
+            let mut blob = vec![];
+            for (w, defs) in &b {
+                let gz = gzip(defs[0].as_bytes()).unwrap();
+                let mut p = item::prepare(&sel, w, &entry_name(w, 0), &defs[0]);
+                p.rec.off = blob.len() as u64;
+                p.rec.len = gz.len() as u64;
+                blob.extend(gz);
+                builder.add(&p);
+            }
+            assert_eq!(blob.len() as u64, old_len);
+            builder.set_pack_len(blob.len() as u64);
+            let publish = Publish {
+                pack_tmp: temp_path(&data.pack("dict")),
+                pack: data.pack("dict"),
+                index_new: sibling(&data.index("dict"), "new"),
+                index: data.index("dict"),
+            };
+            std::fs::write(&publish.pack_tmp, &blob).unwrap();
+            builder.finish(&publish.index_new).unwrap();
+            publish.run(&PUBLISH[..stop]).unwrap();
+            if let Some(ok) = pack_titles(&data, "dict") {
+                assert!(
+                    ok.iter().all(|&o| o),
+                    "stopped after {stop} steps: index and pack disagree"
+                );
+                assert!(crate::lookup::index_ok(&data, "dict"));
+            }
+            std::fs::remove_dir_all(data.path()).unwrap();
+        }
     }
 
     #[test]

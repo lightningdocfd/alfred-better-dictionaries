@@ -1,18 +1,19 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
-//! Layout (version 2; all integers little-endian):
-//!   header  : magic[8] | n_docs u32 | pack_len u32 | 5 x (offset u64, len u64)
+//! Layout (version 3; all integers little-endian):
+//!   header  : magic[8] | n_docs u32 | reserved u32 | pack_len u64 | 5 x (offset u64, len u64)
 //!             (`pack_len` is the byte length of the paired `defs.pack`; 0 = unknown)
 //!   section 0: doc offsets   u64 x (n+1)       into section 1
 //!   section 1: doc records   varint-prefixed strings + varints
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
-//!   section 3: head terms    words of titles + inflected forms
+//!   section 3: head terms    words of titles + inflected forms (every `.infg .inf`)
 //!   section 4: full terms    words of the definition text (common words dropped)
 //!
 //! A term section is: n u32 | term_off u32 x (n+1) | post_off u64 x (n+1) |
 //! term bytes | postings. Terms are sorted (byte order), postings are
 //! varint delta-coded.  Head postings store `doc << 1 | in_title`.
 use crate::item::Prepared;
+use crate::store::{write_atomic_with, Durability};
 use crate::text::tokens;
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
@@ -20,11 +21,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"BDIDX002";
+/// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
+const MAGIC: &[u8; 8] = b"BDIDX003";
 /// Largest doc id a head posting (`doc << 1 | in_title`) can hold.
 const MAX_DOCS: u32 = u32::MAX >> 1;
-const HEADER_LEN: usize = 8 + 4 + 4 + 5 * 16;
+/// Byte offset of the section table in the header.
+const SECTION_TABLE: usize = 8 + 4 + 4 + 8;
+const HEADER_LEN: usize = SECTION_TABLE + 5 * 16;
 
+/// Append `v` as a little-endian base-128 varint.
 pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
@@ -33,6 +38,7 @@ pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+/// Decode one varint written by [`write_varint`] (at most 10 bytes for a `u64`).
 pub fn read_varint(b: &[u8], pos: &mut usize) -> u64 {
     let mut v = 0u64;
     let mut shift = 0;
@@ -40,7 +46,7 @@ pub fn read_varint(b: &[u8], pos: &mut usize) -> u64 {
         let c = b[*pos];
         *pos += 1;
         v |= ((c & 0x7f) as u64) << shift;
-        if c & 0x80 == 0 || shift >= 56 {
+        if c & 0x80 == 0 || shift >= 63 {
             break;
         }
         shift += 7;
@@ -199,7 +205,6 @@ impl Builder {
         }
         let n = self.keys.len();
         let n32 = u32::try_from(n).context("index: too many documents")?;
-        let pack_len = u32::try_from(self.pack_len).context("index: pack file too large")?;
         let mut doc_offsets: Vec<u8> = Vec::with_capacity((n + 1) * 8);
         for o in &self.doc_offsets {
             doc_offsets.extend(o.to_le_bytes());
@@ -227,30 +232,21 @@ impl Builder {
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(MAGIC);
         header.extend(n32.to_le_bytes());
-        header.extend(pack_len.to_le_bytes());
+        header.extend(0u32.to_le_bytes());
+        header.extend(self.pack_len.to_le_bytes());
         let mut off = HEADER_LEN as u64;
         for s in sections {
             header.extend(off.to_le_bytes());
             header.extend((s.len() as u64).to_le_bytes());
             off += s.len() as u64;
         }
-        let tmp = crate::store::sibling(path, "tmp");
-        {
-            let mut f = std::io::BufWriter::new(
-                std::fs::File::create(&tmp)
-                    .with_context(|| format!("creating {}", tmp.display()))?,
-            );
+        write_atomic_with(path, Durability::Sync, |f| {
             f.write_all(&header)?;
             for s in sections {
                 f.write_all(s)?;
             }
-            f.flush()?;
-            f.get_ref()
-                .sync_all()
-                .with_context(|| format!("syncing {}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -402,7 +398,7 @@ pub struct DocView<'a> {
 pub struct Index {
     mmap: Mmap,
     pub n: usize,
-    pack_len: u32,
+    pack_len: u64,
     sec: [(usize, usize); 5],
 }
 
@@ -422,7 +418,7 @@ impl Index {
         let n = u32_at(&mmap, 2) as usize;
         let mut sec = [(0, 0); 5];
         for (i, s) in sec.iter_mut().enumerate() {
-            let base = 16 + i * 16;
+            let base = SECTION_TABLE + i * 16;
             let off = u64::from_le_bytes(le_bytes(&mmap, base)) as usize;
             let len = u64::from_le_bytes(le_bytes(&mmap, base + 8)) as usize;
             if off.checked_add(len).is_none_or(|e| e > mmap.len()) {
@@ -430,7 +426,7 @@ impl Index {
             }
             *s = (off, len);
         }
-        let pack_len = u32_at(&mmap, 3);
+        let pack_len = u64_at(&mmap, 2);
         let ix = Index {
             mmap,
             n,
@@ -463,7 +459,7 @@ impl Index {
 
     /// Byte length of the paired `defs.pack` recorded at build time (`None` if unknown).
     pub fn pack_len(&self) -> Option<u64> {
-        (self.pack_len != 0).then_some(u64::from(self.pack_len))
+        (self.pack_len != 0).then_some(self.pack_len)
     }
 
     fn section(&self, i: usize) -> &[u8] {
@@ -560,7 +556,7 @@ mod tests {
     }
 
     fn sec(bytes: &[u8], i: usize) -> (usize, usize) {
-        let b = 16 + i * 16;
+        let b = SECTION_TABLE + i * 16;
         (
             u64::from_le_bytes(le_bytes(bytes, b)) as usize,
             u64::from_le_bytes(le_bytes(bytes, b + 8)) as usize,
@@ -595,7 +591,7 @@ mod tests {
         .is_err());
         // the head section is cut short
         assert!(open_patched("short", |b| {
-            let at = 16 + 3 * 16 + 8;
+            let at = SECTION_TABLE + 3 * 16 + 8;
             b[at..at + 8].copy_from_slice(&10u64.to_le_bytes());
         })
         .is_err());
@@ -610,12 +606,12 @@ mod tests {
     #[test]
     fn open_rejects_corrupt_doc_tables() {
         assert!(open_patched("docs", |b| {
-            let at = 16 + 8;
+            let at = SECTION_TABLE + 8;
             b[at..at + 8].copy_from_slice(&16u64.to_le_bytes());
         })
         .is_err());
         assert!(open_patched("order", |b| {
-            let at = 16 + 2 * 16 + 8;
+            let at = SECTION_TABLE + 2 * 16 + 8;
             b[at..at + 8].copy_from_slice(&8u64.to_le_bytes());
         })
         .is_err());
@@ -690,13 +686,31 @@ mod tests {
         b.finish(&path).unwrap();
         assert_eq!(Index::open(&path).unwrap().pack_len(), Some(1234));
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&0u64.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(Index::open(&path).unwrap().pack_len(), None);
+        let big = u64::from(u32::MAX) + 1;
         let mut b = Builder::new();
-        b.set_pack_len(u64::from(u32::MAX) + 1);
-        assert!(b.finish(&path).is_err());
+        b.set_pack_len(big);
+        b.finish(&path).unwrap();
+        assert_eq!(
+            Index::open(&path).unwrap().pack_len(),
+            Some(big),
+            "packs past 4 GiB"
+        );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn varints_round_trip_the_whole_u64_range() {
+        for v in [0, 127, 128, 1 << 56, (1 << 63) - 1, 1 << 63, u64::MAX] {
+            let mut buf = Vec::new();
+            write_varint(&mut buf, v);
+            buf.push(0x2a);
+            let mut pos = 0;
+            assert_eq!(read_varint(&buf, &mut pos), v);
+            assert_eq!(buf[pos], 0x2a, "{v} left the reader mid-varint");
+        }
     }
 
     #[test]

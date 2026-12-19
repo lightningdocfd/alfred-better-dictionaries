@@ -234,16 +234,22 @@ fn execute(command: Command) -> Result<()> {
         }
         Command::Setup { data } => setup::run(&data_dir(data, &wf_dir)?, &wf_dir),
         Command::Search { id, query, data } => {
-            println!(
-                "{}",
-                lookup::search_dict(&data_dir(data, &wf_dir)?, &id, &query)?
-            );
+            let out = script_filter(data_dir(data, &wf_dir), |data| {
+                lookup::search_dict(data, &id, &query)
+            });
+            println!("{out}");
             Ok(())
         }
         Command::Lookup { query, data } => {
-            let data = data_dir(data, &wf_dir)?;
-            println!("{}", lookup::lookup(&data, &wf_dir, &query)?);
-            lookup::prune_cache(&data);
+            let data = data_dir(data, &wf_dir);
+            let opened = data.as_ref().ok().cloned();
+            println!(
+                "{}",
+                script_filter(data, |data| lookup::lookup(data, &wf_dir, &query))
+            );
+            if let Some(data) = opened {
+                lookup::prune_cache(&data);
+            }
             Ok(())
         }
         Command::TextView { page, data } => {
@@ -258,10 +264,11 @@ fn execute(command: Command) -> Result<()> {
             migrate,
             backup,
         } => pkg::upgrade(Path::new(&repo), dest.as_deref().map(Path::new), |dest| {
-            if !migrate {
-                return Ok(());
-            }
             let data = env::data_dir(dest)?;
+            if !migrate {
+                // the migration a later lookup starts must still honour --keep-backup
+                return migrate::remember_backup(&data, backup);
+            }
             if Job::Migrate.is_running(&data) {
                 bail!("an upgrade of the dictionaries is already running; try again when it has finished");
             }
@@ -292,9 +299,25 @@ fn execute(command: Command) -> Result<()> {
     }
 }
 
+/// Script-filter output for Alfred: a data folder that cannot be opened, or a failed search,
+/// becomes a message row, since Alfred shows nothing for a script filter that prints no JSON.
+fn script_filter(
+    data: Result<DataDir>,
+    search: impl FnOnce(&DataDir) -> Result<serde_json::Value>,
+) -> serde_json::Value {
+    let (title, err) = match data {
+        Err(e) => ("The workflow data folder is not usable", e),
+        Ok(data) => match search(&data) {
+            Ok(v) => return v,
+            Err(e) => ("The search failed", e),
+        },
+    };
+    json!({"items": [{"title": title, "subtitle": format!("{err:#}"), "valid": false}]})
+}
+
 /// Alfred JSON listing the installed dictionaries that are not imported yet.
 fn list_unimported(data: &DataDir) -> Result<()> {
-    let imported: Vec<String> = imported_dicts(data).into_iter().map(|d| d.title).collect();
+    let imported: Vec<String> = imported_dicts(data)?.into_iter().map(|d| d.title).collect();
     let mut items = vec![];
     for p in dict::all_paths() {
         match dict::read_info(&p) {
@@ -408,6 +431,26 @@ mod tests {
                 data: None
             }
         );
+    }
+
+    #[test]
+    fn a_data_folder_that_cannot_be_created_still_gives_alfred_a_row() {
+        let file = std::env::temp_dir().join(format!("bd-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "a file where the folder should be").unwrap();
+        let out = script_filter(data_dir(Some(file.join("data")), Path::new(".")), |_| {
+            panic!("never searched")
+        });
+        assert_eq!(out["items"][0]["valid"], false);
+        assert!(out["items"][0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("not usable"));
+        let failed = script_filter(DataDir::new("/x"), |_| bail!("imported.json is damaged"));
+        assert!(failed["items"][0]["subtitle"]
+            .as_str()
+            .unwrap()
+            .contains("damaged"));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

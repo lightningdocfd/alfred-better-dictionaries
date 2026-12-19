@@ -1,6 +1,6 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{lock_exclusive, register_dict, DataDir};
+use crate::store::{register_dict, share_data, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -13,7 +13,9 @@ pub enum Objects {
 }
 
 /// Import the dictionary at `dict_path`; an id that is already imported is rebuilt in place.
+/// Holds the data folder shared throughout, so a factory reset never runs halfway through.
 pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects) -> Result<()> {
+    let _writing = share_data(data)?;
     let info = dict::read_info(dict_path)?;
     let id = dict::id_of(&info);
     let name = dict::name_of(&info);
@@ -28,7 +30,7 @@ pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects)
     let added = register_dict(data, &name, &id)?;
     if objects == Objects::Create {
         // two imports at once must not both load, edit and save the same plist
-        let _wf_lock = lock_exclusive(&data.file("workflow.lock"))?;
+        let _wf_lock = graph::lock_workflow(wf_dir)?;
         let plist = wf_dir.join("info.plist");
         if !Graph::load(&plist)?.has_search_for(&id) {
             create_workflow_objects(&plist, &name, &id)?;
