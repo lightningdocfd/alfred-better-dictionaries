@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use flate2::read::ZlibDecoder;
 use std::io::Read;
+use std::path::Path;
 
 fn int_at(d: &[u8], pos: usize) -> Result<i32> {
     let b = d.get(pos..pos + 4).context("Body.data truncated")?;
@@ -10,8 +11,8 @@ fn int_at(d: &[u8], pos: usize) -> Result<i32> {
 }
 
 /// Every definition (an `<d:entry ...>` XML string) in the file.
-pub fn definitions(path: &str) -> Result<Vec<String>> {
-    let data = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+pub fn definitions(path: &Path) -> Result<Vec<String>> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let limit = 0x40usize.saturating_add(int_at(&data, 0x40)?.max(0) as usize);
     // Two header layouts: body at 0x60 or at 0x44.
     let mut pos = if (int_at(&data, 0x44)?, int_at(&data, 0x48)?) == (0, -1) {

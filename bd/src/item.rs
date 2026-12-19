@@ -34,6 +34,7 @@ pub fn base16(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02X}")).collect()
 }
 
+#[derive(Debug)]
 pub struct Sel {
     def: Selector,
     forms: Selector,
@@ -42,8 +43,13 @@ pub struct Sel {
 }
 
 impl Sel {
+    /// The selectors, parsed once per run.
+    #[expect(
+        clippy::expect_used,
+        reason = "the selectors are literals and always parse"
+    )]
     pub fn new() -> Self {
-        let p = |s: &str| Selector::parse(s).unwrap();
+        let p = |s: &str| Selector::parse(s).expect("literal selector");
         Sel {
             def: p(r#"[d\:def="1"]"#),
             forms: p(".infg"),
@@ -67,6 +73,7 @@ pub struct DocRec {
 }
 
 /// A document ready to be added to the index builder.
+#[derive(Debug)]
 pub struct Prepared {
     pub rec: DocRec,
     /// unique, sorted search terms of the (truncated) full text
