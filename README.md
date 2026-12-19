@@ -61,15 +61,18 @@ is 929 MB down to 103 MB, and the 480 MB of HTML becomes the 79 MB pack, about
 6× smaller, with nothing pre-rendered.
 
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
-*run*), title prefix, title words, typo-tolerant match (fewer edits first), then the words of the
+*run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
+typo-tolerant match (fewer edits first), then the words of the
 definition. For multi-word queries, entries whose title is the query or part
 of it come first, and the fallback weights rare words above common ones and
 ignores function words (`run away` returns *run*, `kick the bucket` returns
 *croak* and *expire*). Output is deterministic.
 
 **Dependencies.** `bd` builds from a handful of well-known crates, and CI runs
-`cargo deny` (advisories, licenses, sources) on every push, so an unmaintained
-or vulnerable dependency fails the build. Search results and the generated
+`cargo deny` (advisories, licenses, sources) on every push, and a release is
+published only when formatting, clippy (warnings denied), the tests on Linux and
+macOS, the audit and shellcheck all pass, so an unmaintained or vulnerable
+dependency blocks the release. Search results and the generated
 HTML were verified byte-identical across the last dependency upgrade.
 
 **Caveats.** Timings are from one machine; the original's import time is a
@@ -119,7 +122,7 @@ the built-in dictionary and thesaurus up again.
  - Searches take a few milliseconds: the index is a single file per
    dictionary that is memory-mapped on demand. Results are ranked: exact
    title, then inflected forms ("ran" finds *run*), then title prefixes
-   and words, then typos, then the words of the definition itself.
+   and words, then sub-phrases and typos, then the words of the definition itself.
 
  - Works with Alfred 5 and 6.
 

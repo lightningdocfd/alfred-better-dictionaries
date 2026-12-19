@@ -4,5 +4,5 @@
 #   ./upgrade.sh [workflow folder] [--no-migrate] [--keep-backup]
 set -euo pipefail
 cd "$(dirname "$0")"
-(cd bd && cargo build --release --locked)
+(cd bd && cargo build --release --locked --target-dir target)
 exec bd/target/release/bd upgrade . "$@"

@@ -146,7 +146,7 @@ fn classify(ix: &Index, doc: u32, qt: &[String], qn: &str) -> u64 {
 }
 
 /// Sorted, de-duplicated docs for one query word as `(doc, in_title)`.
-fn head_docs(t: &Terms, tok: &str, prefix: bool) -> Vec<(u32, bool)> {
+fn head_docs(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<(u32, bool)> {
     let (lo, hi) = if prefix {
         let (lo, hi) = t.prefix_range(tok.as_bytes());
         (lo, hi.min(lo + TERM_EXPANSION_CAP))
@@ -159,7 +159,7 @@ fn head_docs(t: &Terms, tok: &str, prefix: bool) -> Vec<(u32, bool)> {
     collect_head(t, lo..hi)
 }
 
-fn collect_head(t: &Terms, terms: impl Iterator<Item = usize>) -> Vec<(u32, bool)> {
+fn collect_head(t: &Terms<'_>, terms: impl Iterator<Item = usize>) -> Vec<(u32, bool)> {
     let mut v: Vec<(u32, bool)> = vec![];
     for i in terms {
         v.extend(t.postings(i).into_iter().map(|x| (x >> 1, x & 1 == 1)));
@@ -175,7 +175,7 @@ fn collect_head(t: &Terms, terms: impl Iterator<Item = usize>) -> Vec<(u32, bool
     out
 }
 
-fn full_docs(t: &Terms, tok: &str, prefix: bool) -> Vec<u32> {
+fn full_docs(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<u32> {
     let (lo, hi) = if prefix && tok.chars().count() >= 3 {
         let (lo, hi) = t.prefix_range(tok.as_bytes());
         (lo, hi.min(lo + TERM_EXPANSION_CAP / 3))
@@ -251,7 +251,7 @@ fn typos_allowed(tok: &str) -> usize {
 
 /// Terms within the typo budget of `tok`, nearest first (then term order), capped at
 /// `TERM_EXPANSION_CAP`. For the last word, also terms whose *beginning* is within budget.
-fn fuzzy_terms(t: &Terms, tok: &str, prefix: bool) -> Vec<usize> {
+fn fuzzy_terms(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<usize> {
     let k = typos_allowed(tok);
     let Some(&first) = tok.as_bytes().first() else {
         return vec![];
@@ -416,7 +416,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         if !lists.is_empty() && lists.iter().all(|l| !l.is_empty()) {
             lists.sort_by_key(|l| l.len());
             let mut it = lists.into_iter();
-            let mut acc = it.next().unwrap();
+            let mut acc = it.next().unwrap_or_default();
             for l in it {
                 acc.retain(|d| l.binary_search(d).is_ok());
             }

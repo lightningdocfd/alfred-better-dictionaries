@@ -410,6 +410,8 @@ impl Index {
     pub fn open(path: impl AsRef<Path>) -> Result<Index> {
         let path = path.as_ref();
         let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: bd replaces index files only by rename, never by writing in place, so the
+        // mapped file is not truncated or modified while mapped.
         let mmap = unsafe { Mmap::map(&f)? };
         if mmap.len() < HEADER_LEN || &mmap[..8] != MAGIC {
             bail!(

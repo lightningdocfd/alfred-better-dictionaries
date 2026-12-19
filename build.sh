@@ -9,7 +9,7 @@ PANE_VERSION=0.2.14
 PANE_URL="https://github.com/mr-pennyworth/alfred-extra-pane/releases/download/${PANE_VERSION}/AlfredExtraPane.app.zip"
 PANE_SHA256=093be1cda8b2092c125d89f278f2379559b51e0224ff8375d3726a27f0c0cd83
 
-(cd bd && cargo build --release --locked)
+(cd bd && cargo build --release --locked --target-dir target)
 
 if [ ! -d AlfredExtraPane.app ]; then
   tmp=$(mktemp -d)
