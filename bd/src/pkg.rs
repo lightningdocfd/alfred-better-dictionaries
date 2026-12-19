@@ -2,7 +2,7 @@
 //! upgrade of an installed workflow), replacing the old Python scripts.
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::graph;
 
@@ -19,8 +19,18 @@ pub const FILES: &[&str] = &[
     "search.sh",
     "setup.sh",
 ];
-/// Scripts refreshed on upgrade.
-const SCRIPTS: &[&str] = &["lookup.sh", "search.sh", "sayipa.sh", "setup.sh"];
+/// The workflow file whose settings belong to the installed copy; `upgrade` patches it instead of replacing it.
+const PLIST: &str = "info.plist";
+/// The bundled live-preview app, replaced as a whole directory on upgrade.
+const APP: &str = "AlfredExtraPane.app";
+/// Config keys that make up how a script object runs; they are patched together.
+const SCRIPT_KEYS: [&str; 5] = ["type", "scriptargtype", "escaping", "script", "scriptfile"];
+/// Further script-filter settings refreshed alongside `SCRIPT_KEYS`.
+const FILTER_KEYS: [&str; 3] = [
+    "alfredfiltersresults",
+    "alfredfiltersresultsmatchmode",
+    "subtext",
+];
 /// Left behind by older versions.
 const OBSOLETE: &[&str] = &[
     "pyapp",
@@ -107,8 +117,15 @@ pub fn make_export_ready(wf: &mut Value, readme: &str) -> Result<()> {
     Ok(())
 }
 
+/// Copy a file or directory tree, recreating symlinks rather than following them.
 fn copy_recursive(from: &Path, to: &Path) -> Result<()> {
-    if from.is_dir() {
+    let meta =
+        std::fs::symlink_metadata(from).with_context(|| format!("reading {}", from.display()))?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(from)?;
+        std::os::unix::fs::symlink(target, to)
+            .with_context(|| format!("linking {}", to.display()))?;
+    } else if meta.is_dir() {
         std::fs::create_dir_all(to)?;
         for e in std::fs::read_dir(from)? {
             let e = e?;
@@ -120,43 +137,83 @@ fn copy_recursive(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Sibling path with `suffix` appended to the file name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Replace `to` with a copy of `from`: copy to a sibling, then swap, restoring the old one if the swap fails.
+fn replace_dir(from: &Path, to: &Path) -> Result<()> {
+    let new = sibling(to, ".new");
+    let old = sibling(to, ".old");
+    let _ = std::fs::remove_dir_all(&new);
+    let _ = std::fs::remove_dir_all(&old);
+    if let Err(e) = copy_recursive(from, &new) {
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(e);
+    }
+    let had_old = std::fs::symlink_metadata(to).is_ok();
+    if had_old {
+        std::fs::rename(to, &old).with_context(|| format!("moving aside {}", to.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&new, to) {
+        if had_old {
+            let _ = std::fs::rename(&old, to);
+        }
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(e).with_context(|| format!("installing {}", to.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// Write a plist next to `path` and rename it into place, so a failed write leaves `path` untouched.
+fn write_plist_atomic(wf: &Value, path: &Path) -> Result<()> {
+    let tmp = sibling(path, ".tmp");
+    let res = wf
+        .to_file_xml(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// `bd package <repo> <out_dir>`: `<out_dir>` becomes the exportable workflow folder.
-pub fn package(repo: &str, out: &str) -> Result<()> {
+pub fn package(repo: &Path, out: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(out);
     std::fs::create_dir_all(out)?;
     for f in FILES {
-        copy_recursive(&Path::new(repo).join(f), &Path::new(out).join(f))?;
+        copy_recursive(&repo.join(f), &out.join(f))?;
     }
-    std::fs::copy(std::env::current_exe()?, format!("{out}/bd"))?;
-    let mut wf = Value::from_file(format!("{out}/info.plist"))?;
-    make_export_ready(
-        &mut wf,
-        &std::fs::read_to_string(format!("{repo}/README.md"))?,
-    )?;
+    std::fs::copy(std::env::current_exe()?, out.join("bd"))?;
+    let plist_path = out.join(PLIST);
+    let mut wf = Value::from_file(&plist_path)?;
+    make_export_ready(&mut wf, &std::fs::read_to_string(repo.join("README.md"))?)?;
     let name = wf
         .as_dictionary()
         .and_then(|d| d.get("name"))
         .and_then(|n| n.as_string())
         .unwrap_or("workflow")
         .to_string();
-    wf.to_file_xml(format!("{out}/info.plist"))?;
+    write_plist_atomic(&wf, &plist_path)?;
     println!("{name}");
     Ok(())
 }
 
 /// Alfred preference folders to search, synced location first.
-fn pref_roots(home: &str, synced: Option<&str>) -> Vec<String> {
+fn pref_roots(home: &Path, synced: Option<&str>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(s) = synced.map(str::trim).filter(|s| !s.is_empty()) {
-        let s = s.replacen('~', home, 1);
-        roots.push(format!(
-            "{}/Alfred.alfredpreferences",
-            s.trim_end_matches('/')
-        ));
+        let s = s.replacen('~', &home.to_string_lossy(), 1);
+        roots.push(Path::new(s.trim_end_matches('/')).join("Alfred.alfredpreferences"));
     }
-    roots.push(format!(
-        "{home}/Library/Application Support/Alfred/Alfred.alfredpreferences"
-    ));
+    roots.push(home.join("Library/Application Support/Alfred/Alfred.alfredpreferences"));
     roots
 }
 
@@ -177,21 +234,20 @@ fn synced_folder() -> Option<String> {
     })
 }
 
-fn find_installed() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let roots = pref_roots(&home, synced_folder().as_deref());
-    for r in roots {
-        for e in std::fs::read_dir(format!("{r}/workflows"))
+/// The installed Better Dictionaries workflow folder, if Alfred has one.
+fn find_installed() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    for r in pref_roots(&home, synced_folder().as_deref()) {
+        for e in std::fs::read_dir(r.join("workflows"))
             .into_iter()
             .flatten()
             .flatten()
         {
-            let p = e.path().join("info.plist");
-            if let Ok(Value::Dictionary(d)) = Value::from_file(&p) {
+            if let Ok(Value::Dictionary(d)) = Value::from_file(e.path().join(PLIST)) {
                 if d.get("bundleid").and_then(|b| b.as_string())
                     == Some("mr.pennyworth.betterDicts")
                 {
-                    return Some(e.path().to_string_lossy().into_owned());
+                    return Some(e.path());
                 }
             }
         }
@@ -266,7 +322,7 @@ fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
 
 /// Make an installed workflow's own plist use the new scripts, leaving every
 /// dictionary, keyword and hotkey it holds untouched.
-fn patch_plist(path: &str, new: &Value) -> Result<()> {
+fn patch_plist(path: &Path, new: &Value) -> Result<()> {
     let mut wf = Value::from_file(path)?;
     let new_objs: Vec<Value> = new
         .as_dictionary()
@@ -290,17 +346,23 @@ fn patch_plist(path: &str, new: &Value) -> Result<()> {
             ) else {
                 continue;
             };
-            for k in [
-                "script",
-                "scriptfile",
-                "alfredfiltersresults",
-                "alfredfiltersresultsmatchmode",
-                "subtext",
-            ] {
-                if oc.contains_key("script") || k == "script" {
-                    if let Some(v) = nc.get(k) {
+            if !(oc.contains_key("script") || oc.contains_key("scriptfile")) {
+                continue;
+            }
+            // How the script runs is replaced as a unit so type, arguments and body never disagree.
+            for k in SCRIPT_KEYS {
+                match nc.get(k) {
+                    Some(v) => {
                         oc.insert(k.into(), v.clone());
                     }
+                    None => {
+                        oc.remove(k);
+                    }
+                }
+            }
+            for k in FILTER_KEYS {
+                if let Some(v) = nc.get(k) {
+                    oc.insert(k.into(), v.clone());
                 }
             }
         }
@@ -309,54 +371,65 @@ fn patch_plist(path: &str, new: &Value) -> Result<()> {
     if let Some(v) = new.as_dictionary().and_then(|d| d.get("version")) {
         dict(&mut wf)?.insert("version".into(), v.clone());
     }
-    wf.to_file_xml(path)?;
-    Ok(())
+    write_plist_atomic(&wf, path)
 }
 
-/// `bd upgrade <repo> [workflow_dir]`
+/// `bd upgrade <repo> [workflow_dir]`: refresh every workflow file and patch the plist; `migrate` runs after `bd` is installed.
 pub fn upgrade(
-    repo: &str,
-    dest: Option<&str>,
-    migrate: impl FnOnce(&str, &str) -> Result<()>,
+    repo: &Path,
+    dest: Option<&Path>,
+    migrate: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let dest = match dest {
-        Some(d) => d.to_string(),
+        Some(d) => d.to_path_buf(),
         None => find_installed().context("Couldn't find the installed workflow; pass its folder (Alfred > Workflows > right-click > Open in Finder).")?,
     };
-    if !Path::new(&format!("{dest}/info.plist")).exists() {
-        bail!("{dest} has no info.plist");
+    if !dest.join(PLIST).exists() {
+        bail!("{} has no {PLIST}", dest.display());
     }
-    let new = Value::from_file(format!("{repo}/info.plist"))?;
+    let new = Value::from_file(repo.join(PLIST))?;
     let ver = new
         .as_dictionary()
         .and_then(|d| d.get("version"))
         .and_then(|v| v.as_string())
         .unwrap_or("new")
         .to_string();
-    println!("Upgrading {dest} -> {ver}");
-    for name in ["info.plist", "info.plist.orig"] {
-        let p = format!("{dest}/{name}");
-        if Path::new(&p).exists() {
-            let bak = format!("{p}.pre-{ver}");
-            if !Path::new(&bak).exists() {
+    println!("Upgrading {} -> {ver}", dest.display());
+    for name in [PLIST, "info.plist.orig"] {
+        let p = dest.join(name);
+        if p.exists() {
+            let bak = sibling(&p, &format!(".pre-{ver}"));
+            if !bak.exists() {
                 std::fs::copy(&p, &bak)?;
             }
             patch_plist(&p, &new)?;
             println!("  patched {name} (backup: {name}.pre-{ver})");
         }
     }
-    for s in SCRIPTS {
-        std::fs::copy(format!("{repo}/{s}"), format!("{dest}/{s}"))?;
+    for f in FILES.iter().filter(|f| **f != PLIST) {
+        let from = repo.join(f);
+        if *f == APP {
+            if from.exists() {
+                replace_dir(&from, &dest.join(f))?;
+            } else {
+                println!(
+                    "  {APP} not in {}; left the installed copy as is",
+                    repo.display()
+                );
+            }
+        } else {
+            std::fs::copy(&from, dest.join(f))
+                .with_context(|| format!("copying {}", from.display()))?;
+        }
     }
-    let me = std::env::current_exe()?;
-    let target = format!("{dest}/bd");
-    let tmp = format!("{dest}/bd.new");
-    std::fs::copy(&me, &tmp)?;
+    let target = dest.join("bd");
+    let tmp = dest.join("bd.new");
+    std::fs::copy(std::env::current_exe()?, &tmp)?;
     std::fs::rename(&tmp, &target)?; // atomic; also fine if the old bd is running
-    println!("  installed bd and scripts");
-    migrate(&dest, "")?;
+    println!("  installed bd and workflow files");
+    migrate(&dest)?;
     for o in OBSOLETE {
-        let p = Path::new(&dest).join(o);
+        let p = dest.join(o);
         if p.is_dir() {
             let _ = std::fs::remove_dir_all(&p);
         } else if p.exists() {
@@ -369,8 +442,11 @@ pub fn upgrade(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_text_view, patch_plist, pref_roots, uid_of, TEXT_VIEW_OBJECTS};
+    use super::{
+        add_text_view, patch_plist, pref_roots, uid_of, upgrade, FILES, PLIST, TEXT_VIEW_OBJECTS,
+    };
     use plist::Value;
+    use std::path::{Path, PathBuf};
 
     fn plist(xml: &str) -> Value {
         let doc = format!("<?xml version=\"1.0\"?><plist version=\"1.0\">{xml}</plist>");
@@ -455,7 +531,7 @@ mod tests {
         ));
         let path = std::env::temp_dir().join(format!("bd-patch-{}.plist", uuid::Uuid::new_v4()));
         old.to_file_xml(&path).unwrap();
-        patch_plist(path.to_str().unwrap(), &new).unwrap();
+        patch_plist(&path, &new).unwrap();
         let got = Value::from_file(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
@@ -469,21 +545,178 @@ mod tests {
 
     #[test]
     fn synced_folder_is_searched_before_the_default() {
-        let r = pref_roots("/Users/me", Some("~/Documents/Personal\n"));
+        let r = pref_roots(Path::new("/Users/me"), Some("~/Documents/Personal\n"));
         assert_eq!(
             r[0],
-            "/Users/me/Documents/Personal/Alfred.alfredpreferences"
+            Path::new("/Users/me/Documents/Personal/Alfred.alfredpreferences")
         );
         assert_eq!(r.len(), 2);
     }
 
     #[test]
     fn no_sync_folder_falls_back_to_application_support() {
-        let r = pref_roots("/Users/me", None);
+        let home = Path::new("/Users/me");
+        let r = pref_roots(home, None);
         assert_eq!(
             r,
-            ["/Users/me/Library/Application Support/Alfred/Alfred.alfredpreferences"]
+            [Path::new(
+                "/Users/me/Library/Application Support/Alfred/Alfred.alfredpreferences"
+            )]
         );
-        assert_eq!(pref_roots("/Users/me", Some("  ")), r);
+        assert_eq!(pref_roots(home, Some("  ")), r);
+    }
+
+    /// Scratch directory removed on drop.
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("bd-pkg-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Tmp(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SAY_UID: &str = "SAY-UID";
+
+    /// A plist with one sayipa script object, inline (type 0) or external (type 8).
+    fn say_plist(inline: bool, version: &str) -> Value {
+        let cfg = if inline {
+            "<key>type</key><integer>0</integer><key>scriptargtype</key><integer>0</integer><key>script</key><string>python3 sayipa.py</string>"
+        } else {
+            "<key>type</key><integer>8</integer><key>scriptargtype</key><integer>1</integer><key>escaping</key><integer>102</integer><key>script</key><string></string><key>scriptfile</key><string>sayipa.sh</string>"
+        };
+        plist(&format!(
+            "<dict><key>version</key><string>{version}</string><key>objects</key><array><dict><key>uid</key><string>{SAY_UID}</string><key>config</key><dict>{cfg}</dict></dict></array><key>uidata</key><dict/><key>connections</key><dict/></dict>"
+        ))
+    }
+
+    /// A release folder holding every workflow file with `tag` as content.
+    fn make_repo(root: &Path, tag: &str) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("AlfredExtraPane.app/Contents")).unwrap();
+        for f in FILES
+            .iter()
+            .filter(|f| **f != PLIST && **f != "AlfredExtraPane.app")
+        {
+            std::fs::write(repo.join(f), format!("{f} {tag}")).unwrap();
+        }
+        std::fs::write(repo.join("AlfredExtraPane.app/Contents/exe"), tag).unwrap();
+        say_plist(false, "2.0")
+            .to_file_xml(repo.join(PLIST))
+            .unwrap();
+        repo
+    }
+
+    /// An installed workflow folder holding the `old` copy of everything.
+    fn make_installed(root: &Path) -> PathBuf {
+        let dest = root.join("installed");
+        std::fs::create_dir_all(dest.join("AlfredExtraPane.app/Contents")).unwrap();
+        for f in FILES
+            .iter()
+            .filter(|f| **f != PLIST && **f != "AlfredExtraPane.app")
+        {
+            std::fs::write(dest.join(f), format!("{f} old")).unwrap();
+        }
+        std::fs::write(dest.join("AlfredExtraPane.app/Contents/exe"), "old").unwrap();
+        std::fs::write(dest.join("AlfredExtraPane.app/Contents/stale"), "old").unwrap();
+        say_plist(true, "1.0")
+            .to_file_xml(dest.join(PLIST))
+            .unwrap();
+        dest
+    }
+
+    fn say_config(plist_path: &Path) -> plist::Dictionary {
+        let v = Value::from_file(plist_path).unwrap();
+        v.as_dictionary().unwrap()["objects"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap()["config"]
+            .as_dictionary()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn upgrade_refreshes_every_workflow_file_and_the_app() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        for f in [
+            "dict-entry.css",
+            "extra-pane-config.json",
+            "lookup.sh",
+            "sayipa.sh",
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(dest.join(f)).unwrap(),
+                format!("{f} new")
+            );
+        }
+        let app = dest.join("AlfredExtraPane.app/Contents");
+        assert_eq!(std::fs::read_to_string(app.join("exe")).unwrap(), "new");
+        assert!(!app.join("stale").exists());
+        assert!(!dest.join("AlfredExtraPane.app.new").exists());
+        assert!(!dest.join("AlfredExtraPane.app.old").exists());
+        assert!(dest.join("bd").exists());
+    }
+
+    #[test]
+    fn upgrade_without_an_app_in_the_repo_keeps_the_installed_one() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        std::fs::remove_dir_all(repo.join("AlfredExtraPane.app")).unwrap();
+        let dest = make_installed(&t.0);
+        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        let exe = dest.join("AlfredExtraPane.app/Contents/exe");
+        assert_eq!(std::fs::read_to_string(exe).unwrap(), "old");
+    }
+
+    #[test]
+    fn upgrade_moves_an_inline_script_object_to_the_external_script_form() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        let c = say_config(&dest.join(PLIST));
+        assert_eq!(c["type"].as_signed_integer(), Some(8));
+        assert_eq!(c["scriptargtype"].as_signed_integer(), Some(1));
+        assert_eq!(c["escaping"].as_signed_integer(), Some(102));
+        assert_eq!(c["script"].as_string(), Some(""));
+        assert_eq!(c["scriptfile"].as_string(), Some("sayipa.sh"));
+        let v = Value::from_file(dest.join(PLIST)).unwrap();
+        assert_eq!(
+            v.as_dictionary().unwrap()["version"].as_string(),
+            Some("2.0")
+        );
+        assert!(dest.join("info.plist.pre-2.0").exists());
+        assert!(!dest.join("info.plist.tmp").exists());
+    }
+
+    #[test]
+    fn a_failed_plist_write_leaves_the_original_intact() {
+        let t = Tmp::new();
+        let dest = make_installed(&t.0);
+        let path = dest.join(PLIST);
+        let before = std::fs::read(&path).unwrap();
+        // a directory squats on the temp name, so the new plist cannot be written
+        std::fs::create_dir(dest.join("info.plist.tmp")).unwrap();
+        assert!(patch_plist(&path, &say_plist(false, "2.0")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_failed_upgrade_leaves_the_original_plist_intact() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        let before = std::fs::read(dest.join(PLIST)).unwrap();
+        std::fs::create_dir(dest.join("info.plist.tmp")).unwrap();
+        assert!(upgrade(&repo, Some(&dest), |_| Ok(())).is_err());
+        assert_eq!(std::fs::read(dest.join(PLIST)).unwrap(), before);
     }
 }
