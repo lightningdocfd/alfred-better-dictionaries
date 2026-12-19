@@ -1,0 +1,412 @@
+//! Command-line parsing and dispatch. Each subcommand does its work in its own module.
+use crate::import::{self, Objects};
+use crate::migrate::{self, Backup};
+use crate::store::{imported_dicts, DataDir, Job};
+use crate::{dict, env, lookup, pkg, reset, say, setup, ui};
+use anyhow::{bail, Context, Result};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "usage: bd <import|search|lookup|setup|list-unimported|migrate|text-view|factory-reset|package|upgrade|say-ipa|version> ...";
+
+/// One parsed `bd` invocation. A missing `data` means the workflow's default data folder.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Import {
+        dict: PathBuf,
+        data: Option<PathBuf>,
+    },
+    ListUnimported {
+        data: Option<PathBuf>,
+    },
+    Migrate {
+        data: Option<PathBuf>,
+        backup: Backup,
+    },
+    Setup {
+        data: Option<PathBuf>,
+    },
+    Search {
+        id: String,
+        query: String,
+        data: Option<PathBuf>,
+    },
+    Lookup {
+        query: String,
+        data: Option<PathBuf>,
+    },
+    TextView {
+        page: PathBuf,
+        data: Option<PathBuf>,
+    },
+    FactoryReset {
+        data: Option<PathBuf>,
+    },
+    Package {
+        repo: String,
+        out: String,
+    },
+    Upgrade {
+        repo: String,
+        dest: Option<String>,
+        migrate: bool,
+        backup: Backup,
+    },
+    SayIpa {
+        ipa: String,
+        voice: String,
+        out: Option<String>,
+        play: bool,
+    },
+    Version,
+}
+
+/// The arguments after the subcommand name, consumed flag by flag and then positionally.
+struct Args(Vec<String>);
+
+impl Args {
+    /// Remove `--name` wherever it appears; true if it was there.
+    fn flag(&mut self, name: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|a| a != name);
+        self.0.len() != before
+    }
+
+    /// Remove `--name <value>`; an error if the flag has no value.
+    fn value(&mut self, name: &str) -> Result<Option<String>> {
+        let Some(at) = self.0.iter().position(|a| a == name) else {
+            return Ok(None);
+        };
+        if at + 1 >= self.0.len() {
+            bail!("{name} needs a value");
+        }
+        let value = self.0.remove(at + 1);
+        self.0.remove(at);
+        Ok(Some(value))
+    }
+
+    /// Fail on any `--option` nobody consumed (a typo such as `--keep-backups`).
+    fn no_unknown_flags(&self) -> Result<()> {
+        match self.0.iter().find(|a| a.starts_with("--")) {
+            Some(f) => bail!("unknown option {f}"),
+            None => Ok(()),
+        }
+    }
+
+    /// The next positional argument.
+    fn next(&mut self) -> Option<String> {
+        (!self.0.is_empty()).then(|| self.0.remove(0))
+    }
+
+    /// The next positional argument, or a usage error.
+    fn required(&mut self, usage: &str) -> Result<String> {
+        self.next().with_context(|| format!("usage: {usage}"))
+    }
+
+    /// The optional data folder argument; an empty one (an unset Alfred variable) means the default.
+    fn data(&mut self) -> Option<PathBuf> {
+        self.next().filter(|d| !d.is_empty()).map(PathBuf::from)
+    }
+}
+
+fn backup_of(keep: bool) -> Backup {
+    if keep {
+        Backup::Keep
+    } else {
+        Backup::Discard
+    }
+}
+
+fn parse(args: Vec<String>) -> Result<Command> {
+    let mut args = Args(args);
+    let Some(cmd) = args.next() else {
+        bail!(USAGE);
+    };
+    // lookup and search take the user's raw text, which may begin with dashes
+    let free_text = matches!(cmd.as_str(), "lookup" | "search" | "text-view");
+    let takes = |names: &[&str]| names.contains(&cmd.as_str());
+    let keep_backup = takes(&["migrate", "upgrade"]) && args.flag("--keep-backup");
+    let migrate_after = !(takes(&["upgrade"]) && args.flag("--no-migrate"));
+    let voice = if takes(&["say-ipa"]) {
+        args.value("--voice")?
+    } else {
+        None
+    };
+    let out = if takes(&["say-ipa"]) {
+        args.value("--out")?
+    } else {
+        None
+    };
+    let play = !(takes(&["say-ipa"]) && args.flag("--no-play"));
+    if !free_text {
+        args.no_unknown_flags()?;
+    }
+    let command = match cmd.as_str() {
+        "import" => Command::Import {
+            dict: args.required("bd import <dict_path> [data_dir]")?.into(),
+            data: args.data(),
+        },
+        "list-unimported" => Command::ListUnimported { data: args.data() },
+        "migrate" => Command::Migrate {
+            data: args.data(),
+            backup: backup_of(keep_backup),
+        },
+        "setup" => Command::Setup { data: args.data() },
+        "search" => Command::Search {
+            id: args.required("bd search <dict_id> <query>")?,
+            query: args.next().unwrap_or_default(),
+            data: args.data(),
+        },
+        "lookup" => Command::Lookup {
+            query: args.next().unwrap_or_default(),
+            data: args.data(),
+        },
+        "text-view" => Command::TextView {
+            page: args.required("bd text-view <cached page.html>")?.into(),
+            data: args.data(),
+        },
+        "factory-reset" => Command::FactoryReset { data: args.data() },
+        "package" => {
+            let usage = "bd package <repo> <out_dir>";
+            Command::Package {
+                repo: args.required(usage)?,
+                out: args.required(usage)?,
+            }
+        }
+        "upgrade" => Command::Upgrade {
+            repo: args
+                .required("bd upgrade <repo> [workflow_dir] [--no-migrate] [--keep-backup]")?,
+            dest: args.next(),
+            migrate: migrate_after,
+            backup: backup_of(keep_backup),
+        },
+        "say-ipa" => Command::SayIpa {
+            ipa: args.required("bd say-ipa <ipa> [--voice Salli]")?,
+            voice: voice.unwrap_or_else(|| "Salli".into()),
+            out,
+            play,
+        },
+        "version" => Command::Version,
+        _ => bail!(USAGE),
+    };
+    Ok(command)
+}
+
+/// Parse `args` (everything after the program name) and run the subcommand.
+pub fn run(args: Vec<String>) -> Result<()> {
+    execute(parse(args)?)
+}
+
+fn data_dir(data: Option<PathBuf>, wf_dir: &Path) -> Result<DataDir> {
+    match data {
+        Some(path) => DataDir::create(path),
+        None => env::data_dir(wf_dir),
+    }
+}
+
+fn execute(command: Command) -> Result<()> {
+    let wf_dir = env::workflow_dir();
+    match command {
+        Command::Import { dict, data } => {
+            let data = data_dir(data, &wf_dir)?;
+            ui::log_line(
+                &data,
+                &format!(
+                    "\n=== import {}  (bd {}, workflow_dir={})",
+                    dict.display(),
+                    env!("CARGO_PKG_VERSION"),
+                    wf_dir.display()
+                ),
+            );
+            let r = import::import(&data, &wf_dir, &dict, Objects::Create);
+            match &r {
+                Ok(()) => ui::log_line(&data, "OK: import finished"),
+                Err(e) => {
+                    ui::log_line(&data, &format!("ERROR: {e:?}"));
+                    ui::notify(&data, "Import failed", &format!("{e}"));
+                }
+            }
+            r
+        }
+        Command::ListUnimported { data } => list_unimported(&data_dir(data, &wf_dir)?),
+        Command::Migrate { data, backup } => {
+            migrate::run(&data_dir(data, &wf_dir)?, &wf_dir, backup)
+        }
+        Command::Setup { data } => setup::run(&data_dir(data, &wf_dir)?, &wf_dir),
+        Command::Search { id, query, data } => {
+            println!(
+                "{}",
+                lookup::search_dict(&data_dir(data, &wf_dir)?, &id, &query)?
+            );
+            Ok(())
+        }
+        Command::Lookup { query, data } => {
+            let data = data_dir(data, &wf_dir)?;
+            println!("{}", lookup::lookup(&data, &wf_dir, &query)?);
+            lookup::prune_cache(&data);
+            Ok(())
+        }
+        Command::TextView { page, data } => {
+            print!("{}", lookup::text_view(&data_dir(data, &wf_dir)?, &page)?);
+            Ok(())
+        }
+        Command::FactoryReset { data } => reset::run(&data_dir(data, &wf_dir)?, &wf_dir),
+        Command::Package { repo, out } => pkg::package(&repo, &out),
+        Command::Upgrade {
+            repo,
+            dest,
+            migrate,
+            backup,
+        } => pkg::upgrade(&repo, dest.as_deref(), |dest, _| {
+            if !migrate {
+                return Ok(());
+            }
+            let dest = Path::new(dest);
+            let data = env::data_dir(dest)?;
+            if Job::Migrate.is_running(&data) {
+                bail!("an upgrade of the dictionaries is already running; try again when it has finished");
+            }
+            println!(
+                "Building the search index for your imported dictionaries (a minute or two)..."
+            );
+            migrate::run(&data, dest, backup)
+        }),
+        Command::SayIpa {
+            ipa,
+            voice,
+            out,
+            play,
+        } => say::say_ipa(&ipa, &voice, out.as_deref(), play),
+        Command::Version => {
+            println!("bd {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+    }
+}
+
+/// Alfred JSON listing the installed dictionaries that are not imported yet.
+fn list_unimported(data: &DataDir) -> Result<()> {
+    let imported: Vec<String> = imported_dicts(data).into_iter().map(|d| d.title).collect();
+    let mut items = vec![];
+    for p in dict::all_paths() {
+        match dict::read_info(&p) {
+            Ok(info) => {
+                let name = dict::name_of(&info);
+                if !imported.contains(&name) {
+                    items.push(json!({"title": name, "arg": p.to_string_lossy()}));
+                }
+            }
+            Err(e) => eprintln!("Unable to process \"{}\": {e}", p.display()),
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({"items": items}))?
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Result<Command> {
+        parse(args.iter().map(ToString::to_string).collect())
+    }
+
+    #[test]
+    fn upgrade_takes_the_folder_after_any_flag() {
+        for args in [
+            ["upgrade", ".", "--no-migrate", "/wf"],
+            ["upgrade", ".", "/wf", "--no-migrate"],
+        ] {
+            let Ok(Command::Upgrade { dest, migrate, .. }) = parsed(&args) else {
+                panic!("did not parse");
+            };
+            assert_eq!(dest.as_deref(), Some("/wf"));
+            assert!(!migrate);
+        }
+        let Ok(Command::Upgrade { dest, migrate, .. }) = parsed(&["upgrade", ".", "--no-migrate"])
+        else {
+            panic!("did not parse");
+        };
+        assert_eq!(dest, None);
+        assert!(!migrate);
+        assert!(matches!(
+            parsed(&["upgrade", "."]),
+            Ok(Command::Upgrade {
+                dest: None,
+                migrate: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn keep_backup_applies_to_migrate_and_upgrade() {
+        assert_eq!(
+            parsed(&["migrate", "--keep-backup"]).unwrap(),
+            Command::Migrate {
+                data: None,
+                backup: Backup::Keep
+            }
+        );
+        assert_eq!(
+            parsed(&["migrate", "/d"]).unwrap(),
+            Command::Migrate {
+                data: Some("/d".into()),
+                backup: Backup::Discard
+            }
+        );
+    }
+
+    #[test]
+    fn a_flag_without_its_value_is_an_error_not_a_default() {
+        assert!(parsed(&["say-ipa", "ipa", "--voice"]).is_err());
+        let Ok(Command::SayIpa { voice, play, .. }) =
+            parsed(&["say-ipa", "ipa", "--voice", "Joanna", "--no-play"])
+        else {
+            panic!("did not parse");
+        };
+        assert_eq!(voice, "Joanna");
+        assert!(!play);
+    }
+
+    #[test]
+    fn unknown_options_are_rejected() {
+        assert!(parsed(&["setup", "--bogus"]).is_err());
+        assert!(parsed(&["upgrade", ".", "--keep-backups"]).is_err());
+        assert!(parsed(&["frobnicate"]).is_err());
+        assert!(parsed(&[]).is_err());
+    }
+
+    #[test]
+    fn lookup_text_may_start_with_dashes() {
+        assert_eq!(
+            parsed(&["lookup", "--weird", "/d"]).unwrap(),
+            Command::Lookup {
+                query: "--weird".into(),
+                data: Some("/d".into())
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_data_argument_means_the_default_folder() {
+        assert_eq!(
+            parsed(&["lookup", "word", ""]).unwrap(),
+            Command::Lookup {
+                query: "word".into(),
+                data: None
+            }
+        );
+    }
+
+    #[test]
+    fn required_arguments_are_enforced() {
+        assert!(parsed(&["import"]).is_err());
+        assert!(parsed(&["search"]).is_err());
+        assert!(parsed(&["package", "repo"]).is_err());
+        assert_eq!(parsed(&["version"]).unwrap(), Command::Version);
+    }
+}

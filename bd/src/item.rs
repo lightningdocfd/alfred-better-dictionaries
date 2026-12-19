@@ -34,6 +34,7 @@ pub fn base16(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02X}")).collect()
 }
 
+#[derive(Debug)]
 pub struct Sel {
     def: Selector,
     forms: Selector,
@@ -67,6 +68,7 @@ pub struct DocRec {
 }
 
 /// A document ready to be added to the index builder.
+#[derive(Debug)]
 pub struct Prepared {
     pub rec: DocRec,
     /// unique, sorted search terms of the (truncated) full text

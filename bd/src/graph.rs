@@ -1,12 +1,14 @@
 //! Alfred workflow graph editing (port of WorkflowGraph.py).
 use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
+use std::path::{Path, PathBuf};
 
 pub const CMD: i64 = 1048576;
 pub const ALT: i64 = 524288;
 
+#[derive(Debug)]
 pub struct Graph {
-    path: String,
+    path: PathBuf,
     pub root: Dictionary,
 }
 
@@ -28,19 +30,40 @@ fn b(x: bool) -> Value {
 }
 
 impl Graph {
-    pub fn load(path: &str) -> Result<Self> {
-        let v = Value::from_file(path).with_context(|| format!("reading {path}"))?;
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let v = Value::from_file(path).with_context(|| format!("reading {}", path.display()))?;
         Ok(Graph {
-            path: path.into(),
+            path: path.to_path_buf(),
             root: v
                 .into_dictionary()
                 .context("info.plist is not a dictionary")?,
         })
     }
 
+    /// Write the plist through a temp file and a rename, so Alfred never reads half of it.
     pub fn save(&self) -> Result<()> {
-        plist::to_file_xml(&self.path, &Value::Dictionary(self.root.clone()))?;
-        Ok(())
+        let tmp = crate::store::sibling(&self.path, "tmp");
+        plist::to_file_xml(&tmp, &Value::Dictionary(self.root.clone()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("replacing {}", self.path.display()))
+    }
+
+    /// True if some script filter already searches the dictionary `id` (its script ends with the id).
+    pub fn has_search_for(&self, id: &str) -> bool {
+        let needle = format!("\"{id}\"");
+        self.root
+            .get("objects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_dictionary)
+            .filter(|o| {
+                o.get("type").and_then(Value::as_string)
+                    == Some("alfred.workflow.input.scriptfilter")
+            })
+            .filter_map(|o| o.get("config")?.as_dictionary()?.get("script")?.as_string())
+            .any(|script| script.trim_end().ends_with(&needle))
     }
 
     fn arr(&mut self, key: &str) -> Result<&mut Vec<Value>> {
@@ -247,7 +270,7 @@ mod tests {
 
     fn empty() -> Graph {
         Graph {
-            path: String::new(),
+            path: PathBuf::new(),
             root: Dictionary::new(),
         }
     }
