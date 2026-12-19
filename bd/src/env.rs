@@ -1,0 +1,36 @@
+//! Where the workflow lives and where its data goes, from the environment Alfred sets.
+use crate::store::DataDir;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+/// Directory holding `info.plist`, the helper scripts and the `bd` binary itself.
+pub fn workflow_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("BD_WORKFLOW_DIR") {
+        return PathBuf::from(d);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The data folder: `alfred_workflow_data` if set, else Alfred's standard place for this
+/// workflow's bundle id. Created if missing.
+pub fn data_dir(wf_dir: &Path) -> Result<DataDir> {
+    if let Ok(d) = std::env::var("alfred_workflow_data") {
+        return DataDir::create(d);
+    }
+    let info = plist::Value::from_file(wf_dir.join("info.plist"))?;
+    let id = info
+        .as_dictionary()
+        .and_then(|d| d.get("bundleid"))
+        .and_then(|v| v.as_string())
+        .context("info.plist has no bundleid")?
+        .to_string();
+    let home = std::env::var("HOME").context("HOME is not set")?;
+    DataDir::create(
+        Path::new(&home)
+            .join("Library/Application Support/Alfred/Workflow Data")
+            .join(id),
+    )
+}

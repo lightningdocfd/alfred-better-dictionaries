@@ -1,0 +1,162 @@
+//! The rendered-page cache: definitions are read from the pack and written once as the real
+//! `.html` files Alfred (quicklook, the extra pane, "open") needs.
+use crate::index::DocView;
+use crate::pack::gunzip_member;
+use crate::store::{modified_within, DataDir};
+use anyhow::{bail, Context, Result};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const PAGE_HEAD: &[u8] = b"<!DOCTYPE html><html lang=\"en\"><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"/></head><body>";
+const PAGE_TAIL: &[u8] = b"</body></html>";
+
+/// Cached pages unused this long are dropped.
+const MAX_AGE: Duration = Duration::from_secs(7 * 86400);
+
+/// The pruning pass runs at most this often.
+const PRUNE_EVERY_SECS: u64 = 86400;
+
+/// Where the page of entry `name` of dictionary `id` is cached.
+pub fn page_path(data: &DataDir, id: &str, name: &str) -> PathBuf {
+    data.cache_of(id).join(name)
+}
+
+/// The definition's HTML, from its gzip member in the pack.
+pub fn read_definition(data: &DataDir, id: &str, d: &DocView<'_>) -> Result<Vec<u8>> {
+    let mut f = std::fs::File::open(data.pack(id)).context("defs.pack")?;
+    if d.off.saturating_add(d.len) > f.metadata()?.len() {
+        bail!("definition lies outside defs.pack");
+    }
+    f.seek(SeekFrom::Start(d.off))?;
+    let mut buf = vec![0u8; usize::try_from(d.len)?];
+    f.read_exact(&mut buf)?;
+    let (html, _) = gunzip_member(&buf)?;
+    if !names_title(&html, d.title) {
+        bail!("defs.pack does not match the index (rebuilt during this lookup?)");
+    }
+    Ok(html)
+}
+
+/// True if the definition's opening tag carries `d:title="<title>"` (its own entry, not another's).
+fn names_title(html: &[u8], title: &str) -> bool {
+    let needle = format!("d:title=\"{title}\"");
+    let head = &html[..html.len().min(4096)];
+    head.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Write the page for `html` once and return its path; a page of the right size is reused and
+/// its mtime refreshed, anything else is (re)written.
+pub fn materialize(data: &DataDir, id: &str, d: &DocView<'_>, html: &[u8]) -> Result<PathBuf> {
+    let path = page_path(data, id, d.name);
+    let size = (PAGE_HEAD.len() + html.len() + PAGE_TAIL.len()) as u64;
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() == size) {
+        // a use counts as a touch, so pruning drops only entries unused for a week
+        if let Ok(f) = std::fs::File::options().write(true).open(&path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+        return Ok(path);
+    }
+    std::fs::create_dir_all(data.cache_of(id))?;
+    let tmp = crate::store::sibling(&path, &format!("{}.tmp", std::process::id()));
+    {
+        let mut o = std::fs::File::create(&tmp)?;
+        o.write_all(PAGE_HEAD)?;
+        o.write_all(html)?;
+        o.write_all(PAGE_TAIL)?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// `bd text-view <page.html>`: the plain text of a cached definition page.
+pub fn text_view(data: &DataDir, page: &Path) -> Result<String> {
+    let (Ok(cache), Ok(page)) = (data.cache().canonicalize(), page.canonicalize()) else {
+        return Ok("This definition is no longer cached: run the lookup again.".into());
+    };
+    if !page.starts_with(&cache) || page.extension().is_none_or(|e| e != "html") {
+        bail!("{} is not a cached definition", page.display());
+    }
+    Ok(crate::item::plain_text(&String::from_utf8_lossy(
+        &std::fs::read(&page)?,
+    )))
+}
+
+/// Drop cached HTML not touched for a week (regenerated on demand). A marker file keeps the
+/// directory walk to at most once a day.
+pub fn prune(data: &DataDir) {
+    let marker = data.cache().join(".pruned");
+    if modified_within(&marker, PRUNE_EVERY_SECS) || !data.cache().is_dir() {
+        return;
+    }
+    for e in walkdir::WalkDir::new(data.cache()).into_iter().flatten() {
+        if !e.file_type().is_file() || e.file_name() == ".pruned" {
+            continue;
+        }
+        let age = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|t| t.elapsed().unwrap_or_default());
+        if age.is_some_and(|a| a > MAX_AGE) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let _ = std::fs::write(&marker, "");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> DataDir {
+        DataDir::create(std::env::temp_dir().join(format!("bd-cache-{}", uuid::Uuid::new_v4())))
+            .unwrap()
+    }
+
+    fn set_age(path: &Path, days: u64) {
+        let old = SystemTime::now() - Duration::from_secs(days * 86400);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    #[test]
+    fn names_title_matches_only_the_entrys_own_title() {
+        assert!(names_title(br#"<d:entry d:title="word">x"#, "word"));
+        assert!(!names_title(br#"<d:entry d:title="other">x"#, "word"));
+        assert!(!names_title(b"", "word"));
+    }
+
+    #[test]
+    fn prune_drops_old_pages_once_a_day_and_keeps_fresh_ones() {
+        let data = tmp();
+        std::fs::create_dir_all(data.cache_of("d")).unwrap();
+        let (old, fresh) = (
+            page_path(&data, "d", "old.html"),
+            page_path(&data, "d", "new.html"),
+        );
+        std::fs::write(&old, "x").unwrap();
+        std::fs::write(&fresh, "x").unwrap();
+        set_age(&old, 10);
+        prune(&data);
+        assert!(!old.exists() && fresh.exists());
+        // a second pass the same day does not walk again
+        std::fs::write(&old, "x").unwrap();
+        set_age(&old, 10);
+        prune(&data);
+        assert!(old.exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn text_view_with_no_cache_folder_says_so_instead_of_failing() {
+        let data = tmp();
+        let msg = text_view(&data, &data.file("whatever.html")).unwrap();
+        assert!(msg.contains("run the lookup again"));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+}

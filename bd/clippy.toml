@@ -1,0 +1,6 @@
+# adapted from https://github.com/morganlinton/BeautifulRust (MIT)
+# A bool parameter is unreadable at the call site; allow one, flag more.
+max-fn-params-bools = 1
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
