@@ -1,7 +1,8 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
 //! Layout (version 2; all integers little-endian):
-//!   header  : magic[8] | n_docs u32 | pad u32 | 5 x (offset u64, len u64)
+//!   header  : magic[8] | n_docs u32 | pack_len u32 | 5 x (offset u64, len u64)
+//!             (`pack_len` is the byte length of the paired `defs.pack`; 0 = unknown)
 //!   section 0: doc offsets   u64 x (n+1)       into section 1
 //!   section 1: doc records   varint-prefixed strings + varints
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
@@ -19,6 +20,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
 const MAGIC: &[u8; 8] = b"BDIDX002";
+/// Largest doc id a head posting (`doc << 1 | in_title`) can hold.
+const MAX_DOCS: u32 = u32::MAX >> 1;
 const HEADER_LEN: usize = 8 + 4 + 4 + 5 * 16;
 
 pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -90,6 +93,8 @@ pub struct Builder {
     keys: Vec<String>,
     head: HashMap<String, Vec<u32>>,
     full: HashMap<String, Vec<u32>>,
+    pack_len: u64,
+    overflow: bool,
 }
 
 impl Builder {
@@ -97,13 +102,23 @@ impl Builder {
         Builder::default()
     }
 
+    /// Record the byte length of the pack file this index pairs with.
+    pub fn set_pack_len(&mut self, len: u64) {
+        self.pack_len = len;
+    }
+
+    /// Number of documents added so far.
     pub fn len(&self) -> usize {
         self.keys.len()
     }
 
     pub fn add(&mut self, p: &Prepared) {
-        let doc = self.keys.len() as u32;
+        let doc = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
         let r = &p.rec;
+        if doc > MAX_DOCS {
+            self.overflow = true;
+            return;
+        }
         self.doc_offsets.push(self.doc_blob.len() as u64);
         for s in [&r.title, &r.forms, &r.name] {
             write_str(&mut self.doc_blob, s);
@@ -136,18 +151,22 @@ impl Builder {
         }
     }
 
-    fn term_section(map: HashMap<String, Vec<u32>>, max_df: usize) -> Vec<u8> {
+    fn term_section(map: HashMap<String, Vec<u32>>, max_df: usize) -> Result<Vec<u8>> {
         let mut terms: Vec<(String, Vec<u32>)> =
             map.into_iter().filter(|(_, v)| v.len() <= max_df).collect();
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let n = terms.len();
+        let n = u32::try_from(terms.len()).context("index: too many terms")?;
         let (mut term_off, mut post_off) = (
-            Vec::with_capacity((n + 1) * 4),
-            Vec::with_capacity((n + 1) * 8),
+            Vec::with_capacity((terms.len() + 1) * 4),
+            Vec::with_capacity((terms.len() + 1) * 8),
         );
         let (mut tb, mut pb) = (Vec::new(), Vec::new());
         for (t, p) in &terms {
-            term_off.extend((tb.len() as u32).to_le_bytes());
+            term_off.extend(
+                u32::try_from(tb.len())
+                    .context("index: term bytes too large")?
+                    .to_le_bytes(),
+            );
             post_off.extend((pb.len() as u64).to_le_bytes());
             tb.extend_from_slice(t.as_bytes());
             let mut prev = 0u64;
@@ -156,27 +175,36 @@ impl Builder {
                 prev = v as u64;
             }
         }
-        term_off.extend((tb.len() as u32).to_le_bytes());
+        term_off.extend(
+            u32::try_from(tb.len())
+                .context("index: term bytes too large")?
+                .to_le_bytes(),
+        );
         post_off.extend((pb.len() as u64).to_le_bytes());
         let mut out = Vec::with_capacity(4 + term_off.len() + post_off.len() + tb.len() + pb.len());
-        out.extend((n as u32).to_le_bytes());
+        out.extend(n.to_le_bytes());
         out.extend(term_off);
         out.extend(post_off);
         out.extend(tb);
         out.extend(pb);
-        out
+        Ok(out)
     }
 
     /// Write the index atomically to `path`.
     pub fn finish(self, path: &str) -> Result<()> {
+        if self.overflow {
+            bail!("index: too many documents");
+        }
         let n = self.keys.len();
+        let n32 = u32::try_from(n).context("index: too many documents")?;
+        let pack_len = u32::try_from(self.pack_len).context("index: pack file too large")?;
         let mut doc_offsets: Vec<u8> = Vec::with_capacity((n + 1) * 8);
         for o in &self.doc_offsets {
             doc_offsets.extend(o.to_le_bytes());
         }
         doc_offsets.extend((self.doc_blob.len() as u64).to_le_bytes());
 
-        let mut order: Vec<u32> = (0..n as u32).collect();
+        let mut order: Vec<u32> = (0..n32).collect();
         order.sort_unstable_by(|&a, &b| {
             self.keys[a as usize]
                 .cmp(&self.keys[b as usize])
@@ -190,14 +218,14 @@ impl Builder {
         // Words in a large share of all definitions ("the", "of", ...) carry no
         // ranking signal and have the biggest posting lists: leave them out.
         let max_df = if n >= 2000 { n / 8 } else { usize::MAX };
-        let head = Self::term_section(self.head, usize::MAX);
-        let full = Self::term_section(self.full, max_df);
+        let head = Self::term_section(self.head, usize::MAX)?;
+        let full = Self::term_section(self.full, max_df)?;
 
         let sections: [&[u8]; 5] = [&doc_offsets, &self.doc_blob, &sorted, &head, &full];
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(MAGIC);
-        header.extend((n as u32).to_le_bytes());
-        header.extend(0u32.to_le_bytes());
+        header.extend(n32.to_le_bytes());
+        header.extend(pack_len.to_le_bytes());
         let mut off = HEADER_LEN as u64;
         for s in sections {
             header.extend(off.to_le_bytes());
@@ -214,6 +242,9 @@ impl Builder {
                 f.write_all(s)?;
             }
             f.flush()?;
+            f.get_ref()
+                .sync_all()
+                .with_context(|| format!("syncing {tmp}"))?;
         }
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -224,6 +255,10 @@ impl Builder {
 
 pub struct Terms<'a> {
     pub n: usize,
+    /// Number of documents; postings naming a doc at or past this end decoding.
+    docs: usize,
+    /// Postings are `doc << 1 | in_title`.
+    head: bool,
     term_off: &'a [u8],
     post_off: &'a [u8],
     tb: &'a [u8],
@@ -231,7 +266,7 @@ pub struct Terms<'a> {
 }
 
 impl<'a> Terms<'a> {
-    fn parse(sec: &'a [u8]) -> Result<Terms<'a>> {
+    fn parse(sec: &'a [u8], docs: usize, head: bool) -> Result<Terms<'a>> {
         if sec.len() < 4 {
             bail!("index: truncated term section");
         }
@@ -250,6 +285,8 @@ impl<'a> Terms<'a> {
         }
         Ok(Terms {
             n,
+            docs,
+            head,
             term_off,
             post_off: &sec[po..tbs],
             tb: &sec[tbs..pbs],
@@ -261,6 +298,8 @@ impl<'a> Terms<'a> {
     fn empty() -> Terms<'static> {
         Terms {
             n: 0,
+            docs: 0,
+            head: false,
             term_off: &[],
             post_off: &[],
             tb: &[],
@@ -330,8 +369,17 @@ impl<'a> Terms<'a> {
         let (mut pos, mut v) = (0, 0u64);
         let mut out = Vec::with_capacity(b.len() / 2 + 1);
         while pos < b.len() {
-            v += read_varint(b, &mut pos);
-            out.push(v as u32);
+            let Some(next) = v.checked_add(read_varint(b, &mut pos)) else {
+                break;
+            };
+            v = next;
+            let Ok(raw) = u32::try_from(v) else { break };
+            if (self.head && (raw >> 1) as usize >= self.docs)
+                || (!self.head && raw as usize >= self.docs)
+            {
+                break;
+            }
+            out.push(raw);
         }
         out
     }
@@ -348,6 +396,7 @@ pub struct DocView<'a> {
 pub struct Index {
     mmap: Mmap,
     pub n: usize,
+    pack_len: u32,
     sec: [(usize, usize); 5],
 }
 
@@ -369,20 +418,40 @@ impl Index {
             }
             *s = (off, len);
         }
-        let ix = Index { mmap, n, sec };
+        let pack_len = u32_at(&mmap, 3);
+        let ix = Index {
+            mmap,
+            n,
+            pack_len,
+            sec,
+        };
         let (offs, blob) = (ix.section(0), ix.section(1));
         if offs.len() != (n + 1) * 8 || u64_at(offs, n) != blob.len() as u64 {
             bail!("{path} has a corrupt document table");
         }
-        if ix.section(2).len() != n * 4 {
+        let mut prev = 0u64;
+        for i in 0..=n {
+            let o = u64_at(offs, i);
+            if o < prev || o > blob.len() as u64 {
+                bail!("{path} has a corrupt document table");
+            }
+            prev = o;
+        }
+        let order = ix.section(2);
+        if order.len() != n * 4 || (0..n).any(|i| u32_at(order, i) as usize >= n) {
             bail!("{path} has a corrupt title order");
         }
         for i in [3, 4] {
-            Terms::parse(ix.section(i))
+            Terms::parse(ix.section(i), n, i == 3)
                 .and_then(|t| t.validate())
                 .with_context(|| format!("{path}: bad term section"))?;
         }
         Ok(ix)
+    }
+
+    /// Byte length of the paired `defs.pack` recorded at build time (`None` if unknown).
+    pub fn pack_len(&self) -> Option<u64> {
+        (self.pack_len != 0).then_some(u64::from(self.pack_len))
     }
 
     fn section(&self, i: usize) -> &[u8] {
@@ -414,11 +483,11 @@ impl Index {
     }
 
     pub fn head(&self) -> Terms<'_> {
-        Terms::parse(self.section(3)).unwrap_or_else(|_| Terms::empty())
+        Terms::parse(self.section(3), self.n, true).unwrap_or_else(|_| Terms::empty())
     }
 
     pub fn full(&self) -> Terms<'_> {
-        Terms::parse(self.section(4)).unwrap_or_else(|_| Terms::empty())
+        Terms::parse(self.section(4), self.n, false).unwrap_or_else(|_| Terms::empty())
     }
 
     /// First position in title order whose folded title is >= `key`.
@@ -538,6 +607,84 @@ mod tests {
             b[at..at + 8].copy_from_slice(&8u64.to_le_bytes());
         })
         .is_err());
+    }
+
+    #[test]
+    fn open_rejects_bad_interior_doc_offsets() {
+        // offs[5] beyond the blob
+        assert!(open_patched("offbig", |b| {
+            let at = sec(b, 0).0 + 5 * 8;
+            b[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        })
+        .is_err());
+        // offs[5] below offs[4]
+        assert!(open_patched("offdec", |b| {
+            let at = sec(b, 0).0 + 5 * 8;
+            b[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn open_rejects_out_of_range_title_order() {
+        assert!(open_patched("ordrange", |b| {
+            let at = sec(b, 2).0 + 4 * 3;
+            b[at..at + 4].copy_from_slice(&50u32.to_le_bytes());
+        })
+        .is_err());
+    }
+
+    /// A one-term section whose only posting list is `post`.
+    fn one_term_section(post: &[u8]) -> Vec<u8> {
+        let mut s = 1u32.to_le_bytes().to_vec();
+        s.extend(0u32.to_le_bytes());
+        s.extend(1u32.to_le_bytes());
+        s.extend(0u64.to_le_bytes());
+        s.extend((post.len() as u64).to_le_bytes());
+        s.push(b'a');
+        s.extend_from_slice(post);
+        s
+    }
+
+    #[test]
+    fn postings_never_wrap_or_name_missing_docs() {
+        let mut big = Vec::new();
+        write_varint(&mut big, (1u64 << 32) + 100);
+        let sec = one_term_section(&big);
+        let t = Terms::parse(&sec, 50, false).unwrap();
+        assert!(t.postings(0).is_empty());
+        // two huge deltas overflow u64 when summed
+        let mut two = Vec::new();
+        write_varint(&mut two, 3);
+        write_varint(&mut two, u64::MAX);
+        write_varint(&mut two, u64::MAX);
+        let sec = one_term_section(&two);
+        let t = Terms::parse(&sec, 50, false).unwrap();
+        assert_eq!(t.postings(0), vec![3]);
+        // head postings are doc << 1 | in_title
+        let mut head = Vec::new();
+        write_varint(&mut head, 2 * 49 + 1);
+        write_varint(&mut head, 2);
+        let sec = one_term_section(&head);
+        let t = Terms::parse(&sec, 50, true).unwrap();
+        assert_eq!(t.postings(0), vec![99]);
+    }
+
+    #[test]
+    fn pack_len_round_trips_and_zero_means_unknown() {
+        let path = tmp("packlen");
+        let mut b = Builder::new();
+        b.set_pack_len(1234);
+        b.finish(&path).unwrap();
+        assert_eq!(Index::open(&path).unwrap().pack_len(), Some(1234));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(Index::open(&path).unwrap().pack_len(), None);
+        let mut b = Builder::new();
+        b.set_pack_len(u64::from(u32::MAX) + 1);
+        assert!(b.finish(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -10,9 +10,17 @@ use std::process::{Command, Stdio};
 
 const LIMIT: usize = 9;
 
-/// True if the dictionary has a readable index of the current format.
+/// True if the dictionary has a readable index of the current format that matches its pack.
 pub fn index_ok(data_dir: &str, id: &str) -> bool {
-    Index::open(&index_path(data_dir, id)).is_ok()
+    let Ok(ix) = Index::open(&index_path(data_dir, id)) else {
+        return false;
+    };
+    match ix.pack_len() {
+        None => true,
+        Some(want) => {
+            std::fs::metadata(format!("{data_dir}/{id}/defs.pack")).is_ok_and(|m| m.len() == want)
+        }
+    }
 }
 
 pub fn index_path(data_dir: &str, id: &str) -> String {
@@ -607,6 +615,28 @@ mod cache_tests {
         });
         b.finish(&index_path(dir, id)).unwrap();
         Index::open(&index_path(dir, id)).unwrap()
+    }
+
+    #[test]
+    fn index_ok_checks_the_recorded_pack_length() {
+        let dir = temp();
+        std::fs::create_dir_all(format!("{dir}/d")).unwrap();
+        let pack = format!("{dir}/d/defs.pack");
+        std::fs::write(&pack, [0u8; 30]).unwrap();
+        let build = |pack_len: Option<u64>| {
+            let mut b = Builder::new();
+            if let Some(l) = pack_len {
+                b.set_pack_len(l);
+            }
+            b.finish(&index_path(&dir, "d")).unwrap();
+        };
+        build(Some(30));
+        assert!(index_ok(&dir, "d"));
+        build(Some(31));
+        assert!(!index_ok(&dir, "d"));
+        // an index that records no pack length is still accepted
+        build(None);
+        assert!(index_ok(&dir, "d"));
     }
 
     #[test]
