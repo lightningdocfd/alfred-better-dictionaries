@@ -6,9 +6,10 @@
 //!    80 title starts with the query
 //!    70 every query word is a word of the title (last one may be a prefix)
 //!    60 every query word is a word of title or forms
-//!    50 same, allowing typos (fewer edits first)
-//!    40 every query word occurs in the definition text (+2 per query word that is a title word)
-//!    20+ some of the query words occur (only when nothing better exists)
+//!    52-57 the title is a contiguous part of a multi-word query (2 words: 52 ... 7 or more: 57)
+//!    50 same as 60, allowing typos (fewer edits first)
+//!    40-48 every query word occurs in the definition text (+2 per query word that is a title word)
+//!    20-39 some of the query words occur (only when nothing better exists)
 use crate::index::{fold_key, Index, Terms};
 use crate::text::tokens;
 use std::collections::HashMap;
@@ -19,6 +20,10 @@ pub const T_PREFIX: u64 = 80;
 pub const T_TITLE_WORDS: u64 = 70;
 pub const T_HEAD_WORDS: u64 = 60;
 pub const T_TYPO: u64 = 50;
+/// Base of the sub-phrase band: tier is `T_PHRASE + words` (2..=7), above typos and below word matches.
+pub const T_PHRASE: u64 = 50;
+/// Longest sub-phrase (in words) that still earns a higher tier.
+const PHRASE_WORDS_CAP: usize = 7;
 pub const T_FULL: u64 = 40;
 pub const T_RELAXED: u64 = 20;
 
@@ -62,6 +67,7 @@ fn typo_distance(ix: &Index, doc: u32, qt: &[String]) -> usize {
     let d = ix.doc(doc);
     let mut words = tokens(d.title);
     words.extend(tokens(d.forms));
+    let words: Vec<Vec<char>> = words.iter().map(|w| w.chars().collect()).collect();
     let last = qt.len() - 1;
     qt.iter()
         .enumerate()
@@ -70,22 +76,25 @@ fn typo_distance(ix: &Index, doc: u32, qt: &[String]) -> usize {
             let qc: Vec<char> = q.chars().collect();
             words
                 .iter()
-                .filter_map(|w| {
-                    let wc: Vec<char> = w.chars().collect();
-                    let full = lev_le(&qc, &wc, k);
-                    let pre = (j == last)
-                        .then(|| {
-                            (qc.len().saturating_sub(k)..=(qc.len() + k).min(wc.len()))
-                                .filter_map(|n| lev_le(&qc, &wc[..n], k))
-                                .min()
-                        })
-                        .flatten();
-                    full.into_iter().chain(pre).min()
-                })
+                .filter_map(|wc| edit_cost(&qc, wc, k, j == last))
                 .min()
                 .unwrap_or(k + 1)
         })
         .sum()
+}
+
+/// Edits (at most `k`) between query word `q` and term `w`; with `prefix`, also against any
+/// beginning of `w` of about the query's length (the user is still typing).
+fn edit_cost<T: PartialEq + Copy>(q: &[T], w: &[T], k: usize, prefix: bool) -> Option<usize> {
+    let full = lev_le(q, w, k);
+    let pre = prefix
+        .then(|| {
+            (q.len().saturating_sub(k)..=(q.len() + k).min(w.len()))
+                .filter_map(|n| lev_le(q, &w[..n], k))
+                .min()
+        })
+        .flatten();
+    full.into_iter().chain(pre).min()
 }
 
 /// Record a candidate; untitled entries (front matter) are never results.
@@ -240,41 +249,39 @@ fn typos_allowed(tok: &str) -> usize {
     }
 }
 
-/// Terms within the typo budget of `tok`. For the last word, also terms whose
-/// *beginning* is within budget (the user is still typing).
+/// Terms within the typo budget of `tok`, nearest first (then term order), capped at
+/// `TERM_EXPANSION_CAP`. For the last word, also terms whose *beginning* is within budget.
 fn fuzzy_terms(t: &Terms, tok: &str, prefix: bool) -> Vec<usize> {
     let k = typos_allowed(tok);
+    let Some(&first) = tok.as_bytes().first() else {
+        return vec![];
+    };
     if k == 0 {
         return vec![];
     }
     let q: Vec<char> = tok.chars().collect();
     let ascii = tok.is_ascii();
-    let mut out = vec![];
-    for i in 0..t.n {
+    // the first letter must be right, so only that slice of the sorted term table is scanned
+    let (lo, hi) = t.prefix_range(&[first]);
+    let mut found: Vec<(usize, usize)> = vec![];
+    for i in lo..hi {
         let term = t.term(i);
-        if term.first() != tok.as_bytes().first() {
-            continue; // first letter must be right
-        }
-        let ok = if ascii && term.is_ascii() {
-            let qb = tok.as_bytes();
-            lev_le(qb, term, k).is_some()
-                || (prefix && term.len() > qb.len() && lev_le(qb, &term[..qb.len()], k).is_some())
+        let cost = if ascii && term.is_ascii() {
+            edit_cost(tok.as_bytes(), term, k, prefix)
         } else {
             let Ok(s) = std::str::from_utf8(term) else {
                 continue;
             };
             let tc: Vec<char> = s.chars().collect();
-            lev_le(&q, &tc, k).is_some()
-                || (prefix && tc.len() > q.len() && lev_le(&q, &tc[..q.len()], k).is_some())
+            edit_cost(&q, &tc, k, prefix)
         };
-        if ok {
-            out.push(i);
-            if out.len() >= TERM_EXPANSION_CAP {
-                break;
-            }
+        if let Some(c) = cost {
+            found.push((c, i));
         }
     }
-    out
+    found.sort_unstable();
+    found.truncate(TERM_EXPANSION_CAP);
+    found.into_iter().map(|(_, i)| i).collect()
 }
 
 fn query_tokens(q: &str) -> Vec<String> {
@@ -367,7 +374,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
     // "atrial fibrillation treatment"), longer parts first.
     if qt.len() > 1 && good(&best) < limit {
         for len in (2..qt.len()).rev() {
-            let tier = T_FULL + 2 * len.min(4) as u64 + 1;
+            let tier = T_PHRASE + len.min(PHRASE_WORDS_CAP) as u64;
             for w in qt.windows(len) {
                 let phrase = w.join(" ");
                 let mut i = ix.title_lower_bound(&phrase);
@@ -823,6 +830,55 @@ mod tests {
         let hits = search(&ix, "regarding with", 9);
         assert!(hits.iter().all(|h| tier_of(h.key) < T_FULL), "{hits:?}");
         assert!(hits.len() < 9);
+    }
+
+    #[test]
+    fn sub_phrase_title_beats_typo_match() {
+        let (_d, ix) = build(&[
+            ("atrial fibrillaton treatment", "", "x"),
+            ("atrial fibrillation", "", "x"),
+        ]);
+        assert_eq!(
+            titles(&ix, "atrial fibrillation treatment"),
+            ["atrial fibrillation", "atrial fibrillaton treatment"]
+        );
+    }
+
+    #[test]
+    fn longer_sub_phrase_beats_shorter_one_beyond_four_words() {
+        let (_d, ix) = build(&[
+            ("alpha beta gamma delta", "", "x"),
+            ("alpha beta gamma delta epsilon", "", "x"),
+        ]);
+        assert_eq!(
+            titles(&ix, "alpha beta gamma delta epsilon zeta"),
+            ["alpha beta gamma delta epsilon", "alpha beta gamma delta"]
+        );
+    }
+
+    #[test]
+    fn typo_with_an_extra_letter_mid_word_finds_the_longer_term() {
+        let (_d, ix) = build(&[("government", "", "x"), ("zebra", "", "x")]);
+        assert_eq!(titles(&ix, "ggovern")[0], "government");
+        assert_eq!(titles(&ix, "governmnt")[0], "government");
+    }
+
+    #[test]
+    fn expansion_cap_keeps_the_nearest_terms() {
+        // 400 terms one edit away that sort before the zero-edit term "stoneware"
+        let mut titles_: Vec<String> = (0..400)
+            .map(|i| {
+                let c = |n: usize| char::from(b'a' + (n % 26) as u8);
+                format!("stona{}{}{}", c(i / 676), c(i / 26), c(i))
+            })
+            .collect();
+        titles_.push("stoneware".into());
+        let docs: Vec<(&str, &str, &str)> = titles_.iter().map(|t| (t.as_str(), "", "x")).collect();
+        let (_d, ix) = build(&docs);
+        let head = ix.head();
+        let found = fuzzy_terms(&head, "stone", true);
+        assert_eq!(found.len(), TERM_EXPANSION_CAP);
+        assert_eq!(head.term(found[0]), b"stoneware");
     }
 
     #[test]
