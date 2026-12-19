@@ -271,7 +271,15 @@ mod tests {
         assert!(Job::Setup.acquire(&data).unwrap().is_none());
         assert!(!Job::Migrate.is_running(&data), "jobs lock independently");
         drop(held);
-        assert!(!Job::Setup.is_running(&data));
+        // a process another test thread is forking at this instant holds a copy of the lock until it execs
+        let freed = (0..200).any(|_| {
+            let free = !Job::Setup.is_running(&data);
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            free
+        });
+        assert!(freed, "the lock is released when its holder drops it");
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

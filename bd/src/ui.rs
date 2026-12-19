@@ -13,7 +13,7 @@ fn quiet_value(v: Option<&str>) -> bool {
 /// Record `title: message` in the status file and, unless `BD_QUIET` is set, show a notification.
 pub fn notify(data: &DataDir, title: &str, message: &str) {
     let _ = std::fs::write(data.file("progress.txt"), format!("{title}: {message}\n"));
-    if quiet_value(std::env::var("BD_QUIET").ok().as_deref()) {
+    if cfg!(test) || quiet_value(std::env::var("BD_QUIET").ok().as_deref()) {
         return;
     }
     let clean = |s: &str| {
