@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"BDIDX002";
 const HEADER_LEN: usize = 8 + 4 + 4 + 5 * 16;
@@ -83,7 +84,7 @@ pub fn fold_key(s: &str) -> String {
 
 // ------------------------------------------------------------------ builder
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Builder {
     doc_offsets: Vec<u64>,
     doc_blob: Vec<u8>,
@@ -168,7 +169,8 @@ impl Builder {
     }
 
     /// Write the index atomically to `path`.
-    pub fn finish(self, path: &str) -> Result<()> {
+    pub fn finish(self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
         let n = self.keys.len();
         let mut doc_offsets: Vec<u8> = Vec::with_capacity((n + 1) * 8);
         for o in &self.doc_offsets {
@@ -204,10 +206,11 @@ impl Builder {
             header.extend((s.len() as u64).to_le_bytes());
             off += s.len() as u64;
         }
-        let tmp = format!("{path}.tmp");
+        let tmp = crate::store::sibling(path, "tmp");
         {
             let mut f = std::io::BufWriter::new(
-                std::fs::File::create(&tmp).with_context(|| format!("creating {tmp}"))?,
+                std::fs::File::create(&tmp)
+                    .with_context(|| format!("creating {}", tmp.display()))?,
             );
             f.write_all(&header)?;
             for s in sections {
@@ -222,6 +225,7 @@ impl Builder {
 
 // ------------------------------------------------------------------- reader
 
+#[derive(Debug)]
 pub struct Terms<'a> {
     pub n: usize,
     term_off: &'a [u8],
@@ -337,6 +341,7 @@ impl<'a> Terms<'a> {
     }
 }
 
+#[derive(Debug)]
 pub struct DocView<'a> {
     pub title: &'a str,
     pub forms: &'a str,
@@ -345,6 +350,7 @@ pub struct DocView<'a> {
     pub len: u64,
 }
 
+#[derive(Debug)]
 pub struct Index {
     mmap: Mmap,
     pub n: usize,
@@ -352,11 +358,15 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn open(path: &str) -> Result<Index> {
-        let f = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
+    pub fn open(path: impl AsRef<Path>) -> Result<Index> {
+        let path = path.as_ref();
+        let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&f)? };
         if mmap.len() < HEADER_LEN || &mmap[..8] != MAGIC {
-            bail!("{path} is not a BetterDict index (or is from a newer version)");
+            bail!(
+                "{} is not a BetterDict index (or is from a newer version)",
+                path.display()
+            );
         }
         let n = u32_at(&mmap, 2) as usize;
         let mut sec = [(0, 0); 5];
@@ -365,22 +375,22 @@ impl Index {
             let off = u64::from_le_bytes(le_bytes(&mmap, base)) as usize;
             let len = u64::from_le_bytes(le_bytes(&mmap, base + 8)) as usize;
             if off.checked_add(len).is_none_or(|e| e > mmap.len()) {
-                bail!("{path} is truncated");
+                bail!("{} is truncated", path.display());
             }
             *s = (off, len);
         }
         let ix = Index { mmap, n, sec };
         let (offs, blob) = (ix.section(0), ix.section(1));
         if offs.len() != (n + 1) * 8 || u64_at(offs, n) != blob.len() as u64 {
-            bail!("{path} has a corrupt document table");
+            bail!("{} has a corrupt document table", path.display());
         }
         if ix.section(2).len() != n * 4 {
-            bail!("{path} has a corrupt title order");
+            bail!("{} has a corrupt title order", path.display());
         }
         for i in [3, 4] {
             Terms::parse(ix.section(i))
                 .and_then(|t| t.validate())
-                .with_context(|| format!("{path}: bad term section"))?;
+                .with_context(|| format!("{}: bad term section", path.display()))?;
         }
         Ok(ix)
     }
