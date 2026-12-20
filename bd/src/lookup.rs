@@ -1,9 +1,9 @@
 //! Alfred script-filter output for `lookup`, `search` and the combined search.
-use crate::cache::{materialize, page_path, read_definition};
+use crate::cache::{materialize, read_definition};
 use crate::index::{DocView, Index};
 use crate::item::{self, Sel};
 use crate::jobs::{self, Banners};
-use crate::pack::open_paired;
+use crate::pack::{open_paired, Paired};
 use crate::query::{self, Hit};
 use crate::retry::{next_attempts, setup_window_secs, MIGRATE_RETRY_SECS};
 use crate::scope::{parse_scope, search_order};
@@ -13,6 +13,7 @@ use crate::store::{
 use crate::text::unescape_entities;
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -27,26 +28,35 @@ const DAMAGED: (&str, &str) = (
     "It is being rebuilt: run lookup again in a moment",
 );
 
-/// True if the dictionary has a readable index of the current format that matches its pack.
-pub fn index_ok(data: &DataDir, id: &str) -> bool {
-    open_paired(data, id).is_some()
-}
-
-/// A dictionary with its opened index.
+/// A dictionary with its opened index and pack.
 #[derive(Debug)]
 struct Opened {
     dict: DictRef,
     index: Index,
+    pack: File,
 }
 
-fn item_json(sel: &Sel, data: &DataDir, id: &str, d: &DocView<'_>, label: Option<&str>) -> Value {
-    let Ok(html) = read_definition(data, id, d) else {
-        return json!({"title": unescape_entities(d.title), "subtitle": "Definition unavailable (try again)", "valid": false});
+/// A result row for an entry whose definition cannot be offered, saying why.
+fn unavailable(d: &DocView<'_>, why: &str) -> Value {
+    json!({"title": unescape_entities(d.title), "subtitle": why, "valid": false})
+}
+
+fn item_json(
+    sel: &Sel,
+    data: &DataDir,
+    id: &str,
+    pack: &File,
+    d: &DocView<'_>,
+    label: Option<&str>,
+) -> Value {
+    let Ok(html) = read_definition(pack, d) else {
+        return unavailable(d, "Definition unavailable (try again)");
     };
-    let path = materialize(data, id, d, &html)
-        .unwrap_or_else(|_| page_path(data, id, d.name))
-        .to_string_lossy()
-        .into_owned();
+    // without its page Alfred has nothing current to preview or open
+    let path = match materialize(data, id, d, &html) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => return unavailable(d, &format!("Couldn't save the definition page: {e:#}")),
+    };
     let (sub, pron) = item::display(sel, &String::from_utf8_lossy(&html));
     let subtitle = match label {
         Some(l) => format!("[{l}] {sub}"),
@@ -79,6 +89,12 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
+/// The row `render` builds for entry `d`, or an "unavailable" row if rendering panics, so a hit
+/// never vanishes silently.
+fn render_row(d: &DocView<'_>, render: impl FnOnce() -> Value) -> Value {
+    guarded(render).unwrap_or_else(|| unavailable(d, "This definition could not be shown"))
+}
+
 /// Delete a damaged index so the next lookup rebuilds it from the pack; left alone while a writer
 /// holds the dictionary, since that writer is replacing it anyway.
 fn discard_index(data: &DataDir, id: &str) {
@@ -98,10 +114,16 @@ fn unwritable(e: &anyhow::Error) -> Value {
 /// `bd search <dict_id> <query>`: one dictionary's own keyword, with the same pairing check and
 /// background repair as the combined lookup.
 pub fn search_dict(data: &DataDir, id: &str, q: &str) -> Result<Value> {
-    search_dict_with(data, id, q, &jobs::spawn)
+    search_dict_with(data, id, q, &jobs::spawn, &query::search)
 }
 
-fn search_dict_with(data: &DataDir, id: &str, q: &str, spawn: Spawn<'_>) -> Result<Value> {
+fn search_dict_with(
+    data: &DataDir,
+    id: &str,
+    q: &str,
+    spawn: Spawn<'_>,
+    search: Search<'_>,
+) -> Result<Value> {
     if let Err(e) = check_writable(data) {
         return Ok(unwritable(&e));
     }
@@ -112,7 +134,7 @@ fn search_dict_with(data: &DataDir, id: &str, q: &str, spawn: Spawn<'_>) -> Resu
     let (opened, broken) = open_indexes(data, std::slice::from_ref(&dict));
     if !broken.is_empty() {
         let mut result = json!({ "items": [] });
-        attach_repair_notice(&mut result, start_repair(data, spawn));
+        attach_repair_notice(&mut result, start_repair(data, spawn), Cause::Upgrade);
         return Ok(result);
     }
     if opened.is_empty() {
@@ -121,8 +143,15 @@ fn search_dict_with(data: &DataDir, id: &str, q: &str, spawn: Spawn<'_>) -> Resu
             "Re-import it with .dict-import",
         ));
     }
-    Ok(search_all(data, &opened, q, Labels::Hide))
+    let (mut result, damaged) = search_all(data, &opened, q, Labels::Hide, search);
+    if damaged {
+        attach_repair_notice(&mut result, start_repair(data, spawn), Cause::Damage);
+    }
+    Ok(result)
 }
+
+/// How one index is searched; replaced in tests to simulate a damaged index.
+type Search<'a> = &'a dyn Fn(&Index, &str, usize) -> Vec<Hit>;
 
 /// Whether merged results name the dictionary they came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,12 +166,19 @@ fn order_hits(all: &mut [(usize, Hit)]) {
     all.sort_by_key(|(i, h)| (std::cmp::Reverse(h.key >> 32), *i, std::cmp::Reverse(h.key)));
 }
 
-/// One merged result list across several opened dictionaries, in search order.
-fn search_all(data: &DataDir, opened: &[Opened], q: &str, labels: Labels) -> Value {
+/// One merged result list across several opened dictionaries, in search order, and whether an
+/// index turned out damaged (it is then deleted, for the caller to start its rebuild).
+fn search_all(
+    data: &DataDir,
+    opened: &[Opened],
+    q: &str,
+    labels: Labels,
+    search: Search<'_>,
+) -> (Value, bool) {
     let mut all: Vec<(usize, Hit)> = vec![];
     let mut damaged = false;
     for (i, o) in opened.iter().enumerate() {
-        match guarded(|| query::search(&o.index, q, LIMIT)) {
+        match guarded(|| search(&o.index, q, LIMIT)) {
             Some(hits) => all.extend(hits.into_iter().map(|h| (i, h))),
             None => {
                 discard_index(data, &o.dict.id);
@@ -153,25 +189,24 @@ fn search_all(data: &DataDir, opened: &[Opened], q: &str, labels: Labels) -> Val
     order_hits(&mut all);
     all.truncate(LIMIT);
     let sel = Sel::new();
-    let mut items: Vec<Value> = all
+    let items: Vec<Value> = all
         .iter()
-        .filter_map(|(i, h)| {
+        .map(|(i, h)| {
             let o = &opened[*i];
-            guarded(|| {
+            let d = o.index.doc(h.doc);
+            render_row(&d, || {
                 item_json(
                     &sel,
                     data,
                     &o.dict.id,
-                    &o.index.doc(h.doc),
+                    &o.pack,
+                    &d,
                     (labels == Labels::Show).then_some(o.dict.title.as_str()),
                 )
             })
         })
         .collect();
-    if damaged {
-        items.push(json!({"title": DAMAGED.0, "subtitle": DAMAGED.1, "valid": false}));
-    }
-    json!({ "items": items })
+    (json!({ "items": items }), damaged)
 }
 
 fn open_extra_pane(wf_dir: &Path) {
@@ -190,10 +225,16 @@ type Spawn<'a> = &'a dyn Fn(&DataDir, Job, Banners);
 /// The single `lookup` script filter: every imported dictionary, merged by
 /// relevance. The first run imports the built-in dictionary and thesaurus.
 pub fn lookup(data: &DataDir, wf_dir: &Path, query: &str) -> Result<Value> {
-    lookup_with(data, wf_dir, query, &jobs::spawn)
+    lookup_with(data, wf_dir, query, &jobs::spawn, &query::search)
 }
 
-fn lookup_with(data: &DataDir, wf_dir: &Path, query: &str, spawn: Spawn<'_>) -> Result<Value> {
+fn lookup_with(
+    data: &DataDir,
+    wf_dir: &Path,
+    query: &str,
+    spawn: Spawn<'_>,
+    search: Search<'_>,
+) -> Result<Value> {
     if let Err(e) = check_writable(data) {
         return Ok(unwritable(&e));
     }
@@ -209,16 +250,18 @@ fn lookup_with(data: &DataDir, wf_dir: &Path, query: &str, spawn: Spawn<'_>) -> 
 
     let (scope, word) = parse_scope(query);
     let chosen = search_order(&dicts, scope);
-    let mut result = if word.is_empty() {
-        message(
+    let (mut result, damaged) = if word.is_empty() {
+        let m = message(
             "Look up a word",
             "Type a word, or d: word (dictionary only) / t: word (thesaurus only)",
-        )
+        );
+        (m, false)
     } else if chosen.is_empty() {
-        message(
+        let m = message(
             "Nothing imported for that scope",
             "Try without the d: / t: prefix",
-        )
+        );
+        (m, false)
     } else {
         open_extra_pane(wf_dir);
         let picked: Vec<Opened> = chosen
@@ -228,10 +271,16 @@ fn lookup_with(data: &DataDir, wf_dir: &Path, query: &str, spawn: Spawn<'_>) -> 
                 Some(indexes.swap_remove(at))
             })
             .collect();
-        search_all(data, &picked, word, Labels::Show)
+        search_all(data, &picked, word, Labels::Show, search)
     };
-    if let Some(repair) = repair {
-        attach_repair_notice(&mut result, repair);
+    // an index found damaged while searching is rebuilt now, not on some later lookup
+    let cause = if repair.is_some() {
+        Cause::Upgrade
+    } else {
+        Cause::Damage
+    };
+    if let Some(repair) = repair.or_else(|| damaged.then(|| start_repair(data, spawn))) {
+        attach_repair_notice(&mut result, repair, cause);
     }
     Ok(result)
 }
@@ -288,9 +337,10 @@ fn open_indexes(data: &DataDir, dicts: &[DictRef]) -> (Vec<Opened>, Vec<DictRef>
     let mut broken = vec![];
     for d in dicts {
         match open_paired(data, &d.id) {
-            Some(index) => opened.push(Opened {
+            Some(Paired { index, pack }) => opened.push(Opened {
                 dict: d.clone(),
                 index,
+                pack,
             }),
             None if data.pack(&d.id).exists() || data.legacy_html(&d.id).is_dir() => {
                 broken.push(d.clone());
@@ -309,27 +359,43 @@ enum Repair {
 }
 
 /// Start the upgrade of broken indexes, unless one failed recently (then say why, and retry later).
+/// A retry after a failure runs without banners, so a dictionary that keeps failing does not
+/// pop up a notification every retry window.
 fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
     let failed = Job::Migrate.failed_path(data);
-    if let Ok(why) = std::fs::read_to_string(&failed) {
-        if modified_within(&failed, MIGRATE_RETRY_SECS) {
+    let banners = match std::fs::read_to_string(&failed) {
+        Ok(why) if modified_within(&failed, MIGRATE_RETRY_SECS) => {
             return Repair::Failed(why.trim().to_string());
         }
-    }
-    spawn(data, Job::Migrate, Banners::Show);
+        Ok(_) => Banners::Quiet,
+        Err(_) => Banners::Show,
+    };
+    spawn(data, Job::Migrate, banners);
     Repair::Running
 }
 
+/// Why indexes are being rebuilt: an older format or pack mismatch found on opening, or damage
+/// found while searching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    Upgrade,
+    Damage,
+}
+
 /// Add the rebuild notice to a result: its own screen when nothing else is shown, else a last row.
-fn attach_repair_notice(result: &mut Value, repair: Repair) {
-    let (title, subtitle) = match &repair {
-        Repair::Running => (
+fn attach_repair_notice(result: &mut Value, repair: Repair, cause: Cause) {
+    let (title, subtitle) = match (&repair, cause) {
+        (Repair::Running, Cause::Upgrade) => (
             "Upgrading your dictionaries (one time)…".to_string(),
             "Other dictionaries search meanwhile; progress is in the notifications".to_string(),
         ),
-        Repair::Failed(why) => (
+        (Repair::Running, Cause::Damage) => (DAMAGED.0.to_string(), DAMAGED.1.to_string()),
+        (Repair::Failed(why), _) => (
             "Upgrading a dictionary failed".to_string(),
-            format!("See import.log in the workflow data folder. {why}"),
+            format!(
+                "{why}. Details are in import.log in the workflow data folder; if it keeps \
+                 failing, re-import the dictionary with .dict-import"
+            ),
         ),
     };
     let Some(items) = result["items"].as_array_mut() else {
@@ -345,9 +411,10 @@ fn attach_repair_notice(result: &mut Value, repair: Repair) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::page_path;
     use crate::index::Builder;
     use crate::item::{DocRec, Prepared};
-    use crate::pack::{gzip, pack_and_index};
+    use crate::pack::{gzip, index_ok, pack_and_index};
     use crate::store::register_dict;
     use std::cell::RefCell;
     use std::time::{Duration, SystemTime};
@@ -357,14 +424,18 @@ mod tests {
             .unwrap()
     }
 
-    /// One-document index for dictionary `id`; the definition is `pack` if given.
-    fn one_doc(data: &DataDir, id: &str, pack: Option<&[u8]>) -> Index {
+    /// One-document index for dictionary `id` and its open pack; the definition is `pack` if
+    /// given, else the pack holds bytes that are not a definition.
+    fn one_doc(data: &DataDir, id: &str, pack: Option<&[u8]>) -> (Index, File) {
         std::fs::create_dir_all(data.dict_dir(id)).unwrap();
         let mut len = 10;
-        if let Some(html) = pack {
-            let gz = gzip(html).unwrap();
-            len = gz.len() as u64;
-            std::fs::write(data.pack(id), gz).unwrap();
+        match pack {
+            Some(html) => {
+                let gz = gzip(html).unwrap();
+                len = gz.len() as u64;
+                std::fs::write(data.pack(id), gz).unwrap();
+            }
+            None => std::fs::write(data.pack(id), [0u8; 10]).unwrap(),
         }
         let mut b = Builder::new();
         b.add(&Prepared {
@@ -378,7 +449,10 @@ mod tests {
             full_terms: vec![],
         });
         b.finish(data.index(id)).unwrap();
-        Index::open(data.index(id)).unwrap()
+        (
+            Index::open(data.index(id)).unwrap(),
+            File::open(data.pack(id)).unwrap(),
+        )
     }
 
     const HELLO: &[u8] = br#"<d:entry d:title="word">hello</d:entry>"#;
@@ -407,8 +481,8 @@ mod tests {
     #[test]
     fn every_result_offers_the_text_view_on_option() {
         let data = temp();
-        let ix = one_doc(&data, "d1", Some(HELLO));
-        let v = item_json(&Sel::new(), &data, "d1", &ix.doc(0), None);
+        let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
+        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
         assert!(
             v["mods"]["alt"].get("arg").is_none(),
@@ -417,8 +491,8 @@ mod tests {
         let ipa =
             r#"<d:entry d:title="word"><span d:prn="IPA" class="ph t_IPA">wɜrd</span></d:entry>"#
                 .as_bytes();
-        let ix = one_doc(&data, "d2", Some(ipa));
-        let v = item_json(&Sel::new(), &data, "d2", &ix.doc(0), None);
+        let (ix, pack) = one_doc(&data, "d2", Some(ipa));
+        let v = item_json(&Sel::new(), &data, "d2", &pack, &ix.doc(0), None);
         assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
         assert_eq!(v["mods"]["cmd"]["arg"], "wɜrd");
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -427,8 +501,8 @@ mod tests {
     #[test]
     fn text_view_reads_cached_pages_only() {
         let data = temp();
-        let ix = one_doc(&data, "d1", Some(br#"<d:entry d:title="word"><span class="hg">word</span><span class="se2">one</span></d:entry>"#));
-        let v = item_json(&Sel::new(), &data, "d1", &ix.doc(0), None);
+        let (ix, pack) = one_doc(&data, "d1", Some(br#"<d:entry d:title="word"><span class="hg">word</span><span class="se2">one</span></d:entry>"#));
+        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         let page = Path::new(v["arg"].as_str().unwrap());
         assert_eq!(text_view(&data, page).unwrap(), "word\none\n");
         let outside = data.file("outside.html");
@@ -449,8 +523,8 @@ mod tests {
     #[test]
     fn unreadable_definition_is_not_cached() {
         let data = temp();
-        let ix = one_doc(&data, "d1", None);
-        let v = item_json(&Sel::new(), &data, "d1", &ix.doc(0), None);
+        let (ix, pack) = one_doc(&data, "d1", None);
+        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["title"], "word");
         assert_eq!(v["valid"], false);
         assert!(!page_path(&data, "d1", "n0.html").exists());
@@ -460,8 +534,8 @@ mod tests {
     #[test]
     fn readable_definition_is_cached() {
         let data = temp();
-        let ix = one_doc(&data, "d1", Some(HELLO));
-        let v = item_json(&Sel::new(), &data, "d1", &ix.doc(0), None);
+        let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
+        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         let path = page_path(&data, "d1", "n0.html");
         assert_eq!(v["arg"], path.to_string_lossy().as_ref());
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
@@ -471,11 +545,11 @@ mod tests {
     #[test]
     fn a_stale_cached_page_is_rewritten() {
         let data = temp();
-        let ix = one_doc(&data, "d1", Some(HELLO));
+        let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
         let path = page_path(&data, "d1", "n0.html");
         std::fs::create_dir_all(data.cache_of("d1")).unwrap();
         std::fs::write(&path, "<html><body></body></html>").unwrap();
-        item_json(&Sel::new(), &data, "d1", &ix.doc(0), None);
+        item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -484,21 +558,92 @@ mod tests {
     fn another_entrys_definition_is_not_shown() {
         // an old index read against a newer pack: the offset now holds a different entry
         let data = temp();
-        let ix = one_doc(
+        let (ix, pack) = one_doc(
             &data,
             "d1",
             Some(br#"<d:entry d:title="other">hi</d:entry>"#),
         );
-        let v = item_json(&Sel::new(), &data, "d1", &ix.doc(0), None);
+        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["valid"], false);
         assert!(!page_path(&data, "d1", "n0.html").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
     #[test]
+    fn a_lookup_reads_the_pack_its_index_was_paired_with_even_after_a_reimport() {
+        let data = temp();
+        let sense = |s: &str| {
+            vec![(
+                "word".to_string(),
+                vec![format!(r#"<d:entry d:title="word">{s}</d:entry>"#)],
+            )]
+        };
+        pack_and_index(&data, "d", sense("first sense")).unwrap();
+        let p = open_paired(&data, "d").unwrap();
+        // a re-import publishes a new pack whose entry at the same offset has the same title
+        pack_and_index(&data, "d", sense("other sense")).unwrap();
+        let v = item_json(&Sel::new(), &data, "d", &p.pack, &p.index.doc(0), None);
+        let page = std::fs::read_to_string(v["arg"].as_str().unwrap()).unwrap();
+        assert!(page.contains("first sense"), "{page}");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_saved_gives_no_stale_path() {
+        let data = temp();
+        let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
+        std::fs::write(data.cache(), "a file where the cache folder goes").unwrap();
+        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        assert_eq!(v["valid"], false);
+        assert!(v.get("arg").is_none() && v.get("quicklookurl").is_none());
+        assert!(v["subtitle"].as_str().unwrap().contains("Couldn't save"));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_row_that_panics_while_rendering_is_shown_as_unavailable() {
+        let data = temp();
+        let (ix, _pack) = one_doc(&data, "d1", None);
+        let v = render_row(&ix.doc(0), || panic!("bad definition"));
+        assert_eq!(v["title"], "word");
+        assert_eq!(v["valid"], false);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_index_found_damaged_while_searching_is_rebuilt_at_once() {
+        let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+        let data = data_with_good_dict();
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &panics).unwrap();
+        assert_eq!(titles(&v), [DAMAGED.0]);
+        assert!(!data.index("good").exists(), "the damaged index is deleted");
+        assert_eq!(
+            *started.borrow(),
+            [Job::Migrate],
+            "and its rebuild starts now"
+        );
+        // a dictionary keyword does the same
+        pack_and_index(
+            &data,
+            "good",
+            vec![(
+                "word".into(),
+                vec![String::from_utf8(HELLO.into()).unwrap()],
+            )],
+        )
+        .unwrap();
+        let v = search_dict_with(&data, "good", "word", &spawn, &panics).unwrap();
+        assert_eq!(titles(&v), [DAMAGED.0]);
+        assert_eq!(*started.borrow(), [Job::Migrate, Job::Migrate]);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
     fn reuse_refreshes_the_cache_mtime() {
         let data = temp();
-        let ix = one_doc(&data, "d1", None);
+        let (ix, _pack) = one_doc(&data, "d1", None);
         let path = materialize(&data, "d1", &ix.doc(0), b"x").unwrap();
         let old = SystemTime::now() - Duration::from_secs(10 * 86400);
         std::fs::File::options()
@@ -588,7 +733,7 @@ mod tests {
         let data = data_with_good_dict();
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
-        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert_eq!(titles(&v), ["word"]);
         assert!(started.borrow().is_empty());
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -600,7 +745,7 @@ mod tests {
         add_broken_dict(&data);
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
-        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         let t = titles(&v);
         assert_eq!(t[0], "word", "results come first");
         assert!(t[1].starts_with("Upgrading your dictionaries"));
@@ -617,7 +762,7 @@ mod tests {
         assert!(!index_ok(&data, "good"));
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
-        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].starts_with("Upgrading"));
         assert_eq!(*started.borrow(), [Job::Migrate]);
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -629,7 +774,7 @@ mod tests {
         std::fs::remove_dir_all(data.path()).unwrap();
         std::fs::write(data.path(), "a file where the folder should be").unwrap();
         let spawn = |_: &DataDir, _: Job, _: Banners| {};
-        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].contains("not writable"));
         std::fs::remove_file(data.path()).unwrap();
     }
@@ -639,17 +784,17 @@ mod tests {
         let data = data_with_good_dict();
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
-        let v = search_dict_with(&data, "good", "word", &spawn).unwrap();
+        let v = search_dict_with(&data, "good", "word", &spawn, &query::search).unwrap();
         assert_eq!(titles(&v), ["word"]);
         assert!(started.borrow().is_empty());
         let mut pack = std::fs::read(data.pack("good")).unwrap();
         pack.push(0);
         std::fs::write(data.pack("good"), pack).unwrap();
-        let v = search_dict_with(&data, "good", "word", &spawn).unwrap();
+        let v = search_dict_with(&data, "good", "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].starts_with("Upgrading"));
         assert_eq!(v["rerun"], 2);
         assert_eq!(*started.borrow(), [Job::Migrate]);
-        let v = search_dict_with(&data, "never-imported", "word", &spawn).unwrap();
+        let v = search_dict_with(&data, "never-imported", "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].contains("missing"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -677,7 +822,7 @@ mod tests {
         register_dict(&data, "D", "d").unwrap();
         std::fs::write(data.file("setup.done"), "").unwrap();
         let spawn = |_: &DataDir, _: Job, _: Banners| {};
-        let v = lookup_with(&data, &data.file("wf"), "Q&A", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "Q&A", &spawn, &query::search).unwrap();
         assert_eq!(titles(&v), ["Q & A"]);
         assert_ne!(
             v["items"][0]["valid"], false,
@@ -693,7 +838,7 @@ mod tests {
         std::fs::write(Job::Migrate.failed_path(&data), "disk full").unwrap();
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job, _: Banners| started.borrow_mut().push(job);
-        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert!(v["items"][1]["subtitle"]
             .as_str()
             .unwrap()
@@ -707,8 +852,18 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
-        assert_eq!(*started.borrow(), [Job::Migrate]);
+        let quiet = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job, b: Banners| quiet.borrow_mut().push((job, b));
+        lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert_eq!(
+            *quiet.borrow(),
+            [(Job::Migrate, Banners::Quiet)],
+            "a retry after a failure shows no banners"
+        );
+        assert!(v["items"][1]["subtitle"]
+            .as_str()
+            .unwrap()
+            .contains(".dict-import"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
@@ -718,7 +873,7 @@ mod tests {
         add_broken_dict(&data);
         std::fs::write(data.file("setup.done"), "").unwrap();
         let spawn = |_: &DataDir, _: Job, _: Banners| {};
-        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert_eq!(v["rerun"], 2);
         assert!(titles(&v).iter().any(|t| t.starts_with("Upgrading")));
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -729,9 +884,9 @@ mod tests {
         let data = temp();
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job, b: Banners| started.borrow_mut().push((job, b));
-        let v = lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].starts_with("Setting up"));
-        lookup_with(&data, &data.file("wf"), "word", &spawn).unwrap();
+        lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert_eq!(*started.borrow(), [(Job::Setup, Banners::Show)]);
         std::fs::remove_dir_all(data.path()).unwrap();
     }

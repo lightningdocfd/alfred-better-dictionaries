@@ -36,6 +36,9 @@ const FILTER_KEYS: [&str; 3] = [
 const USER_EDITABLE: &[&str] = &["dict-entry.css"];
 /// The workflow's bundle id; `upgrade` refuses a folder holding any other workflow.
 const BUNDLE_ID: &str = "mr.pennyworth.betterDicts";
+/// Written into every folder `bd package` builds; only a folder holding it may be emptied by a
+/// later build (an installed workflow also has `info.plist` and `bd`). Not part of the export.
+pub const PACKAGE_MARKER: &str = ".bd-package";
 /// Left behind by older versions.
 const OBSOLETE: &[&str] = &[
     "pyapp",
@@ -177,7 +180,7 @@ fn bundle_id(path: &Path) -> Option<String> {
 }
 
 /// Fail unless `out` may be emptied for a package build: it must not hold the checkout, and an
-/// existing non-empty folder must be an earlier build (it has both `info.plist` and `bd`).
+/// existing non-empty folder must be an earlier build (it holds [`PACKAGE_MARKER`]).
 fn check_package_out(repo: &Path, out: &Path) -> Result<()> {
     let repo = repo
         .canonicalize()
@@ -195,9 +198,9 @@ fn check_package_out(repo: &Path, out: &Path) -> Result<()> {
         .with_context(|| format!("reading {}", out.display()))?
         .next()
         .is_none();
-    if !empty && !(out_c.join(PLIST).is_file() && out_c.join("bd").is_file()) {
+    if !empty && !out_c.join(PACKAGE_MARKER).is_file() {
         bail!(
-            "refusing to empty {}: it is not an earlier workflow build",
+            "refusing to empty {}: it is not an earlier workflow build (no {PACKAGE_MARKER})",
             out.display()
         );
     }
@@ -214,6 +217,7 @@ pub fn package(repo: &Path, out: &Path) -> Result<()> {
         _ => {}
     }
     std::fs::create_dir_all(out)?;
+    std::fs::write(out.join(PACKAGE_MARKER), "")?;
     for f in FILES {
         copy_recursive(&repo.join(f), &out.join(f))?;
     }
@@ -236,7 +240,13 @@ pub fn package(repo: &Path, out: &Path) -> Result<()> {
 fn pref_roots(home: &Path, synced: Option<&str>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(s) = synced.map(str::trim).filter(|s| !s.is_empty()) {
-        let s = s.replacen('~', &home.to_string_lossy(), 1);
+        // only a leading `~` means the home folder; one inside a name is part of it
+        let s = match s.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                format!("{}{rest}", home.to_string_lossy())
+            }
+            _ => s.to_string(),
+        };
         roots.push(Path::new(s.trim_end_matches('/')).join("Alfred.alfredpreferences"));
     }
     roots.push(home.join("Library/Application Support/Alfred/Alfred.alfredpreferences"));
@@ -399,11 +409,14 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
 }
 
 /// `bd upgrade <repo> [workflow_dir]`: refresh every workflow file, then patch the plist (so it
-/// never names scripts that are not installed yet); `migrate` runs after `bd` is installed.
-pub fn upgrade(
+/// never names scripts that are not installed yet). `prepare` runs once the folder is known to
+/// be Better Dictionaries and before anything in it changes (a failure there changes nothing);
+/// what it returns is handed to `migrate`, which runs after `bd` is installed.
+pub fn upgrade<T>(
     repo: &Path,
     dest: Option<&Path>,
-    migrate: impl FnOnce(&Path) -> Result<()>,
+    prepare: impl FnOnce(&Path) -> Result<T>,
+    migrate: impl FnOnce(&Path, T) -> Result<()>,
 ) -> Result<()> {
     let dest = match dest {
         Some(d) => d.to_path_buf(),
@@ -428,6 +441,7 @@ pub fn upgrade(
         );
     }
     let new = Value::from_file(repo.join(PLIST))?;
+    let prepared = prepare(&dest)?;
     let ver = new
         .as_dictionary()
         .and_then(|d| d.get("version"))
@@ -474,7 +488,7 @@ pub fn upgrade(
         }
     }
     drop(wf_lock);
-    migrate(&dest)?;
+    migrate(&dest, prepared)?;
     for o in OBSOLETE {
         let p = dest.join(o);
         if p.is_dir() {
@@ -602,6 +616,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_leading_tilde_means_the_home_folder() {
+        let home = Path::new("/Users/me");
+        let root = |s: &str| pref_roots(home, Some(s))[0].clone();
+        assert_eq!(
+            root("/Volumes/Sync~1/Alfred"),
+            Path::new("/Volumes/Sync~1/Alfred/Alfred.alfredpreferences")
+        );
+        assert_eq!(root("~"), Path::new("/Users/me/Alfred.alfredpreferences"));
+        assert_eq!(
+            root("~other/Sync"),
+            Path::new("~other/Sync/Alfred.alfredpreferences")
+        );
+    }
+
+    #[test]
     fn no_sync_folder_falls_back_to_application_support() {
         let home = Path::new("/Users/me");
         let r = pref_roots(home, None);
@@ -693,7 +722,7 @@ mod tests {
         let t = Tmp::new();
         let repo = make_repo(&t.0, "new");
         let dest = make_installed(&t.0);
-        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
         for f in [
             "dict-entry.css",
             "extra-pane-config.json",
@@ -720,7 +749,7 @@ mod tests {
         let link = t.0.join("installed-link");
         std::os::unix::fs::symlink(&repo, &link).unwrap();
         let before = std::fs::read_to_string(repo.join("lookup.sh")).unwrap();
-        assert!(upgrade(&repo, Some(&link), |_| Ok(())).is_err());
+        assert!(upgrade(&repo, Some(&link), |_| Ok(()), |_, ()| Ok(())).is_err());
         assert_eq!(
             std::fs::read_to_string(repo.join("lookup.sh")).unwrap(),
             before
@@ -734,7 +763,7 @@ mod tests {
         let repo = make_repo(&t.0, "new");
         std::fs::remove_dir_all(repo.join("AlfredExtraPane.app")).unwrap();
         let dest = make_installed(&t.0);
-        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
         let exe = dest.join("AlfredExtraPane.app/Contents/exe");
         assert_eq!(std::fs::read_to_string(exe).unwrap(), "old");
     }
@@ -744,7 +773,7 @@ mod tests {
         let t = Tmp::new();
         let repo = make_repo(&t.0, "new");
         let dest = make_installed(&t.0);
-        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
         let c = say_config(&dest.join(PLIST));
         assert_eq!(c["type"].as_signed_integer(), Some(8));
         assert_eq!(c["scriptargtype"].as_signed_integer(), Some(1));
@@ -799,7 +828,7 @@ mod tests {
         let dest = make_installed(&t.0);
         let before = std::fs::read(dest.join(PLIST)).unwrap();
         std::fs::remove_file(repo.join("sayipa.sh")).unwrap();
-        assert!(upgrade(&repo, Some(&dest), |_| Ok(())).is_err());
+        assert!(upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).is_err());
         assert_eq!(
             std::fs::read(dest.join(PLIST)).unwrap(),
             before,
@@ -821,7 +850,7 @@ mod tests {
         });
         rx.recv().unwrap();
         let start = std::time::Instant::now();
-        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
         assert!(start.elapsed() >= std::time::Duration::from_millis(250));
         editor.join().unwrap();
     }
@@ -835,7 +864,7 @@ mod tests {
             .unwrap()
             .replace(BUNDLE_ID, "com.example.other");
         std::fs::write(dest.join(PLIST), &other).unwrap();
-        let err = upgrade(&repo, Some(&dest), |_| Ok(())).unwrap_err();
+        let err = upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap_err();
         assert!(format!("{err}").contains("another workflow"), "{err}");
         assert_eq!(std::fs::read_to_string(dest.join(PLIST)).unwrap(), other);
         assert_eq!(
@@ -846,12 +875,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_preparation_changes_nothing_in_the_workflow() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        let before = std::fs::read(dest.join(PLIST)).unwrap();
+        let migrated = std::cell::Cell::new(false);
+        let err = upgrade(
+            &repo,
+            Some(&dest),
+            |_| -> anyhow::Result<()> { anyhow::bail!("a migration is running") },
+            |_, ()| {
+                migrated.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("running"));
+        assert!(!migrated.get());
+        assert!(!dest.join("bd").exists(), "bd was installed");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("lookup.sh")).unwrap(),
+            "lookup.sh old"
+        );
+        assert_eq!(std::fs::read(dest.join(PLIST)).unwrap(), before);
+    }
+
+    #[test]
     fn an_edited_stylesheet_is_kept_as_a_backup() {
         let t = Tmp::new();
         let repo = make_repo(&t.0, "new");
         let dest = make_installed(&t.0);
         std::fs::write(dest.join("dict-entry.css"), "my colours").unwrap();
-        upgrade(&repo, Some(&dest), |_| Ok(())).unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
         assert_eq!(
             std::fs::read_to_string(dest.join("dict-entry.css.pre-2.0")).unwrap(),
             "my colours"
@@ -861,7 +917,7 @@ mod tests {
         let repo2 = make_repo(&t2.0, "new");
         let dest2 = make_installed(&t2.0);
         std::fs::copy(repo2.join("dict-entry.css"), dest2.join("dict-entry.css")).unwrap();
-        upgrade(&repo2, Some(&dest2), |_| Ok(())).unwrap();
+        upgrade(&repo2, Some(&dest2), |_| Ok(()), |_, ()| Ok(())).unwrap();
         assert!(!dest2.join("dict-entry.css.pre-2.0").exists());
     }
 
@@ -882,6 +938,14 @@ mod tests {
         std::fs::write(unrelated.join("thesis.docx"), "years of work").unwrap();
         assert!(package(&repo, &unrelated).is_err());
         assert!(unrelated.join("thesis.docx").exists());
+        // an installed workflow has info.plist and bd too, plus the user's own settings
+        let installed = make_installed(&t.0);
+        std::fs::write(installed.join("bd"), "bd").unwrap();
+        assert!(package(&repo, &installed).is_err());
+        assert!(
+            installed.join("lookup.sh").exists(),
+            "the installed workflow was emptied"
+        );
         // a new folder, then the same folder holding that earlier build, are fine
         let build = repo.join("wfbuild");
         package(&repo, &build).unwrap();

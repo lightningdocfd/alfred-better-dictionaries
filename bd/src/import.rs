@@ -2,7 +2,7 @@
 use crate::graph::{self, Graph};
 use crate::store::{register_dict, share_data, DataDir};
 use crate::{appledict, dict, pack, ui};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 /// Whether an import also gives the dictionary its own keyword and hotkey in the workflow.
@@ -23,6 +23,10 @@ pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects)
 
     ui::notify(data, &format!("Importing {name}"), "reading dictionary…");
     let words = pack::group_by_title(appledict::definitions(&body)?);
+    // an import with nothing in it would replace a working dictionary with an empty one
+    if words.is_empty() {
+        bail!("{name} has no definitions; nothing was imported");
+    }
     let n = pack::pack_and_index(data, &id, words)?;
 
     // Register first: a failure while editing the workflow then leaves a searchable dictionary,
@@ -109,6 +113,33 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn a_dictionary_with_no_definitions_leaves_the_existing_import_alone() {
+        let root = std::env::temp_dir().join(format!("bd-empty-{}", uuid::Uuid::new_v4()));
+        let bundle = root.join("Empty.dictionary");
+        std::fs::create_dir_all(bundle.join("Contents/Resources")).unwrap();
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), "com.example.empty".into());
+        info.insert("CFBundleName".into(), "Empty".into());
+        plist::Value::Dictionary(info)
+            .to_file_xml(bundle.join("Contents/Info.plist"))
+            .unwrap();
+        // a header whose body ends where it starts: no sections at all
+        let mut body = vec![0u8; 0x4c];
+        body[0x40..0x44].copy_from_slice(&4i32.to_le_bytes());
+        std::fs::write(bundle.join("Contents/Resources/Body.data"), body).unwrap();
+        let data = DataDir::create(root.join("data")).unwrap();
+        let id = "com-example-empty";
+        let defn = r#"<d:entry d:title="kept">x</d:entry>"#.to_string();
+        pack::pack_and_index(&data, id, vec![("kept".into(), vec![defn])]).unwrap();
+        let before = std::fs::read(data.pack(id)).unwrap();
+        let err = import(&data, &root, &bundle, Objects::Skip).unwrap_err();
+        assert!(format!("{err:#}").contains("no definitions"), "{err:#}");
+        assert_eq!(std::fs::read(data.pack(id)).unwrap(), before);
+        assert!(crate::pack::index_ok(&data, id));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

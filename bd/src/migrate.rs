@@ -1,7 +1,9 @@
 //! `bd migrate`: bring every imported dictionary to the current pack-and-index layout.
-use crate::pack::{group_by_title, pack_and_index, reindex_from_pack, title_of};
+use crate::pack::{
+    group_by_title, index_ok, pack_and_index_if_unpacked, reindex_from_pack, title_of,
+};
 use crate::store::{imported_ids, share_data, DataDir, Job};
-use crate::{lookup, ui};
+use crate::ui;
 use anyhow::{bail, Result};
 use regex::Regex;
 use std::path::Path;
@@ -76,7 +78,7 @@ enum Outcome {
 
 /// Bring one dictionary to the current layout.
 fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
-    if lookup::index_ok(data, id) {
+    if index_ok(data, id) {
         return Ok(Outcome::Skipped);
     }
     let html = data.legacy_html(id);
@@ -86,9 +88,16 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
         println!("[{id}] {n} entries indexed");
     } else if html.is_dir() {
         println!("[{id}] reading old HTML files…");
-        let words = read_legacy_html_dir(&html)?;
-        println!("[{id}] {} words; packing and indexing…", words.len());
-        pack_and_index(data, id, words)?;
+        let built = pack_and_index_if_unpacked(data, id, || {
+            let words = read_legacy_html_dir(&html)?;
+            println!("[{id}] {} words; packing and indexing…", words.len());
+            Ok(words)
+        })?;
+        // an import that published a pack meanwhile already made the dictionary current
+        if built.is_none() {
+            println!("[{id}] imported meanwhile; old HTML files left as they are");
+            return Ok(Outcome::Skipped);
+        }
         if backup == Backup::Discard {
             let _ = std::fs::remove_dir_all(&html);
         }
@@ -167,6 +176,7 @@ fn read_legacy_html_dir(dir: &Path) -> Result<Vec<(String, Vec<String>)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack::pack_and_index;
 
     #[test]
     fn legacy_html_dir_preserves_body_whitespace() {
@@ -212,7 +222,7 @@ mod tests {
         let err = run(&data, &dir, Backup::Keep).unwrap_err();
         assert!(format!("{err}").contains("bad"));
         assert!(
-            lookup::index_ok(&data, "good"),
+            index_ok(&data, "good"),
             "the second dictionary was still rebuilt"
         );
         assert!(Job::Migrate.failed_path(&data).exists());
@@ -234,7 +244,7 @@ mod tests {
         remember_backup(&data, Backup::Keep).unwrap();
         // the background job started by a later lookup passes the default policy
         run(&data, &dir, Backup::Discard).unwrap();
-        assert!(lookup::index_ok(&data, "old"));
+        assert!(index_ok(&data, "old"));
         assert!(html.join("a.html").exists(), "the old pages were kept");
         assert!(
             !keep_marker(&data).exists(),
@@ -251,9 +261,9 @@ mod tests {
         pack_and_index(&data, "dict", vec![("a".into(), vec![d("a")])]).unwrap();
         crate::store::register_dict(&data, "Dict", "dict").unwrap();
         std::fs::remove_file(data.index("dict")).unwrap();
-        assert!(!lookup::index_ok(&data, "dict"));
+        assert!(!index_ok(&data, "dict"));
         run(&data, &dir, Backup::Keep).unwrap();
-        assert!(lookup::index_ok(&data, "dict"));
+        assert!(index_ok(&data, "dict"));
         assert!(!Job::Migrate.failed_path(&data).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

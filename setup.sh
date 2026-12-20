@@ -5,7 +5,8 @@ set -uo pipefail
 
 # Keep a copy of the original 'factory-version' workflow; concurrent first runs
 # copy to a private temp name and `mv -n` it into place, so the first one wins.
-if [ ! -f info.plist.orig ]; then
+# Factory reset passes --no-orig: a copy made then would be of the edited plist.
+if [ "${1:-}" != "--no-orig" ] && [ ! -f info.plist.orig ]; then
   tmp=$(mktemp "info.plist.orig.XXXXXX") && cp info.plist "$tmp" \
     && mv -n "$tmp" info.plist.orig
   [ -z "${tmp:-}" ] || rm -f "$tmp"

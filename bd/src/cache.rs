@@ -4,7 +4,9 @@ use crate::index::DocView;
 use crate::pack::gunzip_member;
 use crate::store::{modified_within, write_atomic_with, DataDir, Durability};
 use anyhow::{bail, Context, Result};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -22,15 +24,14 @@ pub fn page_path(data: &DataDir, id: &str, name: &str) -> PathBuf {
     data.cache_of(id).join(name)
 }
 
-/// The definition's HTML, from its gzip member in the pack.
-pub fn read_definition(data: &DataDir, id: &str, d: &DocView<'_>) -> Result<Vec<u8>> {
-    let mut f = std::fs::File::open(data.pack(id)).context("defs.pack")?;
-    if d.off.saturating_add(d.len) > f.metadata()?.len() {
+/// The definition's HTML, from its gzip member in the open pack.
+pub fn read_definition(pack: &File, d: &DocView<'_>) -> Result<Vec<u8>> {
+    if d.off.saturating_add(d.len) > pack.metadata().context("defs.pack")?.len() {
         bail!("definition lies outside defs.pack");
     }
-    f.seek(SeekFrom::Start(d.off))?;
     let mut buf = vec![0u8; usize::try_from(d.len)?];
-    f.read_exact(&mut buf)?;
+    pack.read_exact_at(&mut buf, d.off)
+        .context("reading defs.pack")?;
     let (html, _) = gunzip_member(&buf)?;
     if !names_title(&html, d.title) {
         bail!("defs.pack does not match the index (rebuilt during this lookup?)");
@@ -45,17 +46,21 @@ fn names_title(html: &[u8], title: &str) -> bool {
     head.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
-/// True if the cached page at `path` holds exactly the page for `html`.
+/// True if `page` is exactly the page for `html`.
+fn page_matches(page: &[u8], html: &[u8]) -> bool {
+    page.len() == PAGE_HEAD.len() + html.len() + PAGE_TAIL.len()
+        && page.starts_with(PAGE_HEAD)
+        && page.ends_with(PAGE_TAIL)
+        && &page[PAGE_HEAD.len()..page.len() - PAGE_TAIL.len()] == html
+}
+
+/// True if the cached page at `path` holds exactly the page for `html`; the size is checked first
+/// so a page of another size is never read, and again on the bytes read, since another lookup
+/// may have replaced the file in between.
 fn is_page_of(path: &Path, html: &[u8]) -> bool {
     let size = (PAGE_HEAD.len() + html.len() + PAGE_TAIL.len()) as u64;
-    if !std::fs::metadata(path).is_ok_and(|m| m.len() == size) {
-        return false;
-    }
-    std::fs::read(path).is_ok_and(|page| {
-        let (head, rest) = page.split_at(PAGE_HEAD.len());
-        let (body, tail) = rest.split_at(html.len());
-        head == PAGE_HEAD && body == html && tail == PAGE_TAIL
-    })
+    std::fs::metadata(path).is_ok_and(|m| m.len() == size)
+        && std::fs::read(path).is_ok_and(|page| page_matches(&page, html))
 }
 
 /// Write the page for `html` once and return its path; a page with the same content is reused
@@ -132,6 +137,17 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
+    }
+
+    #[test]
+    fn a_page_of_another_length_never_matches_and_never_panics() {
+        let page = [PAGE_HEAD, b"body", PAGE_TAIL].concat();
+        assert!(page_matches(&page, b"body"));
+        assert!(!page_matches(&page, b"bodx"));
+        // a shorter or longer file than expected (replaced between the size check and the read)
+        assert!(!page_matches(&page[..PAGE_HEAD.len() + 2], b"body"));
+        assert!(!page_matches(b"", b"body"));
+        assert!(!page_matches(&page, b"bo"));
     }
 
     #[test]

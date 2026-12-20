@@ -215,11 +215,13 @@ fn intersect_head(mut lists: Vec<Vec<(u32, bool)>>) -> Vec<(u32, bool)> {
     acc
 }
 
-/// Bounded Levenshtein distance (None if more than `k`). Words up to 64 units.
+/// Bounded edit distance (None if more than `k`), counting a swap of two adjacent letters as one
+/// edit (optimal string alignment), as typo-tolerant search engines do. Words up to 64 units.
 fn lev_le<T: PartialEq + Copy>(a: &[T], b: &[T], k: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > k || a.len() > 64 || b.len() > 64 {
         return None;
     }
+    let mut prev2 = [0usize; 65];
     let mut prev = [0usize; 65];
     let mut cur = [0usize; 65];
     for (j, p) in prev.iter_mut().enumerate().take(b.len() + 1) {
@@ -231,11 +233,16 @@ fn lev_le<T: PartialEq + Copy>(a: &[T], b: &[T], k: usize) -> Option<usize> {
         for j in 1..=b.len() {
             let cost = (a[i - 1] != b[j - 1]) as usize;
             cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                cur[j] = cur[j].min(prev2[j - 2] + 1);
+            }
             rowmin = rowmin.min(cur[j]);
         }
+        // a swap only ever matches the cost of the cell before it, so this cut-off stays exact
         if rowmin > k {
             return None;
         }
+        std::mem::swap(&mut prev2, &mut prev);
         std::mem::swap(&mut prev, &mut cur);
     }
     (prev[b.len()] <= k).then_some(prev[b.len()])
@@ -906,5 +913,26 @@ mod tests {
         assert_eq!(lev_le(b"kitten", b"sitting", 3), Some(3));
         assert_eq!(lev_le(b"kitten", b"sitting", 2), None);
         assert_eq!(lev_le(b"abc", b"abc", 0), Some(0));
+        // an adjacent swap is one edit, also at either end and in multi-byte text
+        assert_eq!(lev_le(b"recieve", b"receive", 1), Some(1));
+        assert_eq!(lev_le(b"ab", b"ba", 1), Some(1));
+        assert_eq!(lev_le(b"abcdef", b"abcdfe", 1), Some(1));
+        let (x, y): (Vec<char>, Vec<char>) = ("cafés".chars().collect(), "caéfs".chars().collect());
+        assert_eq!(lev_le(&x, &y, 1), Some(1));
+        // two separate swaps are two edits; a swap of letters two apart is not one
+        assert_eq!(lev_le(b"abcd", b"badc", 1), None);
+        assert_eq!(lev_le(b"abcd", b"badc", 2), Some(2));
+        assert_eq!(lev_le(b"abc", b"cba", 1), None);
+    }
+
+    #[test]
+    fn swapped_adjacent_letters_count_as_one_typo() {
+        let (_d, ix) = build(&[
+            ("believe", "", "x"),
+            ("receive", "", "x"),
+            ("relieve", "", "x"),
+        ]);
+        assert_eq!(titles(&ix, "beleive")[0], "believe");
+        assert_eq!(titles(&ix, "recieve")[0], "receive");
     }
 }

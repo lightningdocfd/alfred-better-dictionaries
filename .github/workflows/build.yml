@@ -114,6 +114,7 @@ jobs:
           "$T/wf/bd" version
           plutil -lint "$T/wf/info.plist"
           test -d "$T/wf/AlfredExtraPane.app"
+          test ! -e "$T/wf/.bd-package"
           for f in lookup.sh search.sh sayipa.sh setup.sh; do bash -n "$T/wf/$f"; done
           # no Python/uv left in the package
           if [ -n "$(find "$T/wf" -maxdepth 1 \( -name '*uv*' -o -name '*pyapp*' -o -name '*.py' \) -print -quit)" ]; then

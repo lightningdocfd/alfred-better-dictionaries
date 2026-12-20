@@ -47,13 +47,20 @@ fn split_records(dec: &[u8], out: &mut Vec<String>) -> Result<()> {
 /// Parse the whole file, capping each decompressed section at `cap` bytes. A file shorter than
 /// the body its header declares is an error, so a truncated copy never imports as a partial one.
 fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
-    let limit = 0x40usize.saturating_add(int_at(data, 0x40)?.max(0) as usize);
+    let declared = int_at(data, 0x40)?;
     // Two header layouts: body at 0x60 or at 0x44.
     let mut pos = if (int_at(data, 0x44)?, int_at(data, 0x48)?) == (0, -1) {
         0x60
     } else {
         0x44
     };
+    let limit = usize::try_from(declared)
+        .ok()
+        .and_then(|n| n.checked_add(0x40))
+        .filter(|&l| l >= pos)
+        .with_context(|| {
+            format!("Body.data is corrupt: its header declares a body of {declared} bytes")
+        })?;
     if limit > data.len() {
         bail!(
             "Body.data truncated: its body runs past end of file ({limit} bytes declared, {} present)",
@@ -63,9 +70,10 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
     let data = &data[..limit];
     let mut out = Vec::new();
     while pos < limit {
+        let section = pos;
         let compressed_size = int_at(data, pos)? as i64 - 8;
         if compressed_size < 0 {
-            bail!("corrupt section at offset {pos}");
+            bail!("corrupt section at offset {section}");
         }
         let compressed_size = compressed_size as usize;
         let decompressed_size = int_at(data, pos + 8)?.max(0) as usize;
@@ -73,14 +81,15 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
         let comp = data
             .get(start..start.saturating_add(compressed_size))
             .context("section runs past the end of the body")?;
-        let mut dec = inflate(comp, cap).with_context(|| format!("section at offset {pos}"))?;
+        let mut dec = inflate(comp, cap).with_context(|| format!("section at offset {section}"))?;
         dec.truncate(decompressed_size);
         pos = start + compressed_size;
 
         if dec.starts_with(b"<d:entry") {
             out.push(String::from_utf8_lossy(&dec).into_owned());
         } else {
-            split_records(&dec, &mut out).with_context(|| format!("section at offset {pos}"))?;
+            split_records(&dec, &mut out)
+                .with_context(|| format!("section at offset {section}"))?;
         }
     }
     Ok(out)
@@ -205,6 +214,35 @@ mod tests {
             d[0x44..0x48].copy_from_slice(&size.to_le_bytes());
             assert!(parse(&d, MAX_SECTION_BYTES).is_err(), "size {size}");
         }
+    }
+
+    #[test]
+    fn a_negative_or_too_small_body_length_is_an_error_not_an_empty_dictionary() {
+        let e = entry(1);
+        for wide in [true, false] {
+            for declared in [-1i32, i32::MIN, 0, 3] {
+                let mut d = body_data(&[section(&e, e.len() as i32)], wide);
+                d[0x40..0x44].copy_from_slice(&declared.to_le_bytes());
+                let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+                assert!(
+                    err.contains("corrupt"),
+                    "wide={wide} declared={declared}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn errors_name_the_offset_where_the_failing_section_starts() {
+        let (a, mut r) = (entry(1), records(&["<d:entry id=\"a\"/>"]));
+        r.extend([1u8, 2]);
+        let first = section(&a, a.len() as i32);
+        let d = body_data(&[first.clone(), section(&r, r.len() as i32)], true);
+        let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+        assert!(
+            err.contains(&format!("offset {}", 0x60 + first.len())),
+            "{err}"
+        );
     }
 
     #[test]

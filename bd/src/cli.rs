@@ -1,7 +1,7 @@
 //! Command-line parsing and dispatch. Each subcommand does its work in its own module.
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
-use crate::store::{imported_dicts, DataDir, Job};
+use crate::store::{imported_dicts, share_data, DataDir, Job};
 use crate::{dict, env, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -123,7 +123,7 @@ fn parse(args: Vec<String>) -> Result<Command> {
         bail!(USAGE);
     };
     // lookup and search take the user's raw text, which may begin with dashes
-    let free_text = matches!(cmd.as_str(), "lookup" | "search" | "text-view");
+    let free_text = matches!(cmd.as_str(), "lookup" | "search");
     let takes = |names: &[&str]| names.contains(&cmd.as_str());
     let keep_backup = takes(&["migrate", "upgrade"]) && args.flag("--keep-backup");
     let migrate_after = !(takes(&["upgrade"]) && args.flag("--no-migrate"));
@@ -189,6 +189,10 @@ fn parse(args: Vec<String>) -> Result<Command> {
         "version" => Command::Version,
         _ => bail!(USAGE),
     };
+    // a stray argument is a mistake (a misplaced flag value, an unquoted path), never ignored
+    if let Some(extra) = args.next() {
+        bail!("unexpected argument {extra:?} for bd {cmd}");
+    }
     Ok(command)
 }
 
@@ -219,14 +223,10 @@ fn execute(command: Command) -> Result<()> {
                 ),
             );
             let r = import::import(&data, &wf_dir, &dict, Objects::Create);
-            match &r {
-                Ok(()) => ui::log_line(&data, "OK: import finished"),
-                Err(e) => {
-                    ui::log_line(&data, &format!("ERROR: {e:?}"));
-                    ui::notify(&data, "Import failed", &format!("{e}"));
-                }
+            if r.is_ok() {
+                ui::log_line(&data, "OK: import finished");
             }
-            r
+            reported(&data, "Import", r)
         }
         Command::ListUnimported { data } => list_unimported(&data_dir(data, &wf_dir)?),
         Command::Migrate { data, backup } => {
@@ -256,27 +256,34 @@ fn execute(command: Command) -> Result<()> {
             print!("{}", lookup::text_view(&data_dir(data, &wf_dir)?, &page)?);
             Ok(())
         }
-        Command::FactoryReset { data } => reset::run(&data_dir(data, &wf_dir)?, &wf_dir),
+        Command::FactoryReset { data } => {
+            let data = data_dir(data, &wf_dir)?;
+            reported(&data, "Factory reset", reset::run(&data, &wf_dir))
+        }
         Command::Package { repo, out } => pkg::package(Path::new(&repo), Path::new(&out)),
         Command::Upgrade {
             repo,
             dest,
             migrate,
             backup,
-        } => pkg::upgrade(Path::new(&repo), dest.as_deref().map(Path::new), |dest| {
-            let data = env::data_dir(dest)?;
-            if !migrate {
-                // the migration a later lookup starts must still honour --keep-backup
-                return migrate::remember_backup(&data, backup);
-            }
-            if Job::Migrate.is_running(&data) {
-                bail!("an upgrade of the dictionaries is already running; try again when it has finished");
-            }
-            println!(
-                "Building the search index for your imported dictionaries (a minute or two)..."
-            );
-            migrate::run(&data, dest, backup)
-        }),
+        } => pkg::upgrade(
+            Path::new(&repo),
+            dest.as_deref().map(Path::new),
+            |dest| {
+                let data = env::data_dir(dest)?;
+                let writing = prepare_upgrade(&data, backup)?;
+                Ok((data, writing))
+            },
+            |dest, (data, _writing)| {
+                if !migrate {
+                    return Ok(());
+                }
+                println!(
+                    "Building the search index for your imported dictionaries (a minute or two)..."
+                );
+                migrate::run(&data, dest, backup)
+            },
+        ),
         Command::SayIpa {
             ipa,
             voice,
@@ -297,6 +304,27 @@ fn execute(command: Command) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Log and announce a failure of a command Alfred runs, which shows nothing it prints.
+fn reported(data: &DataDir, what: &str, r: Result<()>) -> Result<()> {
+    if let Err(e) = &r {
+        ui::log_line(data, &format!("ERROR ({what}): {e:?}"));
+        ui::notify(data, &format!("{what} failed"), &format!("{e}"));
+    }
+    r
+}
+
+/// Before an upgrade changes any file: refuse while a migration runs, record `--keep-backup` so
+/// a migration that a lookup starts with the new `bd` keeps the old data too, and hold the data
+/// folder for writing (returned) so a factory reset cannot run during the upgrade.
+fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<std::fs::File> {
+    if Job::Migrate.is_running(data) {
+        bail!("an upgrade of the dictionaries is already running; try again when it has finished");
+    }
+    let writing = share_data(data)?;
+    migrate::remember_backup(data, backup)?;
+    Ok(writing)
 }
 
 /// Script-filter output for Alfred: a data folder that cannot be opened, or a failed search,
@@ -451,6 +479,52 @@ mod tests {
             .unwrap()
             .contains("damaged"));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn stray_arguments_are_rejected_not_ignored() {
+        assert!(parsed(&["setup", "/d", "extra"]).is_err());
+        assert!(parsed(&["upgrade", ".", "/wf", "extra"]).is_err());
+        assert!(parsed(&["lookup", "word", "/d", "extra"]).is_err());
+        assert!(parsed(&["version", "x"]).is_err());
+        assert!(parsed(&["text-view", "/p.html", "--bad"]).is_err());
+        assert!(parsed(&["search", "id", "--q", "/d"]).is_ok());
+    }
+
+    #[test]
+    fn a_failed_factory_reset_is_reported_where_the_user_sees_it() {
+        let root = std::env::temp_dir().join(format!("bd-cli-reset-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(root.join("Workflow Data").join("x")).unwrap();
+        // no info.plist.orig: the reset refuses
+        let r = reported(&data, "Factory reset", reset::run(&data, &root));
+        assert!(r.is_err());
+        let status = std::fs::read_to_string(data.file("progress.txt")).unwrap();
+        assert!(status.starts_with("Factory reset failed"), "{status}");
+        let log = std::fs::read_to_string(data.file("import.log")).unwrap();
+        assert!(log.contains("Factory reset"), "{log}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_prepares_before_touching_anything() {
+        let root = std::env::temp_dir().join(format!("bd-cli-up-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&root).unwrap();
+        let running = Job::Migrate.acquire(&data).unwrap().unwrap();
+        assert!(prepare_upgrade(&data, Backup::Keep).is_err());
+        assert!(!data.file("migrate.keep-backup").exists());
+        drop(running);
+        let writing = prepare_upgrade(&data, Backup::Keep).unwrap();
+        assert!(
+            data.file("migrate.keep-backup").exists(),
+            "recorded before bd is replaced"
+        );
+        assert!(
+            crate::store::try_own_data(&data).unwrap().is_none(),
+            "a factory reset refuses while the upgrade runs"
+        );
+        drop(writing);
+        assert!(crate::store::try_own_data(&data).unwrap().is_some());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

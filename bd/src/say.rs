@@ -277,10 +277,9 @@ mod tests {
 
     #[test]
     fn dropping_a_guard_for_a_missing_file_is_harmless() {
-        drop(AudioFile::new(
-            std::env::temp_dir().join("bd-say-never-created.mp3"),
-            false,
-        ));
+        let p = std::env::temp_dir().join(format!("bd-say-never-{}.mp3", std::process::id()));
+        drop(AudioFile::new(p.clone(), false));
+        assert!(!p.exists(), "dropping the guard created nothing");
     }
 
     #[test]

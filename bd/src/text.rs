@@ -69,9 +69,26 @@ pub fn tokens(s: &str) -> Vec<String> {
     out
 }
 
+/// The longest prefix of `s` of at most `max` bytes that ends on a character boundary.
+pub fn prefix_bytes(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixes_never_split_a_character() {
+        assert_eq!(prefix_bytes("héllo", 2), "h");
+        assert_eq!(prefix_bytes("héllo", 3), "hé");
+        assert_eq!(prefix_bytes("abc", 10), "abc");
+        assert_eq!(prefix_bytes("", 0), "");
+    }
     #[test]
     fn folds() {
         assert_eq!(

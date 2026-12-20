@@ -542,7 +542,7 @@
 
 if [ "$(confirm)" = "1" ]; then
   killall -q alfred-dict-server 2>/dev/null || true
-  ./setup.sh
+  ./setup.sh --no-orig
   ./bd factory-reset "$alfred_workflow_data"
 fi</string>
 				<key>scriptargtype</key>

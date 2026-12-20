@@ -28,6 +28,8 @@ const MAX_DOCS: u32 = u32::MAX >> 1;
 /// Byte offset of the section table in the header.
 const SECTION_TABLE: usize = 8 + 4 + 4 + 8;
 const HEADER_LEN: usize = SECTION_TABLE + 5 * 16;
+/// Smallest doc record: three length-prefixed strings and two varints, one byte each at least.
+const MIN_RECORD_LEN: u64 = 5;
 
 /// Append `v` as a little-endian base-128 varint.
 pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -437,13 +439,11 @@ impl Index {
         if offs.len() != (n + 1) * 8 || u64_at(offs, n) != blob.len() as u64 {
             bail!("{} has a corrupt document table", path.display());
         }
-        let mut prev = 0u64;
-        for i in 0..=n {
-            let o = u64_at(offs, i);
-            if o < prev || o > blob.len() as u64 {
-                bail!("{} has a corrupt document table", path.display());
-            }
-            prev = o;
+        // offsets start at 0 and rise strictly: every record holds at least its five fields
+        if u64_at(offs, 0) != 0
+            || (0..n).any(|i| u64_at(offs, i + 1) < u64_at(offs, i).saturating_add(MIN_RECORD_LEN))
+        {
+            bail!("{} has a corrupt document table", path.display());
         }
         let order = ix.section(2);
         if order.len() != n * 4 || (0..n).any(|i| u32_at(order, i) as usize >= n) {
@@ -469,8 +469,14 @@ impl Index {
 
     pub fn doc(&self, i: u32) -> DocView<'_> {
         let offs = self.section(0);
-        let blob = self.section(1);
-        let mut pos = u64_at(offs, i as usize) as usize;
+        let (start, end) = (u64_at(offs, i as usize), u64_at(offs, i as usize + 1));
+        // each record is decoded within its own bounds, never running into the next one
+        let blob = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .and_then(|(s, e)| self.section(1).get(s..e))
+            .unwrap_or_default();
+        let mut pos = 0;
         let title = read_str(blob, &mut pos);
         let forms = read_str(blob, &mut pos);
         let name = read_str(blob, &mut pos);
@@ -629,6 +635,23 @@ mod tests {
         assert!(open_patched("offdec", |b| {
             let at = sec(b, 0).0 + 5 * 8;
             b[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn open_rejects_offsets_that_make_two_ids_share_a_record() {
+        // offs[1] == offs[2]: ids 1 and 2 would both decode record 2
+        assert!(open_patched("offeq", |b| {
+            let s = sec(b, 0).0;
+            let two = b[s + 16..s + 24].to_vec();
+            b[s + 8..s + 16].copy_from_slice(&two);
+        })
+        .is_err());
+        // a table that does not start at the first record
+        assert!(open_patched("offstart", |b| {
+            let at = sec(b, 0).0;
+            b[at..at + 8].copy_from_slice(&1u64.to_le_bytes());
         })
         .is_err());
     }

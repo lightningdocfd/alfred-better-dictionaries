@@ -62,7 +62,8 @@ is 929 MB down to 103 MB, and the 480 MB of HTML becomes the 79 MB pack, about
 
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
-typo-tolerant match (fewer edits first), then the words of the
+typo-tolerant match (fewer edits first; swapped neighbouring letters count as
+one typo, so `beleive` finds *believe*), then the words of the
 definition. For multi-word queries, entries whose title is the query or part
 of it come first, and the fallback weights rare words above common ones and
 ignores function words (`run away` returns *run*, `kick the bucket` returns
@@ -110,8 +111,9 @@ the workflow editor to search only that dictionary.
 
 `.dict-factory-reset` removes everything imported; the next `lookup` sets
 the built-in dictionary and thesaurus up again. It refuses while an import,
-setup or upgrade is still running, and restores the original workflow
-(keeping the current one as `info.plist.bkp`) before deleting anything.
+setup or upgrade is still running (a notification says so), and restores the
+original workflow (keeping the current one as `info.plist.bkp`) before deleting
+anything; without the original copy (`info.plist.orig`) it deletes nothing.
 
 
 ### Notes and Warnings

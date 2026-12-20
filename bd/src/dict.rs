@@ -9,13 +9,18 @@ const BUILTIN_SUFFIXES: [&str; 4] = ["NOAD", "OAWT", "ODE", "OTE"];
 /// Thesauri among the built-in set, by id suffix.
 const THESAURUS_SUFFIXES: [&str; 2] = ["OAWT", "OTE"];
 
-/// Safe-for-filenames id of a dictionary, from its bundle identifier.
+/// Names in the data folder that belong to the workflow (its `cache` folder and the `<name>.lock`
+/// files of its global locks), so no dictionary id may take them.
+const RESERVED_IDS: [&str; 5] = ["cache", "data", "imported", "migrate", "setup"];
+
+/// Safe-for-filenames id of a dictionary, from its bundle identifier; never empty and never one
+/// of the workflow's own names (those get a `dict-` prefix).
 pub fn id_of(info: &plist::Dictionary) -> String {
-    let id = info
+    let id: String = info
         .get("CFBundleIdentifier")
         .and_then(|v| v.as_string())
-        .unwrap_or("dict");
-    id.chars()
+        .unwrap_or_default()
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                 c
@@ -23,7 +28,14 @@ pub fn id_of(info: &plist::Dictionary) -> String {
                 '-'
             }
         })
-        .collect()
+        .collect();
+    if id.is_empty() {
+        "dict".into()
+    } else if RESERVED_IDS.contains(&id.to_ascii_lowercase().as_str()) {
+        format!("dict-{id}")
+    } else {
+        id
+    }
 }
 
 /// Display name of a dictionary.
@@ -128,6 +140,26 @@ mod tests {
         );
         assert_eq!(id_of(&d), "com-apple-dictionary-NOAD");
         assert_eq!(id_of(&plist::Dictionary::new()), "dict");
+    }
+
+    #[test]
+    fn ids_never_take_the_workflows_own_names() {
+        let id = |b: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("CFBundleIdentifier".into(), plist::Value::String(b.into()));
+            id_of(&d)
+        };
+        assert_eq!(
+            id("data"),
+            "dict-data",
+            "data.lock is the data folder's lock"
+        );
+        assert_eq!(id("Cache"), "dict-Cache", "cache/ holds rendered pages");
+        for b in ["imported", "migrate", "setup"] {
+            assert_eq!(id(b), format!("dict-{b}"));
+        }
+        assert_eq!(id(""), "dict");
+        assert_eq!(id("database"), "database");
     }
 
     #[test]

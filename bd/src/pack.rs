@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -68,9 +69,25 @@ pub fn gunzip_member(buf: &[u8]) -> Result<(Vec<u8>, usize)> {
     Ok((out, buf.len() - dec.into_inner().len()))
 }
 
+/// Longest hex stem a cache file name keeps verbatim; longer ones are cut and given a hash, so
+/// every name stays well under the 255-byte file name limit.
+const NAME_STEM_MAX: usize = 160;
+
+/// 64-bit FNV-1a hash of `s`.
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// Cache file name of the n-th entry titled `word`; the separator keeps ("X1", 0) and ("X", 10) apart.
 pub fn entry_name(word: &str, n: usize) -> String {
-    format!("{}.html", item::base16(&format!("{word}\u{1}{n}")))
+    let key = format!("{word}\u{1}{n}");
+    let hex = item::base16(&key);
+    if hex.len() <= NAME_STEM_MAX {
+        return format!("{hex}.html");
+    }
+    format!("{}-{:016x}.html", &hex[..NAME_STEM_MAX], fnv1a(&key))
 }
 
 /// Hands out `entry_name`s, counting the entries of each word.
@@ -111,14 +128,48 @@ fn sync(file: std::fs::File) -> Result<()> {
     file.sync_all().context("syncing to disk")
 }
 
-/// The dictionary's index, if it opens and matches the pack it was built from.
-pub fn open_paired(data: &DataDir, id: &str) -> Option<index::Index> {
-    let ix = index::Index::open(data.index(id)).ok()?;
-    let paired = match ix.pack_len() {
+/// A dictionary's index together with an open handle on the pack it was built from. Definitions
+/// are read through the handle, so a re-import that renames a new pack into place meanwhile
+/// cannot mix generations.
+#[derive(Debug)]
+pub struct Paired {
+    /// The memory-mapped index.
+    pub index: index::Index,
+    /// The pack file the index points into.
+    pub pack: File,
+}
+
+/// The dictionary's index and pack, if both open and the index matches the pack.
+pub fn open_paired(data: &DataDir, id: &str) -> Option<Paired> {
+    let index = index::Index::open(data.index(id)).ok()?;
+    let pack = File::open(data.pack(id)).ok()?;
+    let paired = match index.pack_len() {
         None => true,
-        Some(want) => std::fs::metadata(data.pack(id)).is_ok_and(|m| m.len() == want),
+        Some(want) => pack.metadata().is_ok_and(|m| m.len() == want),
     };
-    paired.then_some(ix)
+    paired.then_some(Paired { index, pack })
+}
+
+/// True if the dictionary has a readable index of the current format that matches its pack.
+pub fn index_ok(data: &DataDir, id: &str) -> bool {
+    open_paired(data, id).is_some()
+}
+
+/// Delete temp files a crashed build left in the dictionary's folder. Callers hold the
+/// dictionary's lock, so no live writer owns them.
+fn remove_stale_temps(data: &DataDir, id: &str) {
+    for e in std::fs::read_dir(data.dict_dir(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let is_file = e.file_type().is_ok_and(|t| t.is_file());
+        if is_file && (name.ends_with(".tmp") || name.starts_with("index.bin.new")) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// One step of publishing a new pack and index.
@@ -167,15 +218,41 @@ impl Publish {
 /// Compress every definition into one pack file (one gzip member each) and
 /// build the search index. Returns the number of documents.
 /// Holds the dictionary's lock throughout and publishes in [`PUBLISH`] order. A lookup that had
-/// the old index open and reads the new pack fails the title check in `cache::read_definition`
-/// and shows "Definition unavailable" for that hit.
+/// the old pair open keeps reading the old pack through its [`Paired`] handle.
 pub fn pack_and_index(
     data: &DataDir,
     id: &str,
     words: Vec<(String, Vec<String>)>,
 ) -> Result<usize> {
+    let _lock = lock_dict(data, id)?;
+    build_and_publish(data, id, words)
+}
+
+/// Like [`pack_and_index`] with the definitions from `read`, but only if the dictionary still has
+/// no pack once its lock is held (`None` otherwise, without calling `read`): a pack an import
+/// published meanwhile is newer than the data `read` would supply.
+pub fn pack_and_index_if_unpacked(
+    data: &DataDir,
+    id: &str,
+    read: impl FnOnce() -> Result<Vec<(String, Vec<String>)>>,
+) -> Result<Option<usize>> {
+    let _lock = lock_dict(data, id)?;
+    if data.pack(id).exists() {
+        return Ok(None);
+    }
+    build_and_publish(data, id, read()?).map(Some)
+}
+
+/// Create the dictionary's folder, take its writer lock and clear what a crashed writer left.
+fn lock_dict(data: &DataDir, id: &str) -> Result<File> {
     std::fs::create_dir_all(data.dict_dir(id))?;
-    let _lock = lock_exclusive(&data.dict_lock(id))?;
+    let lock = lock_exclusive(&data.dict_lock(id))?;
+    remove_stale_temps(data, id);
+    Ok(lock)
+}
+
+/// Build the pack and index of `words` under temp names and publish them; callers hold the lock.
+fn build_and_publish(data: &DataDir, id: &str, words: Vec<(String, Vec<String>)>) -> Result<usize> {
     let publish = Publish {
         pack_tmp: temp_path(&data.pack(id)),
         pack: data.pack(id),
@@ -237,9 +314,9 @@ pub fn pack_and_index(
 /// (the pack alone holds every definition, in import order). Does nothing when, once the
 /// dictionary's lock is held, the index already pairs with the pack (an import just wrote it).
 pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
-    let _lock = lock_exclusive(&data.dict_lock(id))?;
-    if let Some(ix) = open_paired(data, id) {
-        return Ok(ix.n);
+    let _lock = lock_dict(data, id)?;
+    if let Some(p) = open_paired(data, id) {
+        return Ok(p.index.n);
     }
     let pack_path = data.pack(id);
     let buf =
@@ -373,6 +450,75 @@ mod tests {
     }
 
     #[test]
+    fn long_titles_get_short_distinct_cache_names() {
+        let long = "長".repeat(120);
+        let other = format!("{}x", "長".repeat(119));
+        let names = [
+            entry_name(&long, 0),
+            entry_name(&long, 1),
+            entry_name(&other, 0),
+        ];
+        for n in &names {
+            assert!(n.len() < 255, "{} bytes", n.len());
+        }
+        assert_ne!(names[0], names[1]);
+        assert_ne!(names[0], names[2]);
+        assert_eq!(
+            entry_name("X", 3),
+            format!("{}.html", item::base16("X\u{1}3"))
+        );
+    }
+
+    #[test]
+    fn a_crashed_builds_temp_files_are_removed_by_the_next_writer() {
+        let data = tmp_data("stale");
+        pack_and_index(&data, "dict", words_set("w", 3)).unwrap();
+        let stale = [
+            "defs.pack.99999.tmp",
+            "index.bin.new",
+            "index.bin.new.99999.tmp",
+            "index.bin.99999.tmp",
+        ];
+        for f in stale {
+            std::fs::write(data.dict_dir("dict").join(f), "x").unwrap();
+        }
+        std::fs::create_dir_all(data.legacy_html("dict")).unwrap();
+        std::fs::remove_file(data.index("dict")).unwrap();
+        reindex_from_pack(&data, "dict").unwrap();
+        for f in stale {
+            assert!(!data.dict_dir("dict").join(f).exists(), "{f} left behind");
+        }
+        assert!(data.legacy_html("dict").is_dir(), "only temp files go");
+        assert!(index_ok(&data, "dict"));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_build_never_replaces_a_pack_an_import_published_meanwhile() {
+        let data = tmp_data("legacyrace");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let built = pack_and_index_if_unpacked(&data, "dict", || {
+            // an import starts while the old pages are being read
+            let d = data.clone();
+            let h = std::thread::spawn(move || {
+                pack_and_index(&d, "dict", vec![("new".into(), vec![defn("new", 1)])]).unwrap();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            tx.send(h).unwrap();
+            Ok(vec![("old".into(), vec![defn("old", 1)])])
+        })
+        .unwrap();
+        rx.recv().unwrap().join().unwrap();
+        assert_eq!(built, Some(1));
+        let p = open_paired(&data, "dict").unwrap();
+        assert_eq!(p.index.doc(0).title, "new", "the import published last");
+        // with a pack already there the old pages are not even read
+        let again = pack_and_index_if_unpacked(&data, "dict", || panic!("read")).unwrap();
+        assert_eq!(again, None);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
     fn entry_names_differ_for_colliding_title_counts() {
         assert_ne!(entry_name("X1", 0), entry_name("X", 10));
         assert_eq!(entry_name("X", 3), entry_name("X", 3));
@@ -383,6 +529,8 @@ mod tests {
         let data = tmp_data("reindex");
         pack_and_index(&data, "dict", colliding_words()).unwrap();
         let before = doc_names(&data);
+        // without its index the rebuild really decodes the pack
+        std::fs::remove_file(data.index("dict")).unwrap();
         assert_eq!(reindex_from_pack(&data, "dict").unwrap(), 12);
         assert_eq!(doc_names(&data), before);
         assert_pack_matches_index(&data, "dict");
@@ -407,7 +555,7 @@ mod tests {
         let want = std::fs::metadata(data.pack("dict")).unwrap().len();
         let recorded = |data: &DataDir| index::Index::open(data.index("dict")).unwrap().pack_len();
         assert_eq!(recorded(&data), Some(want));
-        assert!(crate::lookup::index_ok(&data, "dict"));
+        assert!(index_ok(&data, "dict"));
         // an index from an older pack no longer matches
         pack_and_index(&data, "dict", words_set("z", 5)).unwrap();
         let newer = std::fs::metadata(data.pack("dict")).unwrap().len();
@@ -493,7 +641,7 @@ mod tests {
                     ok.iter().all(|&o| o),
                     "stopped after {stop} steps: index and pack disagree"
                 );
-                assert!(crate::lookup::index_ok(&data, "dict"));
+                assert!(index_ok(&data, "dict"));
             }
             std::fs::remove_dir_all(data.path()).unwrap();
         }

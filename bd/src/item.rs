@@ -125,11 +125,7 @@ pub fn prepare(sel: &Sel, word: &str, name: &str, definition: &str) -> Prepared 
 
 /// The result line shown under the title, plus the IPA pronunciation (if any).
 pub fn display(sel: &Sel, definition: &str) -> (String, String) {
-    let mut end = definition.len().min(DISPLAY_PARSE_MAX_BYTES);
-    while !definition.is_char_boundary(end) {
-        end -= 1;
-    }
-    let definition = &definition[..end];
+    let definition = text::prefix_bytes(definition, DISPLAY_PARSE_MAX_BYTES);
     let doc = Html::parse_fragment(definition);
     let mut snippet = text_of(doc.root_element().text());
     if let Some(e) = doc.select(&sel.def).next() {
@@ -160,11 +156,7 @@ pub fn display(sel: &Sel, definition: &str) -> (String, String) {
 
 /// Plain text of a definition page for Alfred's Text View, one sense per line.
 pub fn plain_text(page: &str) -> String {
-    let mut end = page.len().min(TEXT_PARSE_MAX_BYTES);
-    while !page.is_char_boundary(end) {
-        end -= 1;
-    }
-    let doc = Html::parse_fragment(&page[..end]);
+    let doc = Html::parse_fragment(text::prefix_bytes(page, TEXT_PARSE_MAX_BYTES));
     let mut raw = String::new();
     for node in doc.root_element().descendants() {
         match node.value() {
