@@ -12,10 +12,9 @@ pub enum Banners {
 }
 
 /// Start `bd <job> <data_dir>` detached from this (short-lived) script-filter process.
-/// Nothing starts while the job's lock is held. Two near-simultaneous callers may both start a
-/// process; the job takes its own lock first thing and the late one exits at once.
+/// Setup checks eligibility in the worker so a caller's lock probe cannot consume a retry.
 pub fn spawn(data: &DataDir, job: Job, banners: Banners) {
-    if job.is_running(data) {
+    if job == Job::Migrate && job.is_running(data) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -26,6 +25,9 @@ pub fn spawn(data: &DataDir, job: Job, banners: Banners) {
         .arg(data.path())
         .stdin(Stdio::null())
         .process_group(0);
+    if job == Job::Setup {
+        c.arg("--background");
+    }
     if banners == Banners::Quiet {
         c.env("BD_QUIET", "1");
     }

@@ -109,6 +109,12 @@ pub fn definitions(path: impl AsRef<Path>) -> Result<Vec<String>> {
     parse(&data, MAX_SECTION_BYTES)
 }
 
+/// Write a test dictionary bundle with one definition.
+#[cfg(test)]
+pub fn test_bundle(path: &Path, id: &str, title: &str, word: &str) {
+    tests::write_bundle(path, id, title, word);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +161,20 @@ mod tests {
         }
         d.extend(body);
         d
+    }
+
+    pub(super) fn write_bundle(path: &Path, id: &str, title: &str, word: &str) {
+        let contents = path.join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), id.into());
+        info.insert("CFBundleDisplayName".into(), title.into());
+        plist::Value::Dictionary(info)
+            .to_file_xml(contents.join("Info.plist"))
+            .unwrap();
+        let def = format!(r#"<d:entry d:title="{word}">a definition</d:entry>"#);
+        let body = body_data(&[section(def.as_bytes(), def.len() as i32)], false);
+        std::fs::write(contents.join("Body.data"), body).unwrap();
     }
 
     fn entry(n: usize) -> Vec<u8> {

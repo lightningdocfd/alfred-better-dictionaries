@@ -252,10 +252,17 @@ impl Job {
         let Ok(text) = std::fs::read_to_string(self.lock_path(data)) else {
             return false;
         };
-        let Ok(pid) = text.trim().parse::<u32>() else {
+        let Ok(pid) = text.trim().parse::<i32>() else {
             return false;
         };
-        // a stale pid now used by another program is not that bd
+        if pid <= 0 {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        return crate::legacy_server::executable_path(pid)
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == name));
+
+        #[cfg(not(target_os = "macos"))]
         std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
@@ -360,16 +367,64 @@ pub fn update_registry<T>(
     Ok(out)
 }
 
-/// Add a dictionary to the registry; false if its id was already listed.
+/// Reserve an import's storage id for its source before publishing its files.
+pub fn register_import(
+    data: &DataDir,
+    title: &str,
+    id: &str,
+    source: &str,
+    unique_legacy_source: impl FnOnce() -> bool,
+) -> Result<bool> {
+    register(data, title, id, Some(source), unique_legacy_source)
+}
+
+/// Register fixture data in the legacy registry format.
+#[cfg(test)]
 pub fn register_dict(data: &DataDir, title: &str, id: &str) -> Result<bool> {
+    register(data, title, id, None, || true)
+}
+
+fn register(
+    data: &DataDir,
+    title: &str,
+    id: &str,
+    source: Option<&str>,
+    unique_legacy_source: impl FnOnce() -> bool,
+) -> Result<bool> {
     if !is_safe_id(id) {
         bail!("'{id}' cannot name a dictionary folder");
     }
     update_registry(data, |items| {
-        if items.iter().any(|i| i["arg"] == id) {
-            return Ok((false, false));
+        if let Some(item) = items.iter_mut().find(|i| {
+            i["arg"]
+                .as_str()
+                .is_some_and(|arg| arg.eq_ignore_ascii_case(id))
+        }) {
+            let Some(source) = source else {
+                return Ok((false, false));
+            };
+            if item["arg"] == id && item["source"] == source {
+                return Ok((false, false));
+            }
+            // A legacy entry can be claimed by one installed source matching its id and label.
+            if item["arg"] == id
+                && item.get("source").is_none()
+                && item["title"] == title
+                && unique_legacy_source()
+            {
+                item["source"] = json!(source);
+                return Ok((false, true));
+            }
+            bail!(
+                "'{title}' maps to storage id '{id}', already used by {}",
+                item["title"]
+            );
         }
-        items.push(json!({"title": title, "arg": id}));
+        let mut item = json!({"title": title, "arg": id});
+        if let Some(source) = source {
+            item["source"] = json!(source);
+        }
+        items.push(item);
         Ok((true, true))
     })
 }

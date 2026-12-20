@@ -16,7 +16,14 @@ pub fn write_plist(path: &Path, value: &Value) -> Result<()> {
     write_atomic_with(path, Durability::Sync, |w| Ok(value.to_writer_xml(w)?))
 }
 
+/// The combined lookup input’s stable Alfred object ID.
+pub const LOOKUP_INPUT: &str = "18D17FBB-4E03-4E94-9802-19E31E8C516C";
+/// The browser opener’s stable Alfred object ID.
+pub const LOOKUP_OPENER: &str = "07542750-62D5-4658-B992-090595513ACF";
+
+/// Alfred’s Command modifier.
 pub const CMD: i64 = 1048576;
+/// Alfred’s Option modifier.
 pub const ALT: i64 = 524288;
 
 #[derive(Debug)]

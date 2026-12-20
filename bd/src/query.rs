@@ -455,10 +455,14 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         let mut content: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let all_function_words = qt.iter().all(|t| STOPWORDS.contains(&t.as_str()));
         let mut total = 0.0;
-        for (j, t) in qt.iter().enumerate() {
-            // doc -> (in_title, exact); the last word may also match as a prefix, which counts less
+        let mut scored_terms = std::collections::HashSet::new();
+        for t in &qt {
+            if !scored_terms.insert(t) {
+                continue;
+            }
+            // The final term may also match as a prefix, which counts less.
             let mut seen: HashMap<u32, (bool, bool)> = HashMap::new();
-            if j == last {
+            if t == &qt[last] {
                 for (d, in_title) in head_docs(&head, t, true) {
                     seen.insert(d, (in_title, false));
                 }
@@ -470,9 +474,10 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                 seen.insert(d, (in_title, true));
             }
             for d in full_docs(&full, t, false) {
-                seen.entry(d)
-                    .and_modify(|v| v.1 = true)
-                    .or_insert((false, true));
+                let entry = seen.entry(d).or_insert((false, true));
+                if !entry.1 {
+                    *entry = (false, true);
+                }
             }
             let df = seen.values().filter(|v| v.1).count().max(1);
             let function_word = STOPWORDS.contains(&t.as_str());
@@ -752,11 +757,21 @@ mod tests {
 
     #[test]
     fn repeated_query_words_count_once() {
-        let (_d, ix) = build(&[
-            ("day-to-day", "", "every day to be or not"),
-            ("be", "", "to be or not to be: exist"),
-        ]);
-        assert_eq!(titles(&ix, "to be or to be")[0], "be");
+        let (_d, ix) = build(&[("frog", "", ""), ("bear", "", ""), ("bears", "", "")]);
+        let once = search(&ix, "frog bear", 9);
+        let repeated = search(&ix, "frog bear bear", 9);
+        let ranked = |hits: Vec<Hit>| hits.into_iter().map(|h| (h.doc, h.key)).collect::<Vec<_>>();
+        assert_eq!(ranked(repeated), ranked(once));
+        assert_eq!(titles(&ix, "frog bear bear"), ["frog", "bear", "bears"]);
+    }
+
+    #[test]
+    fn an_exact_definition_match_does_not_inherit_a_title_prefix_bonus() {
+        let (_d, ix) = build(&[("bears", "", "bear"), ("a", "", "bear")]);
+        let hits = search(&ix, "frog bear", 9);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(ix.doc(hits[0].doc).title, "a");
+        assert_eq!(tier_of(hits[0].key), tier_of(hits[1].key));
     }
 
     #[test]

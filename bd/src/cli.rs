@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: bd <import|search|lookup|setup|list-unimported|migrate|text-view|factory-reset|package|upgrade|say-ipa|version> ...";
+const USAGE: &str = "usage: bd <import|search|lookup|setup|list-unimported|prepare-workflow|migrate|text-view|factory-reset|package|upgrade|say-ipa|version> ...";
 
 /// One parsed `bd` invocation. A missing `data` means the workflow's default data folder.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,6 +25,10 @@ enum Command {
     },
     Setup {
         data: Option<PathBuf>,
+        background: bool,
+    },
+    PrepareWorkflow {
+        no_orig: bool,
     },
     Search {
         id: String,
@@ -137,6 +141,8 @@ fn parse(args: Vec<String>) -> Result<Command> {
     } else {
         None
     };
+    let background = takes(&["setup"]) && args.flag("--background");
+    let no_orig = takes(&["prepare-workflow"]) && args.flag("--no-orig");
     let play = !(takes(&["say-ipa"]) && args.flag("--no-play"));
     if !free_text {
         args.no_unknown_flags()?;
@@ -151,7 +157,11 @@ fn parse(args: Vec<String>) -> Result<Command> {
             data: args.data(),
             backup: backup_of(keep_backup),
         },
-        "setup" => Command::Setup { data: args.data() },
+        "setup" => Command::Setup {
+            data: args.data(),
+            background,
+        },
+        "prepare-workflow" => Command::PrepareWorkflow { no_orig },
         "search" => Command::Search {
             id: args.required("bd search <dict_id> <query>")?,
             query: args.next().unwrap_or_default(),
@@ -238,7 +248,16 @@ fn execute(command: Command) -> Result<()> {
         Command::Migrate { data, backup } => {
             migrate::run(&data_dir(data, &wf_dir)?, &wf_dir, backup)
         }
-        Command::Setup { data } => setup::run(&data_dir(data, &wf_dir)?, &wf_dir),
+        Command::Setup { data, background } => {
+            setup::run(&data_dir(data, &wf_dir)?, &wf_dir, background)
+        }
+        Command::PrepareWorkflow { no_orig } => {
+            if !no_orig {
+                reset::save_original(&wf_dir)?;
+            }
+            migrate::stop_old_server(&data_dir(None, &wf_dir)?, &wf_dir);
+            Ok(())
+        }
         Command::Search { id, query, data } => {
             let out = script_filter(data_dir(data, &wf_dir), |data| {
                 lookup::search_dict(data, &id, &query)
@@ -357,8 +376,7 @@ fn script_filter(
 }
 
 /// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, and imported
-/// ones (other than the built-ins, which have none) whose keyword is missing from the workflow
-/// in `wf_dir`, as when an import failed while editing it.
+/// ones whose pack and index are unusable or whose per-dictionary keyword is missing.
 fn list_unimported(
     data: &DataDir,
     wf_dir: &Path,
@@ -379,6 +397,9 @@ fn list_unimported(
                 );
                 if !imported.contains(&id) {
                     items.push(json!({"title": name, "arg": arg}));
+                } else if !crate::pack::index_ok(data, &id) {
+                    let sub = "Imported, but its search data is unavailable: select to re-import";
+                    items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
                 } else if unwired(&id) {
                     let sub = "Imported, but its keyword is missing: select to add it";
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
@@ -573,6 +594,15 @@ mod tests {
         };
         let (a, b) = (bundle("a.dictionary", "x.a"), bundle("b.dictionary", "x.b"));
         crate::store::register_dict(&data, "Same Name", "x-a").unwrap();
+        crate::pack::pack_and_index(
+            &data,
+            "x-a",
+            vec![(
+                "word".into(),
+                vec![r#"<d:entry d:title="word">x</d:entry>"#.into()],
+            )],
+        )
+        .unwrap();
         let out = list_unimported(&data, &root, vec![a.clone(), b.clone()]).unwrap();
         let args: Vec<&str> = out["items"]
             .as_array()
@@ -595,6 +625,52 @@ mod tests {
         import::create_workflow_objects(&root.join("info.plist"), "Same Name", "x-a").unwrap();
         assert_eq!(offered(&data), 0);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_lookup_repair_leads_to_a_working_reimport() {
+        let root = std::env::temp_dir().join(format!("bd-picker-repair-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(root.join("data")).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../info.plist"),
+            root.join("info.plist"),
+        )
+        .unwrap();
+        let bundle = root.join("book.dictionary");
+        let id = "example-book";
+        crate::appledict::test_bundle(&bundle, "example.book", "Book", "book");
+        import::import(&data, &root, &bundle, Objects::Create).unwrap();
+        // The legacy registry lacks the original bundle identifier.
+        std::fs::write(
+            data.file("imported.json"),
+            r#"{"items":[{"title":"Book","arg":"example-book"}]}"#,
+        )
+        .unwrap();
+        let pick = || list_unimported(&data, &root, vec![bundle.clone()]).unwrap();
+        assert_eq!(pick()["items"], json!([]));
+        std::fs::write(data.file("setup.done"), "").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(data.pack(id))
+            .unwrap()
+            .set_len(2)
+            .unwrap();
+        migrate::run(&data, &root, Backup::Keep).unwrap_err();
+        let notice = lookup::lookup(&data, &root, "").unwrap();
+        assert!(notice["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["subtitle"]
+                .as_str()
+                .is_some_and(|s| s.contains(".dict-import"))));
+        let selected = pick();
+        let arg = selected["items"][0]["arg"].as_str().unwrap();
+        assert_eq!(Path::new(arg), bundle);
+        import::import(&data, &root, Path::new(arg), Objects::Create).unwrap();
+        assert!(crate::pack::index_ok(&data, id));
+        assert_eq!(pick()["items"], json!([]));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Stands in for a running older `bd` when a copy of this test binary named `bd` runs it.

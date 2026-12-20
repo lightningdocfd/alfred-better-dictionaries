@@ -1,18 +1,36 @@
 //! `bd setup`: first-run import of Apple's built-in dictionary and thesaurus.
 use crate::import::{import, Objects};
-use crate::store::{imported_ids, DataDir, Job};
+use crate::store::{imported_ids, share_data, write_atomic, DataDir, Job};
 use crate::{dict, ui};
 use anyhow::{bail, Result};
 use std::path::Path;
 
 /// Import the built-in dictionaries, holding the setup lock while it runs; no workflow objects.
-/// A second run while one is active returns at once.
-pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
+/// Background workers respect the retry window after acquiring the setup lock.
+pub fn run(data: &DataDir, wf_dir: &Path, background: bool) -> Result<()> {
+    run_locked(data, background, || import_builtin(data, wf_dir))
+}
+
+fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<()>) -> Result<()> {
     let Some(_running) = Job::Setup.acquire(data)? else {
         return Ok(());
     };
+    let _writing = share_data(data)?;
+    if background {
+        let ids = imported_ids(data)?;
+        if done(data, ids.iter().map(String::as_str)) {
+            return Ok(());
+        }
+        let Some(attempts) = crate::retry::setup_attempt(data, !ids.is_empty()) else {
+            return Ok(());
+        };
+        let attempts = crate::retry::next_attempts(attempts, Job::Setup.failed_path(data).exists());
+        if let Err(e) = write_atomic(&data.file("setup.tried"), attempts.to_string()) {
+            ui::log_line(data, &format!("Could not record the setup attempt: {e:#}"));
+        }
+    }
     let _ = std::fs::remove_file(Job::Setup.failed_path(data));
-    let r = import_builtin(data, wf_dir);
+    let r = import();
     if let Err(e) = &r {
         let _ = std::fs::write(Job::Setup.failed_path(data), format!("{e}"));
         ui::log_line(data, &format!("SETUP ERROR: {e:?}"));
@@ -56,11 +74,12 @@ fn builtin_kinds<'a>(ids: impl IntoIterator<Item = &'a str>) -> (bool, bool) {
         })
 }
 
-/// True when only one of the built-in dictionary and thesaurus is imported, so setup still has
-/// the other to pick up (`setup.done` from a `bd` before 0.10.0 may have been written then).
-pub fn half_done<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
-    let (dictionary, thesaurus) = builtin_kinds(ids);
-    dictionary != thesaurus
+/// A setup marker is complete unless it predates importing the second built-in book.
+pub fn done<'a>(data: &DataDir, ids: impl IntoIterator<Item = &'a str>) -> bool {
+    data.file("setup.done").exists() && {
+        let (dictionary, thesaurus) = builtin_kinds(ids);
+        dictionary == thesaurus
+    }
 }
 
 /// Mark setup done once a built-in dictionary and a built-in thesaurus are both imported;
@@ -86,6 +105,25 @@ fn finish(data: &DataDir) -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::register_dict;
+
+    #[test]
+    fn only_a_worker_holding_the_lock_records_a_setup_attempt() {
+        let dir = std::env::temp_dir().join(format!("bd-setup-retry-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let tried = data.file("setup.tried");
+        let lock = Job::Setup.acquire(&data).unwrap().unwrap();
+        run_locked(&data, true, || panic!("setup is locked")).unwrap();
+        assert!(!tried.exists());
+        drop(lock);
+        run_locked(&data, true, || {
+            assert!(Job::Setup.is_running(&data));
+            assert_eq!(std::fs::read_to_string(&tried).unwrap(), "0");
+            Ok(())
+        })
+        .unwrap();
+        run_locked(&data, true, || panic!("inside the retry window")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn setup_is_not_done_until_a_thesaurus_is_imported_too() {

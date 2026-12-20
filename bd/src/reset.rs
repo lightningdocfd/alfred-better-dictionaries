@@ -4,6 +4,7 @@ use crate::store::{
 };
 use crate::{env, graph};
 use anyhow::{bail, Context, Result};
+use plist::{Dictionary, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,16 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Save the first workflow plist under the same lock used to patch it during upgrade.
+pub fn save_original(wf_dir: &Path) -> Result<()> {
+    let _wf = graph::lock_workflow(wf_dir)?;
+    let original = wf_dir.join("info.plist.orig");
+    if !original.is_file() {
+        copy_atomic(&wf_dir.join("info.plist"), &original)?;
+    }
+    Ok(())
+}
+
 /// Put the original workflow plist back (keeping the current one as `info.plist.bkp`), then empty
 /// the data folder. Refuses while a setup, upgrade or import is running; the plist is replaced
 /// first so a failure there deletes nothing, and lock files stay so their holders keep excluding
@@ -94,22 +105,67 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
     clear_except_locks(&target)
 }
 
-/// The bytes of the original plist at `path`, once they parse as this workflow's plist (bundle id
-/// `bundle_id`, with an `objects` list), so a truncated or foreign backup never replaces it.
+/// The bytes of the original plist after checking its identity and essential wiring.
 fn checked_original(path: &Path, bundle_id: &str) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let damaged = || format!("{} is damaged; nothing was deleted", path.display());
     let value = plist::Value::from_reader(std::io::Cursor::new(&bytes)).with_context(damaged)?;
     let root = value.as_dictionary().with_context(damaged)?;
-    if root.get("bundleid").and_then(plist::Value::as_string) != Some(bundle_id)
-        || root
-            .get("objects")
-            .and_then(plist::Value::as_array)
-            .is_none()
+    if root.get("bundleid").and_then(Value::as_string) != Some(bundle_id)
+        || !has_required_graph(root).unwrap_or(false)
     {
         bail!("{}", damaged());
     }
     Ok(bytes)
+}
+
+fn has_required_graph(root: &Dictionary) -> Option<bool> {
+    let objects = root.get("objects")?.as_array()?;
+    let connections = root.get("connections")?.as_dictionary()?;
+    let object = |uid, kind| {
+        let mut matches = objects
+            .iter()
+            .filter_map(Value::as_dictionary)
+            .filter(|o| o.get("uid").and_then(Value::as_string) == Some(uid));
+        let o = matches.next()?;
+        (matches.next().is_none() && o.get("type")?.as_string()? == kind)
+            .then(|| o.get("config")?.as_dictionary())
+            .flatten()
+    };
+    let wired = |source, dest| {
+        connections.get(source)?.as_array().map(|edges| {
+            edges.iter().filter_map(Value::as_dictionary).any(|edge| {
+                edge.get("destinationuid").and_then(Value::as_string) == Some(dest)
+                    && edge.get("modifiers").and_then(Value::as_signed_integer) == Some(0)
+            })
+        })
+    };
+    let nonempty = |config: &Dictionary, key| {
+        config
+            .get(key)
+            .and_then(Value::as_string)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let runnable = |config: &Dictionary| match config.get("type").and_then(Value::as_signed_integer)
+    {
+        Some(8) => nonempty(config, "scriptfile"),
+        Some(_) => nonempty(config, "script"),
+        None => false,
+    };
+    let lookup = graph::LOOKUP_INPUT;
+    let opener = graph::LOOKUP_OPENER;
+    let reset = "B1C33335-D970-4488-8953-913D6C7E3D6F";
+    let action = "402C89C1-C3F3-4786-9683-19ACD884E06E";
+    let lookup_config = object(lookup, "alfred.workflow.input.scriptfilter")?;
+    object(opener, "alfred.workflow.action.openfile")?;
+    Some(
+        nonempty(lookup_config, "keyword")
+            && runnable(lookup_config)
+            && wired(lookup, opener)?
+            && nonempty(object(reset, "alfred.workflow.input.keyword")?, "keyword")
+            && runnable(object(action, "alfred.workflow.action.script")?)
+            && wired(reset, action)?,
+    )
 }
 
 #[cfg(test)]
@@ -125,8 +181,9 @@ mod tests {
     /// The edited workflow plist the tests start from.
     const CHANGED: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string></dict></plist>";
 
-    /// The original plist kept by `setup.sh`.
-    const ORIGINAL: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string><key>objects</key><array/></dict></plist>";
+    fn original() -> String {
+        include_str!("../../info.plist").replace("mr.pennyworth.betterDicts", "com.example.bd")
+    }
 
     fn workflow_with_data(tag: &str) -> (PathBuf, PathBuf, DataDir) {
         let root = tmp_root(tag);
@@ -134,10 +191,42 @@ mod tests {
         let data_path = root.join(ALFRED_DATA_PARENT).join("com.example.bd");
         std::fs::create_dir_all(&wf).unwrap();
         std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
-        std::fs::write(wf.join("info.plist.orig"), ORIGINAL).unwrap();
+        std::fs::write(wf.join("info.plist.orig"), original()).unwrap();
         let data = DataDir::create(&data_path).unwrap();
         std::fs::write(data.file("imported.json"), "{}").unwrap();
         (root, wf, data)
+    }
+
+    #[test]
+    fn first_run_waits_for_upgrade_before_saving_the_plist() {
+        let (root, wf, _) = workflow_with_data("backup");
+        let backup = wf.join("info.plist.orig");
+        std::fs::remove_file(&backup).unwrap();
+        let upgrade_lock = graph::lock_workflow(&wf).unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let setup = wf.clone();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            finished.send(save_original(&setup)).unwrap();
+        });
+        ready.recv().unwrap();
+        let early = done.recv_timeout(std::time::Duration::from_millis(150));
+        let existed = backup.exists();
+        std::fs::write(wf.join("info.plist"), original()).unwrap();
+        drop(upgrade_lock);
+        worker.join().unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(!existed);
+        done.recv().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
+        std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
+        save_original(&wf).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -148,7 +237,7 @@ mod tests {
         assert!(!data.file("imported.json").exists());
         assert_eq!(
             std::fs::read_to_string(wf.join("info.plist")).unwrap(),
-            ORIGINAL
+            original()
         );
         assert_eq!(
             std::fs::read_to_string(wf.join("info.plist.bkp")).unwrap(),
@@ -203,8 +292,9 @@ mod tests {
     #[test]
     fn a_damaged_or_foreign_original_plist_deletes_nothing() {
         let (root, wf, data) = workflow_with_data("badorig");
-        let truncated = &ORIGINAL[..ORIGINAL.len() / 2];
-        let foreign = ORIGINAL.replace("com.example.bd", "com.example.other");
+        let original = original();
+        let truncated = &original[..original.len() / 2];
+        let foreign = original.replace("com.example.bd", "com.example.other");
         let no_objects = CHANGED.to_string();
         for bad in [truncated, "original", &foreign, &no_objects] {
             std::fs::write(wf.join("info.plist.orig"), bad).unwrap();
@@ -215,6 +305,71 @@ mod tests {
                 std::fs::read_to_string(wf.join("info.plist")).unwrap(),
                 CHANGED
             );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_rejects_empty_incomplete_or_disconnected_backups() {
+        let (root, wf, data) = workflow_with_data("unusable");
+        let original = Value::from_reader_xml(original().as_bytes()).unwrap();
+        for key in [
+            "empty",
+            "missing lookup",
+            "missing opener",
+            "missing action",
+            "lookup edge",
+            "reset edge",
+            "empty reset script",
+        ] {
+            let mut bad = original.clone().into_dictionary().unwrap();
+            let objects = bad.get_mut("objects").unwrap().as_array_mut().unwrap();
+            let uid = |o: &Value| {
+                o.as_dictionary().unwrap()["uid"]
+                    .as_string()
+                    .unwrap()
+                    .to_string()
+            };
+            match key {
+                "empty" => objects.clear(),
+                "missing lookup" => objects.retain(|o| !uid(o).starts_with("18D17FBB")),
+                "missing opener" => objects.retain(|o| !uid(o).starts_with("07542750")),
+                "missing action" => objects.retain(|o| !uid(o).starts_with("402C89C1")),
+                "empty reset script" => {
+                    let action = objects
+                        .iter_mut()
+                        .find(|o| uid(o).starts_with("402C89C1"))
+                        .unwrap();
+                    action
+                        .as_dictionary_mut()
+                        .unwrap()
+                        .get_mut("config")
+                        .unwrap()
+                        .as_dictionary_mut()
+                        .unwrap()
+                        .insert("script".into(), "".into());
+                }
+                edge => {
+                    let source = if edge == "lookup edge" {
+                        "18D17FBB"
+                    } else {
+                        "B1C33335"
+                    };
+                    bad.get_mut("connections")
+                        .unwrap()
+                        .as_dictionary_mut()
+                        .unwrap()
+                        .retain(|uid, _| !uid.starts_with(source));
+                }
+            }
+            graph::write_plist(&wf.join("info.plist.orig"), &Value::Dictionary(bad)).unwrap();
+            assert!(run(&data, &wf).is_err(), "{key}");
+            assert!(data.file("imported.json").exists());
+            assert_eq!(
+                std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+                CHANGED
+            );
+            assert!(!wf.join("info.plist.bkp").exists());
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -1,7 +1,19 @@
 //! How soon a failed background job may be tried again.
 
+use crate::store::{modified_within, DataDir};
+
 /// A failed upgrade is not retried for this long.
 pub const MIGRATE_RETRY_SECS: u64 = 600;
+
+/// Read the setup retry count if another attempt is due.
+pub fn setup_attempt(data: &DataDir, have_dicts: bool) -> Option<u32> {
+    let tried = data.file("setup.tried");
+    let attempts = std::fs::read_to_string(&tried)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    (!modified_within(&tried, setup_window_secs(attempts, have_dicts))).then_some(attempts)
+}
 
 /// Seconds to wait before retrying setup after `attempts` failed retries: 60 s doubling, capped at 24 h.
 pub fn retry_window_secs(attempts: u32) -> u64 {
@@ -19,7 +31,7 @@ pub fn setup_window_secs(attempts: u32, have_dicts: bool) -> u64 {
     }
 }
 
-/// The retry count to record when setup is spawned again.
+/// The retry count to record when a setup retry starts.
 pub fn next_attempts(attempts: u32, failed: bool) -> u32 {
     if failed {
         attempts.saturating_add(1)

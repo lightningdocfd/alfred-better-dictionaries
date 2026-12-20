@@ -1,10 +1,11 @@
 //! Turn one definition into the fields we index and display.
 use crate::text;
+use anyhow::{anyhow, Result};
 use scraper::node::Element;
 use scraper::{Html, Node, Selector};
 
-pub const SUBTITLE_MAX_CHARS: usize = 300;
-pub const FULLTEXT_MAX_CHARS: usize = 4000;
+const SUBTITLE_MAX_CHARS: usize = 300;
+const FULLTEXT_MAX_CHARS: usize = 4000;
 /// Only the start of an entry is parsed for the result line (entries reach 450 KB).
 const DISPLAY_PARSE_MAX_BYTES: usize = 32 * 1024;
 /// The Text View shows the whole entry, up to this much source.
@@ -30,10 +31,12 @@ fn trunc(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// Uppercase hexadecimal encoding of the string’s UTF-8 bytes.
 pub fn base16(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02X}")).collect()
 }
 
+/// Selectors shared by indexing and result rendering.
 #[derive(Debug)]
 pub struct Sel {
     def: Selector,
@@ -45,19 +48,16 @@ pub struct Sel {
 
 impl Sel {
     /// The selectors, parsed once per run.
-    #[expect(
-        clippy::expect_used,
-        reason = "the selectors are literals and always parse"
-    )]
-    pub fn new() -> Self {
-        let p = |s: &str| Selector::parse(s).expect("literal selector");
-        Sel {
-            def: p(r#"[d\:def="1"]"#),
-            forms: p(".infg"),
-            inflections: p(".infg .inf"),
-            ipa_solitary: p(r#"[d\:prn="IPA solitary"]"#),
-            ipa: p(r#"[d\:prn="IPA"]"#),
-        }
+    pub fn new() -> Result<Self> {
+        let parse =
+            |s: &str| Selector::parse(s).map_err(|e| anyhow!("invalid selector {s}: {e:?}"));
+        Ok(Sel {
+            def: parse(r#"[d\:def="1"]"#)?,
+            forms: parse(".infg")?,
+            inflections: parse(".infg .inf")?,
+            ipa_solitary: parse(r#"[d\:prn="IPA solitary"]"#)?,
+            ipa: parse(r#"[d\:prn="IPA"]"#)?,
+        })
     }
 }
 
@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn every_inflection_group_is_indexed_without_its_pronunciation() {
-        let p = prepare(&Sel::new(), "run", "n0.html", RUN);
+        let p = prepare(&Sel::new().unwrap(), "run", "n0.html", RUN);
         let forms = crate::text::tokens(&p.rec.forms);
         assert_eq!(forms, ["runs", "running", "ran", "run"]);
     }
@@ -237,7 +237,10 @@ mod tests {
     #[test]
     fn groups_without_inf_spans_keep_their_text() {
         let defn = r#"<d:entry d:title="x"><span class="infg">(exes)</span></d:entry>"#;
-        assert_eq!(prepare(&Sel::new(), "x", "n", defn).rec.forms, "(exes)");
+        assert_eq!(
+            prepare(&Sel::new().unwrap(), "x", "n", defn).rec.forms,
+            "(exes)"
+        );
     }
 
     #[test]
@@ -293,7 +296,7 @@ mod tests {
 
     #[test]
     fn display_reads_only_the_start_of_huge_entries() {
-        let sel = Sel::new();
+        let sel = Sel::new().unwrap();
         // multi-byte text straddling the cut must not panic
         let filler = "é".repeat(DISPLAY_PARSE_MAX_BYTES);
         let (sub, _) = display(&sel, &format!(r#"<span d:def="1">early</span>{filler}"#));

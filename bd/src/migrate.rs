@@ -4,9 +4,9 @@ use crate::pack::{
 };
 use crate::store::{imported_ids, share_data, DataDir, Job};
 use crate::ui;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use regex::Regex;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Whether migration keeps the old Meilisearch-era data (HTML folders, database) afterwards.
@@ -16,13 +16,8 @@ pub enum Backup {
     Discard,
 }
 
-// literal pattern: compilation cannot fail
-#[expect(
-    clippy::expect_used,
-    reason = "the pattern is a literal and always compiles"
-)]
-static BODY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<body>(.*)</body>").expect("literal pattern"));
+static BODY_RE: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"(?s)<body>(.*)</body>"));
 
 /// Marker recording that the old data must be kept, for a migration that runs later in the
 /// background (`bd upgrade --no-migrate --keep-backup`, or a retry after a failed run).
@@ -91,17 +86,17 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
         println!("[{id}] reading old HTML files…");
         let mut skipped = vec![];
         let built = pack_and_index_if_unpacked(data, id, || {
-            let (words, unread) = read_legacy_html_dir(&html)?;
+            let (words, unread) = read_legacy_html_dir(data, &html)?;
             skipped = unread;
             println!("[{id}] {} words; packing and indexing…", words.len());
             Ok(words)
         })?;
-        // an import that published a pack meanwhile already made the dictionary current
+        // A pack published by an import takes precedence over the legacy pages.
         if built.is_none() {
             println!("[{id}] imported meanwhile; old HTML files left as they are");
             return Ok(Outcome::Skipped);
         }
-        // pages that could not be read stay on disk, so nothing is deleted that was not migrated
+        // Any skipped page keeps the whole source folder.
         if !skipped.is_empty() {
             let msg = format!(
                 "[{id}] {} old pages had no readable entry and were kept in {} (first: {})",
@@ -146,20 +141,16 @@ fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     Ok(())
 }
 
-/// True if this workflow still has a trace of the old server (its binary or its pid file).
-fn has_old_server(data: &DataDir, wf_dir: &Path) -> bool {
-    data.file("server.pid").exists() || wf_dir.join("alfred-dict-server").exists()
+/// Stop only legacy servers running this workflow's executable against its old database.
+pub fn stop_old_server(data: &DataDir, wf_dir: &Path) {
+    #[cfg(target_os = "macos")]
+    crate::legacy_server::stop(data, wf_dir);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (data, wf_dir);
 }
 
-/// The old Meilisearch server and its database are no longer used. The server is stopped only
-/// when this workflow has a trace of it, so a migration elsewhere never stops another's server.
 fn drop_old_server(data: &DataDir, wf_dir: &Path, backup: Backup) {
-    if has_old_server(data, wf_dir) {
-        let _ = std::process::Command::new("pkill")
-            .args(["-x", "alfred-dict-server"])
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+    stop_old_server(data, wf_dir);
     let _ = std::fs::remove_file(data.file("server.pid"));
     if backup == Backup::Keep {
         return;
@@ -185,21 +176,39 @@ type Words = Vec<(String, Vec<String>)>;
 
 /// Definitions from the old layout's folder of one HTML page per entry, grouped by title, and
 /// the names of the pages that hold no readable titled entry.
-fn read_legacy_html_dir(dir: &Path) -> Result<(Words, Vec<String>)> {
-    let mut names: Vec<_> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".html"))
-        .collect();
-    names.sort();
+fn read_legacy_html_dir(data: &DataDir, dir: &Path) -> Result<(Words, Vec<String>)> {
+    let entries = std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    read_legacy_pages(data, entries.map(|entry| entry.map(|e| e.path())))
+        .with_context(|| format!("reading {}", dir.display()))
+}
+
+fn read_legacy_pages(
+    data: &DataDir,
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+) -> Result<(Words, Vec<String>)> {
+    let mut paths = entries.into_iter().collect::<std::io::Result<Vec<_>>>()?;
+    paths.retain(|p| {
+        p.file_name()
+            .is_some_and(|name| name.as_encoded_bytes().ends_with(b".html"))
+    });
+    paths.sort();
+    let body = BODY_RE.as_ref().context("compiling legacy HTML pattern")?;
     let mut defs = vec![];
     let mut skipped = vec![];
-    for n in names {
-        let text = String::from_utf8_lossy(&std::fs::read(dir.join(&n))?).into_owned();
-        match BODY_RE.captures(&text).map(|m| m[1].to_string()) {
-            Some(defn) if title_of(&defn).is_some() => defs.push(defn),
-            _ => skipped.push(n),
+    for path in paths {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(m) = body.captures(&text) {
+                    if title_of(&m[1]).is_some() {
+                        defs.push(m[1].to_string());
+                        continue;
+                    }
+                }
+            }
+            Err(e) => ui::log_line(data, &format!("Could not read {}: {e}", path.display())),
         }
+        skipped.push(path.display().to_string());
     }
     Ok((group_by_title(defs), skipped))
 }
@@ -219,7 +228,8 @@ mod tests {
             format!("<html><body>{body}</body></html>"),
         )
         .unwrap();
-        let (words, skipped) = read_legacy_html_dir(&dir).unwrap();
+        let data = DataDir::new(&dir).unwrap();
+        let (words, skipped) = read_legacy_html_dir(&data, &dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(words, vec![("word".to_string(), vec![body.to_string()])]);
         assert!(skipped.is_empty());
@@ -246,19 +256,37 @@ mod tests {
     }
 
     #[test]
-    fn the_old_server_is_stopped_only_where_it_left_a_trace() {
-        let dir = std::env::temp_dir().join(format!("bd-mig8-{}", uuid::Uuid::new_v4()));
+    fn a_page_read_error_is_logged_and_readable_pages_are_published() {
+        let dir = std::env::temp_dir().join(format!("bd-mig-read-{}", uuid::Uuid::new_v4()));
         let data = DataDir::create(&dir).unwrap();
-        assert!(
-            !has_old_server(&data, &dir),
-            "tests never stop a real server"
-        );
-        std::fs::write(data.file("server.pid"), "1").unwrap();
-        assert!(has_old_server(&data, &dir));
-        std::fs::remove_file(data.file("server.pid")).unwrap();
-        std::fs::write(dir.join("alfred-dict-server"), "").unwrap();
-        assert!(has_old_server(&data, &dir));
-        std::fs::remove_dir_all(&dir).unwrap();
+        let html = data.legacy_html("old");
+        std::fs::create_dir_all(&html).unwrap();
+        std::fs::write(
+            html.join("a.html"),
+            r#"<body><d:entry d:title="a">x</d:entry></body>"#,
+        )
+        .unwrap();
+        let unreadable = html.join("b.html");
+        std::os::unix::fs::symlink("absent", &unreadable).unwrap();
+        crate::store::register_dict(&data, "Old", "old").unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(index_ok(&data, "old"));
+        assert!(unreadable.symlink_metadata().is_ok());
+        assert!(std::fs::read_to_string(data.file("import.log"))
+            .unwrap()
+            .contains(&format!("Could not read {}", unreadable.display())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_dir_iteration_error_prevents_conversion() {
+        let data = DataDir::new("/unused").unwrap();
+        let entries = [
+            Ok(data.file("a.html")),
+            Err(std::io::Error::other("directory entry failed")),
+        ];
+        let err = read_legacy_pages(&data, entries).unwrap_err();
+        assert_eq!(err.to_string(), "directory entry failed");
     }
 
     #[test]

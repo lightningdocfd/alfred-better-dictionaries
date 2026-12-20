@@ -342,6 +342,38 @@ fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
     Ok(())
 }
 
+// The argument object identifies the two-stage lookup route in older plists.
+const LEGACY_LOOKUP_DEST: &str = "31F0971B-EEAC-47C1-8132-C34467C22DD3";
+
+fn update_legacy_lookup(root: &mut Dictionary) {
+    let Some(edges) = root
+        .get_mut("connections")
+        .and_then(Value::as_dictionary_mut)
+        .and_then(|c| c.get_mut(graph::LOOKUP_INPUT))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let default_to = |edge: &Dictionary, dest| {
+        edge.get("modifiers").and_then(Value::as_signed_integer) == Some(0)
+            && edge.get("destinationuid").and_then(Value::as_string) == Some(dest)
+    };
+    if edges
+        .iter()
+        .filter_map(Value::as_dictionary)
+        .any(|edge| default_to(edge, graph::LOOKUP_OPENER))
+    {
+        return;
+    }
+    if let Some(edge) = edges
+        .iter_mut()
+        .filter_map(Value::as_dictionary_mut)
+        .find(|edge| default_to(edge, LEGACY_LOOKUP_DEST))
+    {
+        edge.insert("destinationuid".into(), graph::LOOKUP_OPENER.into());
+    }
+}
+
 /// Make an installed workflow's own plist use the new scripts, leaving every
 /// dictionary, keyword and hotkey it holds untouched. Callers hold [`graph::lock_workflow`].
 fn patch_plist(path: &Path, new: &Value) -> Result<()> {
@@ -389,6 +421,7 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
             }
         }
     }
+    update_legacy_lookup(dict(&mut wf)?);
     add_text_view(&mut wf, new)?;
     if let Some(v) = new.as_dictionary().and_then(|d| d.get("version")) {
         dict(&mut wf)?.insert("version".into(), v.clone());
@@ -590,6 +623,31 @@ mod tests {
         let mut bare = old.clone();
         add_text_view(&mut bare, &old).unwrap();
         assert_eq!(bare, old);
+    }
+
+    #[test]
+    fn upgrading_the_old_lookup_route_keeps_the_factory_backup_usable() {
+        let t = Tmp::new();
+        let workflow = &t.0;
+        let latest = Value::from_reader_xml(include_bytes!("../../info.plist").as_slice()).unwrap();
+        let mut old = latest.clone().into_dictionary().unwrap();
+        let edges = old
+            .get_mut("connections")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap();
+        let legacy = plist(&conn(super::LEGACY_LOOKUP_DEST, 0));
+        edges.insert(
+            crate::graph::LOOKUP_INPUT.into(),
+            Value::Array(vec![legacy]),
+        );
+        let backup = workflow.join("info.plist.orig");
+        Value::Dictionary(old).to_file_xml(&backup).unwrap();
+        latest.to_file_xml(workflow.join("info.plist")).unwrap();
+        patch_plist(&backup, &latest).unwrap();
+        let data =
+            crate::store::DataDir::create(workflow.join("Workflow Data").join(BUNDLE_ID)).unwrap();
+        crate::reset::run(&data, workflow).unwrap();
     }
 
     #[test]

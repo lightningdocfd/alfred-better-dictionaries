@@ -5,7 +5,7 @@ use crate::item::{self, Sel};
 use crate::jobs::{self, Banners};
 use crate::pack::{open_paired, Paired};
 use crate::query::{self, Hit};
-use crate::retry::{next_attempts, setup_window_secs, MIGRATE_RETRY_SECS};
+use crate::retry::{setup_attempt, MIGRATE_RETRY_SECS};
 use crate::scope::{parse_scope, search_order};
 use crate::store::{
     check_writable, imported_dicts, is_safe_id, modified_within, try_lock_exclusive, DataDir,
@@ -149,7 +149,7 @@ fn search_dict_with(
             "Re-import it with .dict-import",
         ));
     }
-    let (mut result, damaged) = search_all(data, &opened, q, Labels::Hide, search);
+    let (mut result, damaged) = search_all(data, &opened, q, Labels::Hide, search)?;
     if damaged {
         attach_repair_notice(&mut result, start_repair(data, spawn), Cause::Damage);
     }
@@ -180,7 +180,7 @@ fn search_all(
     q: &str,
     labels: Labels,
     search: Search<'_>,
-) -> (Value, bool) {
+) -> Result<(Value, bool)> {
     let mut all: Vec<(usize, Hit)> = vec![];
     let mut damaged = false;
     for (i, o) in opened.iter().enumerate() {
@@ -194,7 +194,7 @@ fn search_all(
     }
     order_hits(&mut all);
     all.truncate(LIMIT);
-    let sel = Sel::new();
+    let sel = Sel::new()?;
     let items: Vec<Value> = all
         .iter()
         .map(|(i, h)| {
@@ -212,7 +212,7 @@ fn search_all(
             })
         })
         .collect();
-    (json!({ "items": items }), damaged)
+    Ok((json!({ "items": items }), damaged))
 }
 
 fn open_extra_pane(wf_dir: &Path) {
@@ -277,7 +277,7 @@ fn lookup_with(
                 Some(indexes.swap_remove(at))
             })
             .collect();
-        search_all(data, &picked, word, Labels::Show, search)
+        search_all(data, &picked, word, Labels::Show, search)?
     };
     // an index found damaged while searching is rebuilt now, not on some later lookup
     let cause = if repair.is_some() {
@@ -304,22 +304,14 @@ fn first_run(data: &DataDir, dicts: &[DictRef], spawn: Spawn<'_>) -> Option<Valu
     if setup_running && dicts.is_empty() {
         return Some(setting_up());
     }
-    let half_done = crate::setup::half_done(dicts.iter().map(|d| d.id.as_str()));
-    if setup_running || (data.file("setup.done").exists() && !half_done) {
+    if setup_running || crate::setup::done(data, dicts.iter().map(|d| d.id.as_str())) {
         return None;
     }
-    let tried = data.file("setup.tried");
-    let attempts = std::fs::read_to_string(&tried)
-        .ok()
-        .and_then(|t| t.trim().parse::<u32>().ok())
-        .unwrap_or(0);
     let failure = std::fs::read_to_string(Job::Setup.failed_path(data))
         .ok()
         .map(|t| t.trim().to_string());
-    let mut spawned = false;
-    if !modified_within(&tried, setup_window_secs(attempts, !dicts.is_empty())) {
-        let next = next_attempts(attempts, failure.is_some());
-        let _ = std::fs::write(&tried, next.to_string());
+    let due = setup_attempt(data, !dicts.is_empty()).is_some();
+    if due {
         // with dictionaries already imported, retries stay silent
         let banners = if dicts.is_empty() {
             Banners::Show
@@ -327,13 +319,12 @@ fn first_run(data: &DataDir, dicts: &[DictRef], spawn: Spawn<'_>) -> Option<Valu
             Banners::Quiet
         };
         spawn(data, Job::Setup, banners);
-        spawned = true;
     }
     if !dicts.is_empty() {
         return None;
     }
     Some(match failure {
-        Some(why) if !spawned => message("Couldn't set up the built-in dictionaries", &why),
+        Some(why) if !due => message("Couldn't set up the built-in dictionaries", &why),
         _ => setting_up(),
     })
 }
@@ -489,7 +480,7 @@ mod tests {
     fn every_result_offers_the_text_view_on_option() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
-        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
         assert!(
             v["mods"]["alt"].get("arg").is_none(),
@@ -499,7 +490,7 @@ mod tests {
             r#"<d:entry d:title="word"><span d:prn="IPA" class="ph t_IPA">wɜrd</span></d:entry>"#
                 .as_bytes();
         let (ix, pack) = one_doc(&data, "d2", Some(ipa));
-        let v = item_json(&Sel::new(), &data, "d2", &pack, &ix.doc(0), None);
+        let v = item_json(&Sel::new().unwrap(), &data, "d2", &pack, &ix.doc(0), None);
         assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
         assert_eq!(v["mods"]["cmd"]["arg"], "wɜrd");
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -509,7 +500,7 @@ mod tests {
     fn text_view_reads_cached_pages_only() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(br#"<d:entry d:title="word"><span class="hg">word</span><span class="se2">one</span></d:entry>"#));
-        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
         let page = Path::new(v["arg"].as_str().unwrap());
         assert_eq!(text_view(&data, page).unwrap(), "word\none\n");
         let outside = data.file("outside.html");
@@ -531,7 +522,7 @@ mod tests {
     fn unreadable_definition_is_not_cached() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", None);
-        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["title"], "word");
         assert_eq!(v["valid"], false);
         assert!(!page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html").exists());
@@ -542,7 +533,7 @@ mod tests {
     fn readable_definition_is_cached() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
-        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
         let path = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html");
         assert_eq!(v["arg"], path.to_string_lossy().as_ref());
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
@@ -556,7 +547,7 @@ mod tests {
         let path = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "<html><body></body></html>").unwrap();
-        item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -570,7 +561,7 @@ mod tests {
             "d1",
             Some(br#"<d:entry d:title="other">hi</d:entry>"#),
         );
-        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["valid"], false);
         assert!(!page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -589,7 +580,14 @@ mod tests {
         let p = open_paired(&data, "d").unwrap();
         // a re-import publishes a new pack whose entry at the same offset has the same title
         pack_and_index(&data, "d", sense("other sense")).unwrap();
-        let v = item_json(&Sel::new(), &data, "d", &p.pack, &p.index.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d",
+            &p.pack,
+            &p.index.doc(0),
+            None,
+        );
         let page = std::fs::read_to_string(v["arg"].as_str().unwrap()).unwrap();
         assert!(page.contains("first sense"), "{page}");
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -600,7 +598,7 @@ mod tests {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
         std::fs::write(data.cache(), "a file where the cache folder goes").unwrap();
-        let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["valid"], false);
         assert!(v.get("arg").is_none() && v.get("quicklookurl").is_none());
         assert!(v["subtitle"].as_str().unwrap().contains("Couldn't save"));
@@ -905,14 +903,15 @@ mod tests {
     }
 
     #[test]
-    fn first_run_starts_setup_once_per_window() {
+    fn an_unstarted_setup_worker_leaves_the_retry_window_open() {
         let data = temp();
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job, b: Banners| started.borrow_mut().push((job, b));
         let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].starts_with("Setting up"));
         lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
-        assert_eq!(*started.borrow(), [(Job::Setup, Banners::Show)]);
+        assert_eq!(*started.borrow(), [(Job::Setup, Banners::Show); 2]);
+        assert!(!data.file("setup.tried").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
@@ -929,7 +928,6 @@ mod tests {
         let noad = [dict("com-apple-dictionary-NOAD")];
         assert!(first_run(&data, &noad, &spawn).is_none());
         assert_eq!(*started.borrow(), [(Job::Setup, Banners::Quiet)]);
-        std::fs::remove_file(data.file("setup.tried")).unwrap();
         let both = [noad[0].clone(), dict("com-apple-dictionary-OAWT")];
         first_run(&data, &both, &spawn);
         assert_eq!(started.borrow().len(), 1, "both imported: setup is done");

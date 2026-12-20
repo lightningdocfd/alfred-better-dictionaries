@@ -1,6 +1,6 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{register_dict, share_data, DataDir};
+use crate::store::{register_import, share_data, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -12,13 +12,24 @@ pub enum Objects {
     Skip,
 }
 
-/// Import the dictionary at `dict_path`; an id that is already imported is rebuilt in place.
+/// Import the dictionary at `dict_path`; the same source is rebuilt in place.
 /// Holds the data folder shared throughout, so a factory reset never runs halfway through.
 pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects) -> Result<()> {
+    import_with_paths(data, wf_dir, dict_path, objects, dict::all_paths)
+}
+
+fn import_with_paths(
+    data: &DataDir,
+    wf_dir: &Path,
+    dict_path: &Path,
+    objects: Objects,
+    installed: impl FnOnce() -> Vec<std::path::PathBuf>,
+) -> Result<()> {
     let _writing = share_data(data)?;
     let info = dict::read_info(dict_path)?;
     let id = dict::id_of(&info);
     let name = dict::name_of(&info);
+    let source = dict::source_of(&info, dict_path)?;
     let body = dict::body_path(dict_path).context("no Body.data in dictionary")?;
 
     ui::notify(data, &format!("Importing {name}"), "reading dictionary…");
@@ -27,11 +38,19 @@ pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects)
     if words.is_empty() {
         bail!("{name} has no definitions; nothing was imported");
     }
-    let n = pack::pack_and_index(data, &id, words)?;
+    let unique_legacy_source = || {
+        !installed().iter().any(|path| {
+            dict::read_info(path).is_ok_and(|info| {
+                dict::id_of(&info) == id
+                    && dict::name_of(&info) == name
+                    && dict::source_of(&info, path).is_ok_and(|other| other != source)
+            })
+        })
+    };
+    let (n, added) = pack::pack_import(data, &id, words, || {
+        register_import(data, &name, &id, &source, unique_legacy_source)
+    })?;
 
-    // Register first: a failure while editing the workflow then leaves a searchable dictionary,
-    // and the next import finds the keyword missing and adds it.
-    let added = register_dict(data, &name, &id)?;
     if objects == Objects::Create {
         // two imports at once must not both load, edit and save the same plist
         let _wf_lock = graph::lock_workflow(wf_dir)?;
@@ -113,6 +132,72 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn distinct_bundle_ids_cannot_overwrite_one_import() {
+        for (original, collision) in [
+            ("cache", "dict-cache"),
+            ("dict-cache", "cache"),
+            ("book.a", "book-a"),
+            ("Book.a", "book.a"),
+        ] {
+            let root = template_in_tmp("colliding-bundles");
+            let data = DataDir::create(root.join("data")).unwrap();
+            let first = root.join("first.dictionary");
+            let second = root.join("second.dictionary");
+            appledict::test_bundle(&first, original, "A Book", "first");
+            appledict::test_bundle(&second, collision, "A Book", "second");
+            import(&data, &root, &first, Objects::Create).unwrap();
+            let id = dict::id_of(&dict::read_info(&first).unwrap());
+            let files = [
+                data.pack(&id),
+                data.index(&id),
+                data.file("imported.json"),
+                root.join("info.plist"),
+            ];
+            let bytes = || {
+                files
+                    .iter()
+                    .map(|p| std::fs::read(p).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let before = bytes();
+            let err = import(&data, &root, &second, Objects::Create).unwrap_err();
+            assert!(err.to_string().contains("already used"));
+            assert_eq!(bytes(), before);
+            appledict::test_bundle(&first, original, "Renamed Book", "updated");
+            import(&data, &root, &first, Objects::Create).unwrap();
+            let after = bytes();
+            assert_ne!(after[0], before[0]);
+            assert_eq!(&after[2..], &before[2..]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_registration_keeps_its_original_pack() {
+        let root = template_in_tmp("legacy-collision");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let first = root.join("first.dictionary");
+        let second = root.join("second.dictionary");
+        appledict::test_bundle(&first, "cache", "A Book", "first");
+        appledict::test_bundle(&second, "dict-cache", "A Book", "second");
+        let id = "dict-cache";
+        crate::store::register_dict(&data, "A Book", id).unwrap();
+        let def = r#"<d:entry d:title="first">a definition</d:entry>"#;
+        pack::pack_and_index(&data, id, vec![("first".into(), vec![def.into()])]).unwrap();
+        let before = std::fs::read(data.pack(id)).unwrap();
+        let err = import_with_paths(&data, &root, &second, Objects::Skip, || {
+            vec![first.clone(), second.clone()]
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("already used"));
+        assert_eq!(std::fs::read(data.pack(id)).unwrap(), before);
+        assert!(!std::fs::read_to_string(data.file("imported.json"))
+            .unwrap()
+            .contains("source"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

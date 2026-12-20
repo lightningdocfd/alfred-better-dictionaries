@@ -16,18 +16,15 @@ const CHUNK: usize = 2000;
 /// Largest definition accepted when decompressing, a guard against corrupt or hostile packs.
 pub const MAX_DEFINITION_BYTES: u64 = 64 << 20;
 
-// literal pattern: compilation cannot fail
-#[expect(
-    clippy::expect_used,
-    reason = "the pattern is a literal and always compiles"
-)]
-static TITLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"d:title="(.*?)""#).expect("literal pattern"));
+static TITLE_RE: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r#"d:title="(.*?)""#));
 
 /// The `d:title` of a definition's opening tag; an empty title counts as none, so migration
 /// and the pack builder accept exactly the same definitions.
 pub fn title_of(defn: &str) -> Option<String> {
     TITLE_RE
+        .as_ref()
+        .ok()?
         .captures(defn)
         .map(|c| c[1].to_string())
         .filter(|t| !t.is_empty())
@@ -219,20 +216,28 @@ impl Publish {
     }
 }
 
-/// Compress every definition into one pack file (one gzip member each) and
-/// build the search index. Returns the number of documents.
-/// Holds the dictionary's lock throughout and publishes in [`PUBLISH`] order. A lookup that had
-/// the old pair open keeps reading the old pack through its [`Paired`] handle.
+/// Build the pack and index under the dictionary lock, reserve the registry entry and publish.
+pub fn pack_import<T>(
+    data: &DataDir,
+    id: &str,
+    words: Vec<(String, Vec<String>)>,
+    reserve: impl FnOnce() -> Result<T>,
+) -> Result<(usize, T)> {
+    let _lock = lock_dict(data, id)?;
+    build_and_publish(data, id, words, reserve)
+}
+
+/// Build and publish fixture data without a registry entry.
+#[cfg(test)]
 pub fn pack_and_index(
     data: &DataDir,
     id: &str,
     words: Vec<(String, Vec<String>)>,
 ) -> Result<usize> {
-    let _lock = lock_dict(data, id)?;
-    build_and_publish(data, id, words)
+    pack_import(data, id, words, || Ok(())).map(|(n, ())| n)
 }
 
-/// Like [`pack_and_index`] with the definitions from `read`, but only if the dictionary still has
+/// Pack the definitions from `read` only if the dictionary still has
 /// no pack once its lock is held (`None` otherwise, without calling `read`): a pack an import
 /// published meanwhile is newer than the data `read` would supply.
 pub fn pack_and_index_if_unpacked(
@@ -244,7 +249,7 @@ pub fn pack_and_index_if_unpacked(
     if data.pack(id).exists() {
         return Ok(None);
     }
-    build_and_publish(data, id, read()?).map(Some)
+    build_and_publish(data, id, read()?, || Ok(())).map(|(n, ())| Some(n))
 }
 
 /// Create the dictionary's folder, take its writer lock and clear what a crashed writer left.
@@ -256,7 +261,12 @@ fn lock_dict(data: &DataDir, id: &str) -> Result<File> {
 }
 
 /// Build the pack and index of `words` under temp names and publish them; callers hold the lock.
-fn build_and_publish(data: &DataDir, id: &str, words: Vec<(String, Vec<String>)>) -> Result<usize> {
+fn build_and_publish<T>(
+    data: &DataDir,
+    id: &str,
+    words: Vec<(String, Vec<String>)>,
+    reserve: impl FnOnce() -> Result<T>,
+) -> Result<(usize, T)> {
     let publish = Publish {
         pack_tmp: temp_path(&data.pack(id)),
         pack: data.pack(id),
@@ -282,8 +292,15 @@ fn build_and_publish(data: &DataDir, id: &str, words: Vec<(String, Vec<String>)>
         bail!("{id} has no definitions; nothing was published");
     }
 
+    if docs
+        .iter()
+        .any(|d| d.defn.len() as u64 > MAX_DEFINITION_BYTES)
+    {
+        bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
+    }
+
     let mut prog = ui::Progress::new(data, "Packing definitions & building index");
-    let sel = item::Sel::new();
+    let sel = item::Sel::new()?;
     let mut builder = index::Builder::new();
     let mut pack = std::io::BufWriter::new(std::fs::File::create(&publish.pack_tmp)?);
     let mut offset: u64 = 0;
@@ -313,9 +330,10 @@ fn build_and_publish(data: &DataDir, id: &str, words: Vec<(String, Vec<String>)>
     ui::notify(data, "Writing the search index", "almost done…");
     builder.set_pack_len(offset);
     builder.finish(&publish.index_new)?;
+    let reserved = reserve()?;
     publish.run(&PUBLISH)?;
     prog.done();
-    Ok(total)
+    Ok((total, reserved))
 }
 
 /// Rebuild only the search index of a dictionary from its existing pack
@@ -329,7 +347,7 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     let pack_path = data.pack(id);
     let buf =
         std::fs::read(&pack_path).with_context(|| format!("reading {}", pack_path.display()))?;
-    let sel = item::Sel::new();
+    let sel = item::Sel::new()?;
     let mut builder = index::Builder::new();
     let mut namer = Namer::default();
     let mut prog = ui::Progress::new(data, &format!("Building search index ({id})"));
@@ -596,6 +614,23 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_definition_does_not_replace_a_working_pack() {
+        let data = tmp_data("oversized");
+        let id = "book";
+        pack_and_index(&data, id, words_set("kept", 1)).unwrap();
+        let before = std::fs::read(data.pack(id)).unwrap();
+        let oversized = format!(
+            "<d:entry d:title=\"too big\"><!--{}--></d:entry>",
+            "x".repeat(MAX_DEFINITION_BYTES as usize)
+        );
+        let err = pack_and_index(&data, id, vec![("too big".into(), vec![oversized])]).unwrap_err();
+        assert!(err.to_string().contains("definition is larger"));
+        assert_eq!(std::fs::read(data.pack(id)).unwrap(), before);
+        assert_pack_matches_index(&data, id);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
     fn failed_build_leaves_no_temp_files() {
         let data = tmp_data("failbuild");
         // a non-empty directory where the final index goes makes publishing fail
@@ -643,7 +678,7 @@ mod tests {
             let old_len = std::fs::metadata(data.pack("dict")).unwrap().len();
             // build the new generation's files, then publish only the first `stop` steps
             let mut builder = index::Builder::new();
-            let sel = item::Sel::new();
+            let sel = item::Sel::new().unwrap();
             let mut blob = vec![];
             for (w, defs) in &b {
                 let gz = gzip(defs[0].as_bytes()).unwrap();

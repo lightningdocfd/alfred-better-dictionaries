@@ -9,6 +9,8 @@ mod import;
 mod index;
 mod item;
 mod jobs;
+#[cfg(target_os = "macos")]
+mod legacy_server;
 mod lookup;
 mod migrate;
 mod pack;

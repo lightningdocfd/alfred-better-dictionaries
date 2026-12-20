@@ -65,8 +65,8 @@ is 929 MB down to 103 MB, and the 480 MB of HTML becomes the 79 MB pack, about
 typo-tolerant match (fewer edits first; swapped neighbouring letters count as
 one typo, so `beleive` finds *believe*; the first letter must be right), then the words of the
 definition. For multi-word queries, entries whose title is the query or part
-of it come first, and the fallback weights rare words above common ones and
-ignores function words (`run away` returns *run*, `kick the bucket` returns
+of it come first. The fallback counts each query term once, prefers exact
+matches to prefixes and gives rare words more weight than common or function words (`run away` returns *run*, `kick the bucket` returns
 *croak* and *expire*). Output is deterministic.
 
 **Dependencies.** `bd` builds from a handful of well-known crates, and CI runs
@@ -109,14 +109,21 @@ included, counts as a dictionary.
 Type `.dict-import` and pick a dictionary installed on your Mac (for
 example one added in Dictionary.app). It is added to the same `lookup`
 search, and also gets its own keyword and hotkey, which you can assign in
-the workflow editor to search only that dictionary.
+the workflow editor to search only that dictionary. If lookup suggests
+re-importing a dictionary, the picker offers the installed bundle again
+when its search files are missing or fail the pack and index checks.
+Imports record each bundle's identity and reject conflicting storage IDs.
+Older entries can be re-imported by a bundle matching the stored ID and
+display name when no other installed bundle also matches.
+Definitions larger than 64 MiB are rejected before an import is published.
 
 `.dict-factory-reset` removes everything imported; the next `lookup` sets
 the built-in dictionary and thesaurus up again. It refuses while an import,
 setup or upgrade is still running (a notification says so), and restores the
 original workflow (keeping the current one as `info.plist.bkp`) before deleting
-anything; without a readable original copy (`info.plist.orig`, which must parse
-as this workflow's plist) it deletes nothing.
+anything. The original copy (`info.plist.orig`) must belong to this workflow
+and contain runnable lookup and reset objects with their required connections.
+Setup saves the backup under the same lock that upgrade uses to patch it.
 
 
 ### Notes and Warnings
@@ -159,8 +166,11 @@ search index from your existing dictionaries, then deletes the old
 Meilisearch server and database and any leftover Python/`uv` files
 (`--keep-backup` keeps the database; `--no-migrate` lets the first `lookup`
 do the conversion in the background, still honouring `--keep-backup`).
-Old HTML pages that hold no readable entry are listed in `import.log`, and
-their folder is kept. `upgrade.sh` refuses while the previous version is still
+Migration imports the readable old HTML pages, logs page read errors in
+`import.log` and keeps the source folder if any page was skipped. A directory
+listing error stops conversion of that dictionary. Legacy server cleanup
+signals only a process verified against this workflow's executable and
+database path. `upgrade.sh` refuses while the previous version is still
 converting your dictionaries. `upgrade.sh` only touches a folder holding the Better Dictionaries workflow,
 and an edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`
 (`-2`, `-3`, … when an earlier backup with other contents has that name).

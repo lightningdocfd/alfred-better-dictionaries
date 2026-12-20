@@ -39,6 +39,22 @@ pub fn id_of(info: &plist::Dictionary) -> String {
     }
 }
 
+/// The original bundle identifier, or the canonical path for a bundle without an identifier.
+pub fn source_of(info: &plist::Dictionary, path: &Path) -> Result<String> {
+    if let Some(id) = info
+        .get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(format!("bundle:{id}"));
+    }
+    let path = path.canonicalize()?;
+    Ok(format!(
+        "path:{}",
+        path.to_str().context("dictionary path is not UTF-8")?
+    ))
+}
+
 /// Display name of a dictionary.
 pub fn name_of(info: &plist::Dictionary) -> String {
     ["CFBundleDisplayName", "CFBundleName", "CFBundleIdentifier"]
