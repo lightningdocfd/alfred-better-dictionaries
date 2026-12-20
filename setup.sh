@@ -29,5 +29,7 @@ mkdir -p "${alfred_workflow_data:-/dev/null}" 2> /dev/null || true
 defaults write com.runningwithcrayons.Alfred experimental.presssecretary -bool YES
 open ./AlfredExtraPane.app
 
-# Stop a search server left over from versions before 0.5 (no longer used)
-killall -q alfred-dict-server 2> /dev/null || true
+# Stop a search server left over from versions before 0.5, only if this workflow has a trace of it
+if [ -e alfred-dict-server ] || [ -e "${alfred_workflow_data:-/nonexistent}/server.pid" ]; then
+  killall -q alfred-dict-server 2> /dev/null || true
+fi

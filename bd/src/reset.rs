@@ -1,7 +1,10 @@
 //! `bd factory-reset`: forget every import and restore the workflow's original `info.plist`.
-use crate::store::{copy_atomic, is_lock_file, try_own_data, DataDir, Job};
+use crate::store::{
+    copy_atomic, is_lock_file, try_own_data, write_atomic_with, DataDir, Durability, Job,
+};
 use crate::{env, graph};
 use anyhow::{bail, Context, Result};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Alfred keeps each workflow's data in `<this folder>/<bundle id>`.
@@ -84,10 +87,29 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
     {
         let _wf = graph::lock_workflow(wf_dir)?;
         let plist = wf_dir.join("info.plist");
+        let restored = checked_original(&original, &env::bundle_id(&plist)?)?;
         copy_atomic(&plist, &wf_dir.join("info.plist.bkp"))?;
-        copy_atomic(&original, &plist)?;
+        write_atomic_with(&plist, Durability::Sync, |w| Ok(w.write_all(&restored)?))?;
     }
     clear_except_locks(&target)
+}
+
+/// The bytes of the original plist at `path`, once they parse as this workflow's plist (bundle id
+/// `bundle_id`, with an `objects` list), so a truncated or foreign backup never replaces it.
+fn checked_original(path: &Path, bundle_id: &str) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let damaged = || format!("{} is damaged; nothing was deleted", path.display());
+    let value = plist::Value::from_reader(std::io::Cursor::new(&bytes)).with_context(damaged)?;
+    let root = value.as_dictionary().with_context(damaged)?;
+    if root.get("bundleid").and_then(plist::Value::as_string) != Some(bundle_id)
+        || root
+            .get("objects")
+            .and_then(plist::Value::as_array)
+            .is_none()
+    {
+        bail!("{}", damaged());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -103,13 +125,16 @@ mod tests {
     /// The edited workflow plist the tests start from.
     const CHANGED: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string></dict></plist>";
 
+    /// The original plist kept by `setup.sh`.
+    const ORIGINAL: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string><key>objects</key><array/></dict></plist>";
+
     fn workflow_with_data(tag: &str) -> (PathBuf, PathBuf, DataDir) {
         let root = tmp_root(tag);
         let wf = root.join("wf");
         let data_path = root.join(ALFRED_DATA_PARENT).join("com.example.bd");
         std::fs::create_dir_all(&wf).unwrap();
         std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
-        std::fs::write(wf.join("info.plist.orig"), "original").unwrap();
+        std::fs::write(wf.join("info.plist.orig"), ORIGINAL).unwrap();
         let data = DataDir::create(&data_path).unwrap();
         std::fs::write(data.file("imported.json"), "{}").unwrap();
         (root, wf, data)
@@ -123,7 +148,7 @@ mod tests {
         assert!(!data.file("imported.json").exists());
         assert_eq!(
             std::fs::read_to_string(wf.join("info.plist")).unwrap(),
-            "original"
+            ORIGINAL
         );
         assert_eq!(
             std::fs::read_to_string(wf.join("info.plist.bkp")).unwrap(),
@@ -172,6 +197,25 @@ mod tests {
         std::fs::remove_file(wf.join("info.plist.orig")).unwrap();
         assert!(run(&data, &wf).is_err());
         assert!(data.file("imported.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_original_plist_deletes_nothing() {
+        let (root, wf, data) = workflow_with_data("badorig");
+        let truncated = &ORIGINAL[..ORIGINAL.len() / 2];
+        let foreign = ORIGINAL.replace("com.example.bd", "com.example.other");
+        let no_objects = CHANGED.to_string();
+        for bad in [truncated, "original", &foreign, &no_objects] {
+            std::fs::write(wf.join("info.plist.orig"), bad).unwrap();
+            let err = run(&data, &wf).unwrap_err();
+            assert!(format!("{err}").contains("damaged"), "{err}");
+            assert!(data.file("imported.json").exists());
+            assert_eq!(
+                std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+                CHANGED
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

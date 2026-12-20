@@ -1,5 +1,5 @@
 //! Alfred script-filter output for `lookup`, `search` and the combined search.
-use crate::cache::{materialize, read_definition};
+use crate::cache::{materialize, pack_rev, read_definition};
 use crate::index::{DocView, Index};
 use crate::item::{self, Sel};
 use crate::jobs::{self, Banners};
@@ -8,10 +8,11 @@ use crate::query::{self, Hit};
 use crate::retry::{next_attempts, setup_window_secs, MIGRATE_RETRY_SECS};
 use crate::scope::{parse_scope, search_order};
 use crate::store::{
-    check_writable, imported_dicts, modified_within, try_lock_exclusive, DataDir, DictRef, Job,
+    check_writable, imported_dicts, is_safe_id, modified_within, try_lock_exclusive, DataDir,
+    DictRef, Job,
 };
 use crate::text::unescape_entities;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::path::Path;
@@ -53,7 +54,7 @@ fn item_json(
         return unavailable(d, "Definition unavailable (try again)");
     };
     // without its page Alfred has nothing current to preview or open
-    let path = match materialize(data, id, d, &html) {
+    let path = match pack_rev(pack).and_then(|rev| materialize(data, id, &rev, d, &html)) {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(e) => return unavailable(d, &format!("Couldn't save the definition page: {e:#}")),
     };
@@ -126,6 +127,9 @@ fn search_dict_with(
     spawn: Spawn<'_>,
     search: Search<'_>,
 ) -> Result<Value> {
+    if !is_safe_id(id) {
+        bail!("'{id}' is not a dictionary id");
+    }
     if let Err(e) = check_writable(data) {
         return Ok(unwritable(&e));
     }
@@ -516,7 +520,7 @@ mod tests {
         let notes = data.cache_of("d1").join("notes.txt");
         std::fs::write(&notes, "text").unwrap();
         assert!(text_view(&data, &notes).is_err());
-        let gone = page_path(&data, "d1", "n9.html");
+        let gone = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n9.html");
         assert!(text_view(&data, &gone)
             .unwrap()
             .contains("run the lookup again"));
@@ -530,7 +534,7 @@ mod tests {
         let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["title"], "word");
         assert_eq!(v["valid"], false);
-        assert!(!page_path(&data, "d1", "n0.html").exists());
+        assert!(!page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
@@ -539,7 +543,7 @@ mod tests {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
         let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
-        let path = page_path(&data, "d1", "n0.html");
+        let path = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html");
         assert_eq!(v["arg"], path.to_string_lossy().as_ref());
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -549,8 +553,8 @@ mod tests {
     fn a_stale_cached_page_is_rewritten() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
-        let path = page_path(&data, "d1", "n0.html");
-        std::fs::create_dir_all(data.cache_of("d1")).unwrap();
+        let path = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "<html><body></body></html>").unwrap();
         item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
@@ -568,7 +572,7 @@ mod tests {
         );
         let v = item_json(&Sel::new(), &data, "d1", &pack, &ix.doc(0), None);
         assert_eq!(v["valid"], false);
-        assert!(!page_path(&data, "d1", "n0.html").exists());
+        assert!(!page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
@@ -647,7 +651,7 @@ mod tests {
     fn reuse_refreshes_the_cache_mtime() {
         let data = temp();
         let (ix, _pack) = one_doc(&data, "d1", None);
-        let path = materialize(&data, "d1", &ix.doc(0), b"x").unwrap();
+        let path = materialize(&data, "d1", "r1", &ix.doc(0), b"x").unwrap();
         let old = SystemTime::now() - Duration::from_secs(10 * 86400);
         std::fs::File::options()
             .write(true)
@@ -656,7 +660,7 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(!modified_within(&path, 3600));
-        materialize(&data, "d1", &ix.doc(0), b"x").unwrap();
+        materialize(&data, "d1", "r1", &ix.doc(0), b"x").unwrap();
         assert!(modified_within(&path, 3600));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -799,6 +803,11 @@ mod tests {
         assert_eq!(*started.borrow(), [Job::Migrate]);
         let v = search_dict_with(&data, "never-imported", "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].contains("missing"));
+        // an id that is a path never reaches the filesystem, so no repair starts outside the folder
+        for bad in ["../good", "/tmp", ".."] {
+            assert!(search_dict_with(&data, bad, "word", &spawn, &query::search).is_err());
+        }
+        assert_eq!(*started.borrow(), [Job::Migrate]);
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

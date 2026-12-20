@@ -326,13 +326,15 @@ fn reported(data: &DataDir, what: &str, r: Result<()>) -> Result<()> {
 /// folder for writing (returned) so a factory reset cannot run during the upgrade. The migrate
 /// lock is held while the choice is recorded, so no migration can start before it is.
 fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<std::fs::File> {
-    let Some(_no_migration) = Job::Migrate.acquire(data)? else {
+    let Some(no_migration) = Job::Migrate.acquire(data)? else {
         bail!("an upgrade of the dictionaries is already running; try again when it has finished");
     };
     // a bd before 0.10.0 marks its migration with its pid in the lock file instead of a flock
     if Job::Migrate.held_by_older_bd(data, "bd") {
         bail!("the previous version is still upgrading the dictionaries; try again when it has finished");
     }
+    // a pid such a bd left when it crashed is cleared, so a later process given it is not taken for it
+    no_migration.set_len(0).context("clearing migrate.lock")?;
     let writing = share_data(data)?;
     migrate::remember_backup(data, backup)?;
     Ok(writing)
@@ -595,18 +597,39 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Stands in for a running older `bd` when a copy of this test binary named `bd` runs it.
+    #[test]
+    #[ignore = "helper process for an_upgrade_waits_for_an_older_bds_migration"]
+    fn older_bd_stand_in() {
+        if std::env::var_os("BD_FAKE_OLD_BD").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
     #[test]
     fn an_upgrade_waits_for_an_older_bds_migration() {
         let root = std::env::temp_dir().join(format!("bd-cli-old-{}", uuid::Uuid::new_v4()));
         let data = DataDir::create(&root).unwrap();
-        // a copy of `sleep` named bd stands in for the older bd
-        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
-            .into_iter()
-            .find(|p| Path::new(p).exists())
-            .unwrap();
+        // a copy of this (linker-signed) test binary named bd, sleeping in a helper test
         let fake = root.join("bd");
-        std::fs::copy(sleep, &fake).unwrap();
-        let mut old = std::process::Command::new(&fake).arg("30").spawn().unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
+        // a fork by another test thread may briefly hold the new copy open for writing
+        let mut old = (0..100)
+            .find_map(|_| {
+                match std::process::Command::new(&fake)
+                    .args(["--ignored", "--exact", "cli::tests::older_bd_stand_in"])
+                    .env("BD_FAKE_OLD_BD", "1")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        None
+                    }
+                    r => Some(r.unwrap()),
+                }
+            })
+            .unwrap();
         std::fs::write(Job::Migrate.lock_path(&data), old.id().to_string()).unwrap();
         assert!(Job::Migrate.held_by_older_bd(&data, "bd"));
         assert!(prepare_upgrade(&data, Backup::Discard).is_err());
@@ -618,6 +641,11 @@ mod tests {
         old.wait().unwrap();
         assert!(!Job::Migrate.held_by_older_bd(&data, "bd"), "it has exited");
         assert!(prepare_upgrade(&data, Backup::Discard).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(Job::Migrate.lock_path(&data)).unwrap(),
+            "",
+            "the stale pid is cleared"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

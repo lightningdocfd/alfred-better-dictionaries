@@ -164,12 +164,13 @@ fn drop_old_server(data: &DataDir, wf_dir: &Path, backup: Backup) {
     if backup == Backup::Keep {
         return;
     }
-    // a dictionary imported as `db` before that id was reserved lives where the old database did
+    // a dictionary imported as `db` (any case: the volume may ignore it) before that id was
+    // reserved lives where the old database did
     let Ok(ids) = imported_ids(data) else {
         return;
     };
     for d in ["db", "db.new", "db.premigrate", ".venv"] {
-        if !ids.iter().any(|id| id == d) {
+        if !ids.iter().any(|id| id.eq_ignore_ascii_case(d)) {
             let _ = std::fs::remove_dir_all(data.file(d));
         }
     }
@@ -350,6 +351,42 @@ mod tests {
             !data.file("db.new").exists(),
             "old database folders still go"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dictionary_imported_as_upper_case_db_survives_the_cleanup() {
+        // on a case-insensitive volume `DB` and `db` are the same folder
+        let dir = std::env::temp_dir().join(format!("bd-mig9-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+        pack_and_index(&data, "DB", vec![("a".into(), vec![d])]).unwrap();
+        crate::store::register_dict(&data, "Db", "DB").unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(index_ok(&data, "DB"), "the imported dictionary is intact");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_page_with_an_empty_title_is_kept_like_any_unread_page() {
+        let dir = std::env::temp_dir().join(format!("bd-mig10-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let html = data.legacy_html("old");
+        std::fs::create_dir_all(&html).unwrap();
+        std::fs::write(
+            html.join("a.html"),
+            "<html><body><d:entry d:title=\"a\">x</d:entry></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            html.join("b.html"),
+            "<html><body><d:entry d:title=\"\">y</d:entry></body></html>",
+        )
+        .unwrap();
+        crate::store::register_dict(&data, "Old", "old").unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(index_ok(&data, "old"));
+        assert!(html.join("b.html").exists(), "the page left out was kept");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

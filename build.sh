@@ -31,8 +31,7 @@ if grep -aq "/Applications/Alfred 4.app" "$PANE"; then
   codesign --force --sign - "$PANE"
 fi
 rm -f ./*.alfredworkflow
-# bd package only empties a folder it built (marked .bd-package); wfbuild is always ours
-[ -e wfbuild/.bd-package ] || rm -rf wfbuild
+# bd package only empties a folder it built (marked .bd-package) and refuses any other
 NAME=$(bd/target/release/bd package . wfbuild)
 (cd wfbuild && zip -qr "../$NAME.arm64.alfredworkflow" . -x .bd-package)
 echo "Built: $NAME.arm64.alfredworkflow"

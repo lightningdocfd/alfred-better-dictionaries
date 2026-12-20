@@ -62,7 +62,8 @@ fn mk_typo_key(dist: usize, title_chars: usize, doc: u32) -> u64 {
         | (u32::MAX - doc) as u64
 }
 
-/// Total edits between the query words and their closest title/form words (last word may be a prefix).
+/// Total edits between the query words and their closest title/form words (last word may be a
+/// prefix); a word counts only if it starts with the query word's first letter, as in discovery.
 fn typo_distance(ix: &Index, doc: u32, qt: &[String]) -> usize {
     let d = ix.doc(doc);
     let mut words = tokens(d.title);
@@ -76,6 +77,7 @@ fn typo_distance(ix: &Index, doc: u32, qt: &[String]) -> usize {
             let qc: Vec<char> = q.chars().collect();
             words
                 .iter()
+                .filter(|wc| wc.first() == qc.first())
                 .filter_map(|wc| edit_cost(&qc, wc, k, j == last))
                 .min()
                 .unwrap_or(k + 1)
@@ -943,6 +945,19 @@ mod tests {
         assert_eq!(lev_le(b"abcd", b"badc", 1), None);
         assert_eq!(lev_le(b"abcd", b"badc", 2), Some(2));
         assert_eq!(lev_le(b"abc", b"cba", 1), None);
+    }
+
+    #[test]
+    fn a_typo_is_scored_only_against_words_with_the_right_first_letter() {
+        // `casketball` is one edit from the query but starts with the wrong letter
+        let (_d, ix) = build(&[
+            ("baskatbald casketball", "", "x"),
+            ("historic basketbals technique", "", "x"),
+        ]);
+        assert_eq!(
+            titles(&ix, "basketball")[0],
+            "historic basketbals technique"
+        );
     }
 
     #[test]

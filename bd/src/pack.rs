@@ -24,9 +24,13 @@ pub const MAX_DEFINITION_BYTES: u64 = 64 << 20;
 static TITLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"d:title="(.*?)""#).expect("literal pattern"));
 
-/// The `d:title` of a definition's opening tag.
+/// The `d:title` of a definition's opening tag; an empty title counts as none, so migration
+/// and the pack builder accept exactly the same definitions.
 pub fn title_of(defn: &str) -> Option<String> {
-    TITLE_RE.captures(defn).map(|c| c[1].to_string())
+    TITLE_RE
+        .captures(defn)
+        .map(|c| c[1].to_string())
+        .filter(|t| !t.is_empty())
 }
 
 /// Definitions grouped by title, titles in first-seen order; definitions without a title are dropped.

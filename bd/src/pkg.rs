@@ -39,16 +39,9 @@ const BUNDLE_ID: &str = "mr.pennyworth.betterDicts";
 /// Written into every folder `bd package` builds; only a folder holding it may be emptied by a
 /// later build (an installed workflow also has `info.plist` and `bd`). Not part of the export.
 pub const PACKAGE_MARKER: &str = ".bd-package";
-/// Left behind by older versions.
-const OBSOLETE: &[&str] = &[
-    "pyapp",
-    "uv",
-    "sayipa.py",
-    "lib.sh",
-    "alfred-dict-server",
-    "jq",
-    "mkapps.sh",
-];
+/// Left behind by older versions. The old `alfred-dict-server` is not listed: it marks a server
+/// that may still run, so migration removes it once it has stopped that server.
+const OBSOLETE: &[&str] = &["pyapp", "uv", "sayipa.py", "lib.sh", "jq", "mkapps.sh"];
 
 fn dict(v: &mut Value) -> Result<&mut Dictionary> {
     v.as_dictionary_mut().context("not a dictionary")
@@ -444,6 +437,9 @@ pub fn upgrade<T>(
         .unwrap_or("new")
         .to_string();
     println!("Upgrading {} -> {ver}", dest.display());
+    // held from the first file installed to the last plist patched, so two upgrades of one
+    // folder never share the app's `.new`/`.old` staging copies
+    let wf_lock = graph::lock_workflow(&dest)?;
     for f in FILES.iter().filter(|f| **f != PLIST) {
         let from = repo.join(f);
         let to = dest.join(f);
@@ -468,7 +464,6 @@ pub fn upgrade<T>(
     }
     copy_atomic(&std::env::current_exe()?, &dest.join("bd"))?;
     println!("  installed bd and workflow files");
-    let wf_lock = graph::lock_workflow(&dest)?;
     for name in [PLIST, "info.plist.orig"] {
         let p = dest.join(name);
         if p.exists() {
@@ -868,6 +863,45 @@ mod tests {
         upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
         assert!(start.elapsed() >= std::time::Duration::from_millis(250));
         editor.join().unwrap();
+    }
+
+    #[test]
+    fn upgrade_installs_nothing_while_another_upgrade_holds_the_folder() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held_dest = dest.clone();
+        let other = std::thread::spawn(move || {
+            let _lock = crate::graph::lock_workflow(&held_dest).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let app = held_dest.join("AlfredExtraPane.app");
+            (
+                std::fs::read_to_string(app.join("Contents/exe")).unwrap(),
+                std::fs::read_to_string(held_dest.join("lookup.sh")).unwrap(),
+                held_dest.join("AlfredExtraPane.app.new").exists(),
+            )
+        });
+        rx.recv().unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+        let (exe, script, staging) = other.join().unwrap();
+        assert_eq!(
+            (exe.as_str(), script.as_str(), staging),
+            ("old", "lookup.sh old", false)
+        );
+    }
+
+    #[test]
+    fn a_deferred_migration_still_finds_the_old_server_binary() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        std::fs::write(dest.join("alfred-dict-server"), "old").unwrap();
+        std::fs::write(dest.join("sayipa.py"), "old").unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+        assert!(dest.join("alfred-dict-server").exists());
+        assert!(!dest.join("sayipa.py").exists());
     }
 
     #[test]

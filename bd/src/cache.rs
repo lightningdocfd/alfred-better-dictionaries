@@ -19,9 +19,24 @@ const MAX_AGE: Duration = Duration::from_secs(7 * 86400);
 /// The pruning pass runs at most this often.
 const PRUNE_EVERY_SECS: u64 = 86400;
 
-/// Where the page of entry `name` of dictionary `id` is cached.
-pub fn page_path(data: &DataDir, id: &str, name: &str) -> PathBuf {
-    data.cache_of(id).join(name)
+/// Where the page of entry `name` of dictionary `id` is cached for the pack revision `rev`.
+pub fn page_path(data: &DataDir, id: &str, rev: &str, name: &str) -> PathBuf {
+    data.cache_of(id).join(rev).join(name)
+}
+
+/// The revision of the open pack (inode, length, mtime): a re-import publishes a new file, so
+/// pages of different revisions never share a path, and a late lookup still reading the old pack
+/// cannot overwrite a page a newer lookup has shown. The open handle keeps the inode from reuse.
+pub fn pack_rev(pack: &File) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = pack.metadata().context("defs.pack")?;
+    Ok(format!(
+        "{:x}-{:x}-{}.{}",
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec()
+    ))
 }
 
 /// The definition's HTML, from its gzip member in the open pack.
@@ -63,9 +78,15 @@ fn is_page_of(path: &Path, html: &[u8]) -> bool {
         && std::fs::read(path).is_ok_and(|page| page_matches(&page, html))
 }
 
-/// Write the page for `html` once and return its path; a page with the same content is reused
-/// and its mtime refreshed, anything else (such as a page from before a re-import) is rewritten.
-pub fn materialize(data: &DataDir, id: &str, d: &DocView<'_>, html: &[u8]) -> Result<PathBuf> {
+/// Write the page for `html` once, under the pack revision `rev`, and return its path; a page
+/// with the same content is reused and its mtime refreshed, anything else is rewritten.
+pub fn materialize(
+    data: &DataDir,
+    id: &str,
+    rev: &str,
+    d: &DocView<'_>,
+    html: &[u8],
+) -> Result<PathBuf> {
     // a damaged index must not name a page outside the dictionary's cache folder
     let mut parts = Path::new(d.name).components();
     if !matches!(
@@ -74,7 +95,7 @@ pub fn materialize(data: &DataDir, id: &str, d: &DocView<'_>, html: &[u8]) -> Re
     ) {
         bail!("the index names an invalid page file '{}'", d.name);
     }
-    let path = page_path(data, id, d.name);
+    let path = page_path(data, id, rev, d.name);
     if is_page_of(&path, html) {
         // a use counts as a touch, so pruning drops only entries unused for a week
         if let Ok(f) = std::fs::File::options().write(true).open(&path) {
@@ -82,13 +103,18 @@ pub fn materialize(data: &DataDir, id: &str, d: &DocView<'_>, html: &[u8]) -> Re
         }
         return Ok(path);
     }
-    std::fs::create_dir_all(data.cache_of(id))?;
-    write_atomic_with(&path, Durability::Buffered, |o| {
-        o.write_all(PAGE_HEAD)?;
-        o.write_all(html)?;
-        o.write_all(PAGE_TAIL)?;
-        Ok(())
-    })?;
+    let dir = data.cache_of(id).join(rev);
+    let write = || {
+        std::fs::create_dir_all(&dir)?;
+        write_atomic_with(&path, Durability::Buffered, |o| {
+            o.write_all(PAGE_HEAD)?;
+            o.write_all(html)?;
+            o.write_all(PAGE_TAIL)?;
+            Ok(())
+        })
+    };
+    // a prune may remove the empty revision folder between its creation and the write
+    write().or_else(|_| write())?;
     Ok(path)
 }
 
@@ -105,15 +131,19 @@ pub fn text_view(data: &DataDir, page: &Path) -> Result<String> {
     )))
 }
 
-/// Drop cached HTML not touched for a week (regenerated on demand). A marker file keeps the
-/// directory walk to at most once a day.
+/// Drop cached HTML not touched for a week (regenerated on demand), and folders (such as those
+/// of replaced pack revisions) left empty for a week. A marker file keeps the directory walk to at
+/// most once a day.
 pub fn prune(data: &DataDir) {
     let marker = data.cache().join(".pruned");
     if modified_within(&marker, PRUNE_EVERY_SECS) || !data.cache().is_dir() {
         return;
     }
-    for e in walkdir::WalkDir::new(data.cache()).into_iter().flatten() {
-        if !e.file_type().is_file() || e.file_name() == ".pruned" {
+    let walk = walkdir::WalkDir::new(data.cache())
+        .min_depth(1)
+        .contents_first(true);
+    for e in walk.into_iter().flatten() {
+        if e.file_name() == ".pruned" {
             continue;
         }
         let age = e
@@ -121,7 +151,13 @@ pub fn prune(data: &DataDir) {
             .ok()
             .and_then(|m| m.modified().ok())
             .map(|t| t.elapsed().unwrap_or_default());
-        if age.is_some_and(|a| a > MAX_AGE) {
+        if !age.is_some_and(|a| a > MAX_AGE) {
+            continue;
+        }
+        if e.file_type().is_dir() {
+            // fails, and so keeps the folder, unless it is empty
+            let _ = std::fs::remove_dir(e.path());
+        } else if e.file_type().is_file() {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -168,10 +204,10 @@ mod tests {
     #[test]
     fn prune_drops_old_pages_once_a_day_and_keeps_fresh_ones() {
         let data = tmp();
-        std::fs::create_dir_all(data.cache_of("d")).unwrap();
+        std::fs::create_dir_all(data.cache_of("d").join("r1")).unwrap();
         let (old, fresh) = (
-            page_path(&data, "d", "old.html"),
-            page_path(&data, "d", "new.html"),
+            page_path(&data, "d", "r1", "old.html"),
+            page_path(&data, "d", "r1", "new.html"),
         );
         std::fs::write(&old, "x").unwrap();
         std::fs::write(&fresh, "x").unwrap();
@@ -187,10 +223,47 @@ mod tests {
     }
 
     #[test]
-    fn a_same_size_page_with_other_content_is_rewritten() {
+    fn prune_drops_folders_left_empty_for_a_week_only() {
         let data = tmp();
+        let (gone, fresh, full) = (
+            data.cache_of("d").join("old-rev"),
+            data.cache_of("d").join("new-rev"),
+            data.cache_of("d").join("used-rev"),
+        );
+        for dir in [&gone, &fresh, &full] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(full.join("p.html"), "x").unwrap();
+        for dir in [&gone, &full] {
+            let old = SystemTime::now() - Duration::from_secs(10 * 86400);
+            std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        }
+        prune(&data);
+        assert!(!gone.exists());
+        assert!(fresh.is_dir() && full.join("p.html").exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_late_lookup_of_the_old_pack_never_overwrites_the_new_page() {
+        let data = tmp();
+        let ix = one_entry_index(&data);
+        let (old_pack, new_pack) = (data.file("old.pack"), data.file("new.pack"));
+        std::fs::write(&old_pack, "old").unwrap();
+        std::fs::write(&new_pack, "new").unwrap();
+        let rev = |p: &Path| pack_rev(&File::open(p).unwrap()).unwrap();
+        let (old_rev, new_rev) = (rev(&old_pack), rev(&new_pack));
+        assert_ne!(old_rev, new_rev);
+        let shown = materialize(&data, "d", &new_rev, &ix.doc(0), b"new").unwrap();
+        let late = materialize(&data, "d", &old_rev, &ix.doc(0), b"old").unwrap();
+        assert_ne!(shown, late);
+        assert!(std::fs::read_to_string(&shown).unwrap().contains("new"));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    /// An index in `data` holding one entry, `w`, whose page is `n0.html`.
+    fn one_entry_index(data: &DataDir) -> crate::index::Index {
         let ix_path = data.file("index.bin");
-        std::fs::create_dir_all(data.cache_of("d")).unwrap();
         let mut b = crate::index::Builder::new();
         b.add(&crate::item::Prepared {
             rec: crate::item::DocRec {
@@ -201,9 +274,15 @@ mod tests {
             full_terms: vec![],
         });
         b.finish(&ix_path).unwrap();
-        let ix = crate::index::Index::open(&ix_path).unwrap();
-        let path = materialize(&data, "d", &ix.doc(0), b"red").unwrap();
-        materialize(&data, "d", &ix.doc(0), b"new").unwrap();
+        crate::index::Index::open(&ix_path).unwrap()
+    }
+
+    #[test]
+    fn a_same_size_page_with_other_content_is_rewritten() {
+        let data = tmp();
+        let ix = one_entry_index(&data);
+        let path = materialize(&data, "d", "r1", &ix.doc(0), b"red").unwrap();
+        materialize(&data, "d", "r1", &ix.doc(0), b"new").unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -220,7 +299,7 @@ mod tests {
                 off: 0,
                 len: 0,
             };
-            assert!(materialize(&data, "d", &d, b"x").is_err(), "{name}");
+            assert!(materialize(&data, "d", "r1", &d, b"x").is_err(), "{name}");
         }
         assert_eq!(
             std::fs::read_to_string(data.file("imported.json")).unwrap(),

@@ -282,6 +282,12 @@ impl Job {
     }
 }
 
+/// True if `id` can name a dictionary's folder: one plain file name inside the data folder,
+/// never a path (`/abs`, `a/b`), `.`, `..` or empty.
+pub fn is_safe_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\0'])
+}
+
 /// One imported dictionary as listed in `imported.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictRef {
@@ -310,7 +316,8 @@ fn read_registry(data: &DataDir) -> Result<Value> {
     Ok(v)
 }
 
-/// The imported dictionaries, in import order.
+/// The imported dictionaries, in import order; an entry whose id is not a safe folder name
+/// (see [`is_safe_id`]) is skipped like one missing a field.
 pub fn imported_dicts(data: &DataDir) -> Result<Vec<DictRef>> {
     let registry = read_registry(data)?;
     Ok(registry["items"]
@@ -318,9 +325,10 @@ pub fn imported_dicts(data: &DataDir) -> Result<Vec<DictRef>> {
         .into_iter()
         .flatten()
         .filter_map(|i| {
+            let id = i["arg"].as_str().filter(|id| is_safe_id(id))?;
             Some(DictRef {
                 title: i["title"].as_str()?.to_string(),
-                id: i["arg"].as_str()?.to_string(),
+                id: id.to_string(),
             })
         })
         .collect())
@@ -354,6 +362,9 @@ pub fn update_registry<T>(
 
 /// Add a dictionary to the registry; false if its id was already listed.
 pub fn register_dict(data: &DataDir, title: &str, id: &str) -> Result<bool> {
+    if !is_safe_id(id) {
+        bail!("'{id}' cannot name a dictionary folder");
+    }
     update_registry(data, |items| {
         if items.iter().any(|i| i["arg"] == id) {
             return Ok((false, false));
@@ -419,6 +430,23 @@ mod tests {
                 id: "oxford".into()
             }]
         );
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_id_that_is_a_path_is_never_used_as_one() {
+        let data = tmp("unsafe");
+        for bad in ["/abs/folder", "a/b", "..", ".", ""] {
+            assert!(!is_safe_id(bad), "{bad}");
+            assert!(register_dict(&data, "X", bad).is_err(), "{bad}");
+        }
+        assert!(is_safe_id("com.apple.dictionary.NOAD"));
+        std::fs::write(
+            registry_path(&data),
+            r#"{"items": [{"title": "Abs", "arg": "/tmp/elsewhere"}, {"title": "Up", "arg": ".."}, {"title": "Ok", "arg": "ok"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(imported_ids(&data).unwrap(), ["ok"]);
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

@@ -115,7 +115,8 @@ the workflow editor to search only that dictionary.
 the built-in dictionary and thesaurus up again. It refuses while an import,
 setup or upgrade is still running (a notification says so), and restores the
 original workflow (keeping the current one as `info.plist.bkp`) before deleting
-anything; without the original copy (`info.plist.orig`) it deletes nothing.
+anything; without a readable original copy (`info.plist.orig`, which must parse
+as this workflow's plist) it deletes nothing.
 
 
 ### Notes and Warnings
@@ -138,8 +139,9 @@ anything; without the original copy (`info.plist.orig`) it deletes nothing.
  - Definitions are stored in one compressed pack file per dictionary
    (`<dict>/defs.pack`) next to its search index (`<dict>/index.bin`); the
    HTML that Alfred previews is generated on demand for the few results
-   shown and cached under `cache/` (pruned after a week of disuse; a cached
-   page is rewritten whenever the definition behind it has changed).
+   shown and cached under `cache/`, in a folder per version of the pack, so a
+   re-import never changes a page already shown (pruned after a week of disuse;
+   a cached page is rewritten whenever the definition behind it has changed).
 
 ### Building and upgrading without re-importing
 You need only Rust (`rustup`). `./build.sh` makes
