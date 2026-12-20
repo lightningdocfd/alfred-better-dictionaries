@@ -44,6 +44,7 @@ pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
 /// applies even when `backup` says discard.
 pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     let Some(_running) = Job::Migrate.acquire(data)? else {
+        println!("A migration is already running; it finishes in the background.");
         return Ok(());
     };
     let _writing = share_data(data)?;
@@ -143,8 +144,14 @@ fn drop_old_server(data: &DataDir, wf_dir: &Path, backup: Backup) {
     if backup == Backup::Keep {
         return;
     }
+    // a dictionary imported as `db` before that id was reserved lives where the old database did
+    let Ok(ids) = imported_ids(data) else {
+        return;
+    };
     for d in ["db", "db.new", "db.premigrate", ".venv"] {
-        let _ = std::fs::remove_dir_all(data.file(d));
+        if !ids.iter().any(|id| id == d) {
+            let _ = std::fs::remove_dir_all(data.file(d));
+        }
     }
     for f in ["db.log", "db.new.log"] {
         let _ = std::fs::remove_file(data.file(f));
@@ -249,6 +256,39 @@ mod tests {
         assert!(
             !keep_marker(&data).exists(),
             "forgotten once a migration succeeds"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_pages_with_nothing_usable_are_kept_and_nothing_is_published() {
+        let dir = std::env::temp_dir().join(format!("bd-mig5-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let html = data.legacy_html("old");
+        std::fs::create_dir_all(&html).unwrap();
+        // a truncated page: no closing body tag
+        std::fs::write(html.join("a.html"), "<html><body><d:entry d:title=\"a\">x").unwrap();
+        crate::store::register_dict(&data, "Old", "old").unwrap();
+        let err = run(&data, &dir, Backup::Discard).unwrap_err();
+        assert!(format!("{err:#}").contains("no definitions"), "{err:#}");
+        assert!(html.join("a.html").exists(), "the old pages were kept");
+        assert!(!data.pack("old").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dictionary_imported_as_db_survives_the_old_database_cleanup() {
+        let dir = std::env::temp_dir().join(format!("bd-mig6-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+        pack_and_index(&data, "db", vec![("a".into(), vec![d])]).unwrap();
+        crate::store::register_dict(&data, "Db", "db").unwrap();
+        std::fs::create_dir_all(data.file("db.new")).unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(index_ok(&data, "db"), "the imported dictionary is intact");
+        assert!(
+            !data.file("db.new").exists(),
+            "old database folders still go"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

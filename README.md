@@ -63,7 +63,7 @@ is 929 MB down to 103 MB, and the 480 MB of HTML becomes the 79 MB pack, about
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
 typo-tolerant match (fewer edits first; swapped neighbouring letters count as
-one typo, so `beleive` finds *believe*), then the words of the
+one typo, so `beleive` finds *believe*; the first letter must be right), then the words of the
 definition. For multi-word queries, entries whose title is the query or part
 of it come first, and the fallback weights rare words above common ones and
 ignores function words (`run away` returns *run*, `kick the bucket` returns
@@ -88,7 +88,8 @@ Credit: the workflow design, UI and idea are
 Import the workflow and type `lookup` followed by a word. The first time,
 the workflow sets itself up: it imports macOS's built-in dictionary and
 thesaurus in the background (a few seconds) and searches them together as
-one. Nothing to choose or import. Each result is tagged with the book it
+one. Nothing to choose or import. If one of the two is not downloaded yet
+(Dictionary.app > Settings), setup imports the other and quietly tries again later. Each result is tagged with the book it
 came from, `⌘↩` plays the pronunciation and `⌥↩` opens the entry as selectable text.
 
 To search only one kind of book, type `lookup` first, then a prefix before
@@ -156,4 +157,5 @@ Meilisearch server and database and any leftover Python/`uv` files
 (`--keep-backup` keeps the database; `--no-migrate` lets the first `lookup`
 do the conversion in the background, still honouring `--keep-backup`).
 `upgrade.sh` only touches a folder holding the Better Dictionaries workflow,
-and an edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`.
+and an edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`
+(`-2`, `-3`, … when an earlier backup with other contents has that name).

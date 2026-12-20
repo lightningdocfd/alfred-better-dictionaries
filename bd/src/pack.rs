@@ -273,6 +273,10 @@ fn build_and_publish(data: &DataDir, id: &str, words: Vec<(String, Vec<String>)>
         })
         .collect();
     let total = docs.len();
+    // an empty build would replace the dictionary (or the old data it is built from) with nothing
+    if total == 0 {
+        bail!("{id} has no definitions; nothing was published");
+    }
 
     let mut prog = ui::Progress::new(data, "Packing definitions & building index");
     let sel = item::Sel::new();

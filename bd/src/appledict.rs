@@ -76,12 +76,20 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
             bail!("corrupt section at offset {section}");
         }
         let compressed_size = compressed_size as usize;
-        let decompressed_size = int_at(data, pos + 8)?.max(0) as usize;
+        let decompressed_size = usize::try_from(int_at(data, pos + 8)?)
+            .with_context(|| format!("section at offset {section} declares a negative size"))?;
         let start = pos.checked_add(12).context("corrupt section")?;
         let comp = data
             .get(start..start.saturating_add(compressed_size))
             .context("section runs past the end of the body")?;
         let mut dec = inflate(comp, cap).with_context(|| format!("section at offset {section}"))?;
+        // a section that inflates to less than it declares is damaged, never imported in part
+        if dec.len() < decompressed_size {
+            bail!(
+                "section at offset {section} is damaged: {} of {decompressed_size} bytes",
+                dec.len()
+            );
+        }
         dec.truncate(decompressed_size);
         pos = start + compressed_size;
 
@@ -253,6 +261,16 @@ mod tests {
             parse(&d, MAX_SECTION_BYTES).unwrap(),
             [String::from_utf8(e[..10].to_vec()).unwrap()]
         );
+    }
+
+    #[test]
+    fn a_section_declaring_a_negative_or_larger_size_is_an_error_not_dropped() {
+        let (a, b) = (entry(1), entry(2));
+        for declared in [-1i32, i32::MIN, b.len() as i32 + 1] {
+            let d = body_data(&[section(&a, a.len() as i32), section(&b, declared)], true);
+            let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+            assert!(err.contains("section at offset"), "{declared}: {err}");
+        }
     }
 
     #[test]

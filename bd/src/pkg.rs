@@ -465,11 +465,9 @@ pub fn upgrade<T>(
         }
         if USER_EDITABLE.contains(f) && to.is_file() && std::fs::read(&to)? != std::fs::read(&from)?
         {
-            let bak = sibling(&to, &format!("pre-{ver}"));
-            if !bak.exists() {
-                std::fs::copy(&to, &bak)?;
-            }
-            println!("  {f} replaced; your copy is kept as {f}.pre-{ver}");
+            let bak = keep_copy(&to, &format!("pre-{ver}"))?;
+            let kept = bak.file_name().unwrap_or_default().to_string_lossy();
+            println!("  {f} replaced; your copy is kept as {kept}");
         }
         copy_atomic(&from, &to)?;
     }
@@ -499,6 +497,28 @@ pub fn upgrade<T>(
     }
     println!("Done. Existing dictionaries, keywords and hotkeys are untouched.");
     Ok(())
+}
+
+/// Copy `file` to `<file>.<tag>`, or to `<file>.<tag>-2`, `-3`, … when an earlier backup with
+/// other contents holds that name; a backup with the same contents is reused. Returns its path.
+fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
+    let current = std::fs::read(file)?;
+    for n in 1..=1000u32 {
+        let name = if n == 1 {
+            tag.to_string()
+        } else {
+            format!("{tag}-{n}")
+        };
+        let bak = sibling(file, &name);
+        if !bak.exists() {
+            std::fs::copy(file, &bak)?;
+            return Ok(bak);
+        }
+        if std::fs::read(&bak)? == current {
+            return Ok(bak);
+        }
+    }
+    bail!("no free backup name for {}", file.display())
 }
 
 #[cfg(test)]
@@ -919,6 +939,12 @@ mod tests {
         std::fs::copy(repo2.join("dict-entry.css"), dest2.join("dict-entry.css")).unwrap();
         upgrade(&repo2, Some(&dest2), |_| Ok(()), |_, ()| Ok(())).unwrap();
         assert!(!dest2.join("dict-entry.css.pre-2.0").exists());
+        // a second edit before upgrading to the same version again gets its own backup
+        std::fs::write(dest.join("dict-entry.css"), "my new colours").unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+        let read = |n: &str| std::fs::read_to_string(dest.join(n)).unwrap();
+        assert_eq!(read("dict-entry.css.pre-2.0"), "my colours");
+        assert_eq!(read("dict-entry.css.pre-2.0-2"), "my new colours");
     }
 
     #[test]

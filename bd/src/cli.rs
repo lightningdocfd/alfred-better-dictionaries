@@ -1,7 +1,7 @@
 //! Command-line parsing and dispatch. Each subcommand does its work in its own module.
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
-use crate::store::{imported_dicts, share_data, DataDir, Job};
+use crate::store::{imported_ids, share_data, DataDir, Job};
 use crate::{dict, env, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -228,7 +228,13 @@ fn execute(command: Command) -> Result<()> {
             }
             reported(&data, "Import", r)
         }
-        Command::ListUnimported { data } => list_unimported(&data_dir(data, &wf_dir)?),
+        Command::ListUnimported { data } => {
+            let out = script_filter(data_dir(data, &wf_dir), |data| {
+                list_unimported(data, dict::all_paths())
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
         Command::Migrate { data, backup } => {
             migrate::run(&data_dir(data, &wf_dir)?, &wf_dir, backup)
         }
@@ -317,11 +323,12 @@ fn reported(data: &DataDir, what: &str, r: Result<()>) -> Result<()> {
 
 /// Before an upgrade changes any file: refuse while a migration runs, record `--keep-backup` so
 /// a migration that a lookup starts with the new `bd` keeps the old data too, and hold the data
-/// folder for writing (returned) so a factory reset cannot run during the upgrade.
+/// folder for writing (returned) so a factory reset cannot run during the upgrade. The migrate
+/// lock is held while the choice is recorded, so no migration can start before it is.
 fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<std::fs::File> {
-    if Job::Migrate.is_running(data) {
+    let Some(_no_migration) = Job::Migrate.acquire(data)? else {
         bail!("an upgrade of the dictionaries is already running; try again when it has finished");
-    }
+    };
     let writing = share_data(data)?;
     migrate::remember_backup(data, backup)?;
     Ok(writing)
@@ -343,26 +350,21 @@ fn script_filter(
     json!({"items": [{"title": title, "subtitle": format!("{err:#}"), "valid": false}]})
 }
 
-/// Alfred JSON listing the installed dictionaries that are not imported yet.
-fn list_unimported(data: &DataDir) -> Result<()> {
-    let imported: Vec<String> = imported_dicts(data)?.into_iter().map(|d| d.title).collect();
+/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet.
+fn list_unimported(data: &DataDir, paths: Vec<PathBuf>) -> Result<serde_json::Value> {
+    let imported = imported_ids(data)?;
     let mut items = vec![];
-    for p in dict::all_paths() {
+    for p in paths {
         match dict::read_info(&p) {
             Ok(info) => {
-                let name = dict::name_of(&info);
-                if !imported.contains(&name) {
-                    items.push(json!({"title": name, "arg": p.to_string_lossy()}));
+                if !imported.contains(&dict::id_of(&info)) {
+                    items.push(json!({"title": dict::name_of(&info), "arg": p.to_string_lossy()}));
                 }
             }
             Err(e) => eprintln!("Unable to process \"{}\": {e}", p.display()),
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({"items": items}))?
-    );
-    Ok(())
+    Ok(json!({"items": items}))
 }
 
 #[cfg(test)]
@@ -522,8 +524,40 @@ mod tests {
             crate::store::try_own_data(&data).unwrap().is_none(),
             "a factory reset refuses while the upgrade runs"
         );
+        assert!(
+            !Job::Migrate.is_running(&data),
+            "the upgrade's own migration can start"
+        );
         drop(writing);
         assert!(crate::store::try_own_data(&data).unwrap().is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unimported_dictionaries_are_told_apart_by_id_not_name() {
+        let root = std::env::temp_dir().join(format!("bd-cli-lu-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(root.join("data")).unwrap();
+        let bundle = |dir: &str, id: &str| {
+            let p = root.join(dir);
+            std::fs::create_dir_all(p.join("Contents")).unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert("CFBundleIdentifier".into(), id.into());
+            info.insert("CFBundleDisplayName".into(), "Same Name".into());
+            plist::Value::Dictionary(info)
+                .to_file_xml(p.join("Contents/Info.plist"))
+                .unwrap();
+            p
+        };
+        let (a, b) = (bundle("a.dictionary", "x.a"), bundle("b.dictionary", "x.b"));
+        crate::store::register_dict(&data, "Same Name", "x-a").unwrap();
+        let out = list_unimported(&data, vec![a, b.clone()]).unwrap();
+        let args: Vec<&str> = out["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["arg"].as_str().unwrap())
+            .collect();
+        assert_eq!(args, [b.to_string_lossy()]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

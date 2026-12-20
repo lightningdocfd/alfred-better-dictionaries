@@ -9,9 +9,10 @@ const BUILTIN_SUFFIXES: [&str; 4] = ["NOAD", "OAWT", "ODE", "OTE"];
 /// Thesauri among the built-in set, by id suffix.
 const THESAURUS_SUFFIXES: [&str; 2] = ["OAWT", "OTE"];
 
-/// Names in the data folder that belong to the workflow (its `cache` folder and the `<name>.lock`
-/// files of its global locks), so no dictionary id may take them.
-const RESERVED_IDS: [&str; 5] = ["cache", "data", "imported", "migrate", "setup"];
+/// Names in the data folder that belong to the workflow (its `cache` folder, the `<name>.lock`
+/// files of its global locks, and the old `db` folder migration deletes), so no dictionary id may
+/// take them.
+const RESERVED_IDS: [&str; 6] = ["cache", "data", "db", "imported", "migrate", "setup"];
 
 /// Safe-for-filenames id of a dictionary, from its bundle identifier; never empty and never one
 /// of the workflow's own names (those get a `dict-` prefix).
@@ -155,7 +156,7 @@ mod tests {
             "data.lock is the data folder's lock"
         );
         assert_eq!(id("Cache"), "dict-Cache", "cache/ holds rendered pages");
-        for b in ["imported", "migrate", "setup"] {
+        for b in ["db", "imported", "migrate", "setup"] {
             assert_eq!(id(b), format!("dict-{b}"));
         }
         assert_eq!(id(""), "dict");

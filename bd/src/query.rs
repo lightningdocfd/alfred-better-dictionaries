@@ -2,7 +2,7 @@
 //!
 //! Ranking, best first (ties: shorter title, then dictionary order):
 //!   100 title is exactly the query
-//!    90 the query is one of the entry's inflected forms
+//!    90 the query is one of the entry's inflected forms (a whole form, not a word inside one)
 //!    80 title starts with the query
 //!    70 every query word is a word of the title (last one may be a prefix)
 //!    60 every query word is a word of title or forms
@@ -119,8 +119,9 @@ fn all_match(qt: &[String], toks: &[String]) -> bool {
     })
 }
 
-fn contains_seq(hay: &[String], needle: &[String]) -> bool {
-    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+/// True if the query is one whole inflected form (`sons-in-law`), not just a word inside one.
+fn is_form(forms: &str, qt: &[String]) -> bool {
+    forms.split(", ").any(|f| tokens(f) == qt)
 }
 
 /// Tier a document earns for the query (whatever route found it).
@@ -131,8 +132,7 @@ fn classify(ix: &Index, doc: u32, qt: &[String], qn: &str) -> u64 {
     let tier = if tn == qn {
         T_EXACT
     } else {
-        let ft = tokens(d.forms);
-        if contains_seq(&ft, qt) {
+        if is_form(d.forms, qt) {
             T_FORM
         } else if tn.starts_with(qn) {
             T_PREFIX
@@ -620,6 +620,17 @@ mod tests {
         let (_d, ix) = sample();
         assert_eq!(titles(&ix, "ran")[0], "run");
         assert_eq!(titles(&ix, "ranches")[0], "ranch");
+    }
+
+    #[test]
+    fn a_word_inside_a_multi_word_form_is_not_an_inflection_match() {
+        let (_d, ix) = build(&[
+            ("son-in-law", "sons-in-law", "a daughter's husband"),
+            ("lawn", "lawns", "grass"),
+            ("law", "laws", "rules"),
+        ]);
+        assert_eq!(titles(&ix, "law"), ["law", "lawn", "son-in-law"]);
+        assert_eq!(titles(&ix, "sons-in-law")[0], "son-in-law");
     }
 
     #[test]

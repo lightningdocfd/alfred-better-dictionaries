@@ -43,6 +43,22 @@ fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
     if !failed.is_empty() {
         bail!("{}", failed.join("; "));
     }
+    finish(data)
+}
+
+/// Mark setup done once a built-in dictionary and a built-in thesaurus are both imported;
+/// until then it fails, so the backoff retries it after the missing one is downloaded.
+fn finish(data: &DataDir) -> Result<()> {
+    let ids = imported_ids(data)?;
+    let has = |thesaurus: bool| {
+        ids.iter()
+            .any(|id| dict::is_builtin(id) && dict::is_thesaurus(id) == thesaurus)
+    };
+    for (thesaurus, what) in [(false, "dictionary"), (true, "thesaurus")] {
+        if !has(thesaurus) {
+            bail!("The built-in {what} is not downloaded yet. Open Dictionary.app > Settings and tick it; setup retries on its own");
+        }
+    }
     std::fs::write(data.file("setup.done"), "")?;
     ui::notify(
         data,
@@ -50,4 +66,24 @@ fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
         "just type: lookup <word>",
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::register_dict;
+
+    #[test]
+    fn setup_is_not_done_until_a_thesaurus_is_imported_too() {
+        let dir = std::env::temp_dir().join(format!("bd-setup-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        register_dict(&data, "Dictionary", "com-apple-dictionary-NOAD").unwrap();
+        let err = finish(&data).unwrap_err();
+        assert!(format!("{err}").contains("thesaurus"), "{err}");
+        assert!(!data.file("setup.done").exists());
+        register_dict(&data, "Thesaurus", "com-apple-dictionary-OAWT").unwrap();
+        finish(&data).unwrap();
+        assert!(data.file("setup.done").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

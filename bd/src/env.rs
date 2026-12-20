@@ -14,10 +14,13 @@ pub fn workflow_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The data folder: `alfred_workflow_data` if set, else Alfred's standard place for this
-/// workflow's bundle id. Created if missing.
+/// The data folder: `alfred_workflow_data` if set and not empty, else Alfred's standard place
+/// for this workflow's bundle id. Created if missing.
 pub fn data_dir(wf_dir: &Path) -> Result<DataDir> {
-    if let Ok(d) = std::env::var("alfred_workflow_data") {
+    if let Some(d) = std::env::var("alfred_workflow_data")
+        .ok()
+        .filter(|d| !d.is_empty())
+    {
         return DataDir::create(d);
     }
     let info = plist::Value::from_file(wf_dir.join("info.plist"))?;
