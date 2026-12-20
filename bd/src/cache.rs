@@ -66,6 +66,14 @@ fn is_page_of(path: &Path, html: &[u8]) -> bool {
 /// Write the page for `html` once and return its path; a page with the same content is reused
 /// and its mtime refreshed, anything else (such as a page from before a re-import) is rewritten.
 pub fn materialize(data: &DataDir, id: &str, d: &DocView<'_>, html: &[u8]) -> Result<PathBuf> {
+    // a damaged index must not name a page outside the dictionary's cache folder
+    let mut parts = Path::new(d.name).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        bail!("the index names an invalid page file '{}'", d.name);
+    }
     let path = page_path(data, id, d.name);
     if is_page_of(&path, html) {
         // a use counts as a touch, so pruning drops only entries unused for a week
@@ -197,6 +205,27 @@ mod tests {
         let path = materialize(&data, "d", &ix.doc(0), b"red").unwrap();
         materialize(&data, "d", &ix.doc(0), b"new").unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_page_name_from_a_damaged_index_cannot_leave_the_cache_folder() {
+        let data = tmp();
+        std::fs::write(data.file("imported.json"), "keep").unwrap();
+        for name in ["../../imported.json", "/tmp/x.html", "", "..", "a/b.html"] {
+            let d = DocView {
+                title: "w",
+                forms: "",
+                name,
+                off: 0,
+                len: 0,
+            };
+            assert!(materialize(&data, "d", &d, b"x").is_err(), "{name}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(data.file("imported.json")).unwrap(),
+            "keep"
+        );
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

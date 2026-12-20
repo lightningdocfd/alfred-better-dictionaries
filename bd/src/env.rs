@@ -23,17 +23,22 @@ pub fn data_dir(wf_dir: &Path) -> Result<DataDir> {
     {
         return DataDir::create(d);
     }
-    let info = plist::Value::from_file(wf_dir.join("info.plist"))?;
-    let id = info
-        .as_dictionary()
-        .and_then(|d| d.get("bundleid"))
-        .and_then(|v| v.as_string())
-        .context("info.plist has no bundleid")?
-        .to_string();
+    let id = bundle_id(&wf_dir.join("info.plist"))?;
     let home = std::env::var("HOME").context("HOME is not set")?;
     DataDir::create(
         Path::new(&home)
             .join("Library/Application Support/Alfred/Workflow Data")
             .join(id),
     )
+}
+
+/// The `bundleid` of the workflow plist at `plist`.
+pub fn bundle_id(plist: &Path) -> Result<String> {
+    let info =
+        plist::Value::from_file(plist).with_context(|| format!("reading {}", plist.display()))?;
+    info.as_dictionary()
+        .and_then(|d| d.get("bundleid"))
+        .and_then(|v| v.as_string())
+        .map(String::from)
+        .with_context(|| format!("{} has no bundleid", plist.display()))
 }

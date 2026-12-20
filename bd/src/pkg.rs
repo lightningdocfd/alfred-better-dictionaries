@@ -149,6 +149,10 @@ fn copy_recursive(from: &Path, to: &Path) -> Result<()> {
 fn replace_dir(from: &Path, to: &Path) -> Result<()> {
     let new = sibling(to, "new");
     let old = sibling(to, "old");
+    // a run stopped between the two renames left the installed copy only as `.old`
+    if std::fs::symlink_metadata(to).is_err() && std::fs::symlink_metadata(&old).is_ok() {
+        std::fs::rename(&old, to).with_context(|| format!("restoring {}", to.display()))?;
+    }
     let _ = std::fs::remove_dir_all(&new);
     let _ = std::fs::remove_dir_all(&old);
     if let Err(e) = copy_recursive(from, &new) {
@@ -168,15 +172,6 @@ fn replace_dir(from: &Path, to: &Path) -> Result<()> {
     }
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
-}
-
-/// The bundle id in the plist at `path`, if it has one.
-fn bundle_id(path: &Path) -> Option<String> {
-    let v = Value::from_file(path).ok()?;
-    v.as_dictionary()?
-        .get("bundleid")?
-        .as_string()
-        .map(String::from)
 }
 
 /// Fail unless `out` may be emptied for a package build: it must not hold the checkout, and an
@@ -432,7 +427,7 @@ pub fn upgrade<T>(
             dest.display()
         );
     }
-    let found = bundle_id(&dest.join(PLIST));
+    let found = crate::env::bundle_id(&dest.join(PLIST)).ok();
     if found.as_deref() != Some(BUNDLE_ID) {
         bail!(
             "{} holds another workflow ({}), not Better Dictionaries",
@@ -479,7 +474,7 @@ pub fn upgrade<T>(
         if p.exists() {
             let bak = sibling(&p, &format!("pre-{ver}"));
             if !bak.exists() {
-                std::fs::copy(&p, &bak)?;
+                copy_atomic(&p, &bak)?;
             }
             patch_plist(&p, &new)?;
             println!("  patched {name} (backup: {name}.pre-{ver})");
@@ -511,7 +506,7 @@ fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
         };
         let bak = sibling(file, &name);
         if !bak.exists() {
-            std::fs::copy(file, &bak)?;
+            copy_atomic(file, &bak)?;
             return Ok(bak);
         }
         if std::fs::read(&bak)? == current {
@@ -524,8 +519,8 @@ fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_text_view, package, patch_plist, pref_roots, uid_of, upgrade, BUNDLE_ID, FILES, PLIST,
-        TEXT_VIEW_OBJECTS,
+        add_text_view, package, patch_plist, pref_roots, replace_dir, uid_of, upgrade, BUNDLE_ID,
+        FILES, PLIST, TEXT_VIEW_OBJECTS,
     };
     use plist::Value;
     use std::path::{Path, PathBuf};
@@ -977,5 +972,21 @@ mod tests {
         package(&repo, &build).unwrap();
         package(&repo, &build).unwrap();
         assert!(build.join("bd").is_file() && build.join(PLIST).is_file());
+    }
+
+    #[test]
+    fn a_retry_after_a_stop_between_the_renames_keeps_the_installed_app() {
+        let root = std::env::temp_dir().join(format!("bd-repl-{}", uuid::Uuid::new_v4()));
+        let to = root.join("Pane.app");
+        let old = root.join("Pane.app.old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("bin"), "installed").unwrap();
+        // the new copy cannot be made, so the retry fails, but the installed app is back
+        assert!(replace_dir(&root.join("missing.app"), &to).is_err());
+        assert_eq!(
+            std::fs::read_to_string(to.join("bin")).unwrap(),
+            "installed"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

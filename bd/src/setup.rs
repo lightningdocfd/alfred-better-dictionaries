@@ -46,16 +46,30 @@ fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
     finish(data)
 }
 
+/// Whether `ids` include a built-in dictionary and a built-in thesaurus.
+fn builtin_kinds<'a>(ids: impl IntoIterator<Item = &'a str>) -> (bool, bool) {
+    ids.into_iter()
+        .filter(|id| dict::is_builtin(id))
+        .fold((false, false), |(d, t), id| {
+            let thesaurus = dict::is_thesaurus(id);
+            (d || !thesaurus, t || thesaurus)
+        })
+}
+
+/// True when only one of the built-in dictionary and thesaurus is imported, so setup still has
+/// the other to pick up (`setup.done` from a `bd` before 0.10.0 may have been written then).
+pub fn half_done<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
+    let (dictionary, thesaurus) = builtin_kinds(ids);
+    dictionary != thesaurus
+}
+
 /// Mark setup done once a built-in dictionary and a built-in thesaurus are both imported;
 /// until then it fails, so the backoff retries it after the missing one is downloaded.
 fn finish(data: &DataDir) -> Result<()> {
     let ids = imported_ids(data)?;
-    let has = |thesaurus: bool| {
-        ids.iter()
-            .any(|id| dict::is_builtin(id) && dict::is_thesaurus(id) == thesaurus)
-    };
-    for (thesaurus, what) in [(false, "dictionary"), (true, "thesaurus")] {
-        if !has(thesaurus) {
+    let (dictionary, thesaurus) = builtin_kinds(ids.iter().map(String::as_str));
+    for (has, what) in [(dictionary, "dictionary"), (thesaurus, "thesaurus")] {
+        if !has {
             bail!("The built-in {what} is not downloaded yet. Open Dictionary.app > Settings and tick it; setup retries on its own");
         }
     }

@@ -82,15 +82,14 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
         let comp = data
             .get(start..start.saturating_add(compressed_size))
             .context("section runs past the end of the body")?;
-        let mut dec = inflate(comp, cap).with_context(|| format!("section at offset {section}"))?;
-        // a section that inflates to less than it declares is damaged, never imported in part
-        if dec.len() < decompressed_size {
+        let dec = inflate(comp, cap).with_context(|| format!("section at offset {section}"))?;
+        // Apple's sections inflate to exactly their declared size; any other size is damage
+        if dec.len() != decompressed_size {
             bail!(
-                "section at offset {section} is damaged: {} of {decompressed_size} bytes",
+                "section at offset {section} is damaged: it inflates to {} bytes but declares {decompressed_size}",
                 dec.len()
             );
         }
-        dec.truncate(decompressed_size);
         pos = start + compressed_size;
 
         if dec.starts_with(b"<d:entry") {
@@ -254,13 +253,13 @@ mod tests {
     }
 
     #[test]
-    fn declared_size_smaller_than_real_truncates_the_section() {
-        let e = entry(1);
-        let d = body_data(&[section(&e, 10)], false);
-        assert_eq!(
-            parse(&d, MAX_SECTION_BYTES).unwrap(),
-            [String::from_utf8(e[..10].to_vec()).unwrap()]
-        );
+    fn a_section_declaring_a_smaller_size_is_an_error_not_cut_short() {
+        let (a, b) = (entry(1), entry(2));
+        for declared in [0, 10] {
+            let d = body_data(&[section(&a, a.len() as i32), section(&b, declared)], true);
+            let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+            assert!(err.contains("damaged"), "{declared}: {err}");
+        }
     }
 
     #[test]

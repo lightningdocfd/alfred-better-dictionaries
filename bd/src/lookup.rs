@@ -95,11 +95,13 @@ fn render_row(d: &DocView<'_>, render: impl FnOnce() -> Value) -> Value {
     guarded(render).unwrap_or_else(|| unavailable(d, "This definition could not be shown"))
 }
 
-/// Delete a damaged index so the next lookup rebuilds it from the pack; left alone while a writer
-/// holds the dictionary, since that writer is replacing it anyway.
-fn discard_index(data: &DataDir, id: &str) {
+/// Delete the damaged index `index` so the next lookup rebuilds it from the pack; left alone while
+/// a writer holds the dictionary, or once a writer has already replaced it with a new one.
+fn discard_index(data: &DataDir, id: &str, index: &Index) {
     if let Ok(Some(_lock)) = try_lock_exclusive(&data.dict_lock(id)) {
-        let _ = std::fs::remove_file(data.index(id));
+        if index.is_file_at(&data.index(id)) {
+            let _ = std::fs::remove_file(data.index(id));
+        }
     }
 }
 
@@ -181,7 +183,7 @@ fn search_all(
         match guarded(|| search(&o.index, q, LIMIT)) {
             Some(hits) => all.extend(hits.into_iter().map(|h| (i, h))),
             None => {
-                discard_index(data, &o.dict.id);
+                discard_index(data, &o.dict.id, &o.index);
                 damaged = true;
             }
         }
@@ -298,7 +300,8 @@ fn first_run(data: &DataDir, dicts: &[DictRef], spawn: Spawn<'_>) -> Option<Valu
     if setup_running && dicts.is_empty() {
         return Some(setting_up());
     }
-    if setup_running || data.file("setup.done").exists() {
+    let half_done = crate::setup::half_done(dicts.iter().map(|d| d.id.as_str()));
+    if setup_running || (data.file("setup.done").exists() && !half_done) {
         return None;
     }
     let tried = data.file("setup.tried");
@@ -802,12 +805,25 @@ mod tests {
     #[test]
     fn a_damaged_index_is_left_to_the_writer_holding_its_dictionary() {
         let data = data_with_good_dict();
+        let ix = Index::open(data.index("good")).unwrap();
         let held = crate::store::lock_exclusive(&data.dict_lock("good")).unwrap();
-        discard_index(&data, "good");
+        discard_index(&data, "good", &ix);
         assert!(data.index("good").exists(), "an import is replacing it");
         drop(held);
-        discard_index(&data, "good");
+        discard_index(&data, "good", &ix);
         assert!(!data.index("good").exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_new_index_published_since_the_damaged_one_was_opened_is_kept() {
+        let data = data_with_good_dict();
+        let old = Index::open(data.index("good")).unwrap();
+        let fresh = data.file("fresh.bin");
+        std::fs::copy(data.index("good"), &fresh).unwrap();
+        std::fs::rename(&fresh, data.index("good")).unwrap();
+        discard_index(&data, "good", &old);
+        assert!(data.index("good").exists(), "the writer's new index stays");
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
@@ -888,6 +904,26 @@ mod tests {
         assert!(titles(&v)[0].starts_with("Setting up"));
         lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
         assert_eq!(*started.borrow(), [(Job::Setup, Banners::Show)]);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_older_setup_marker_with_only_the_dictionary_still_retries_setup() {
+        let data = temp();
+        std::fs::write(data.file("setup.done"), "").unwrap();
+        let dict = |id: &str| DictRef {
+            title: id.into(),
+            id: id.into(),
+        };
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job, b: Banners| started.borrow_mut().push((job, b));
+        let noad = [dict("com-apple-dictionary-NOAD")];
+        assert!(first_run(&data, &noad, &spawn).is_none());
+        assert_eq!(*started.borrow(), [(Job::Setup, Banners::Quiet)]);
+        std::fs::remove_file(data.file("setup.tried")).unwrap();
+        let both = [noad[0].clone(), dict("com-apple-dictionary-OAWT")];
+        first_run(&data, &both, &spawn);
+        assert_eq!(started.borrow().len(), 1, "both imported: setup is done");
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

@@ -2,7 +2,7 @@
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
 use crate::store::{imported_ids, share_data, DataDir, Job};
-use crate::{dict, env, lookup, pkg, reset, say, setup, ui};
+use crate::{dict, env, graph, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -230,7 +230,7 @@ fn execute(command: Command) -> Result<()> {
         }
         Command::ListUnimported { data } => {
             let out = script_filter(data_dir(data, &wf_dir), |data| {
-                list_unimported(data, dict::all_paths())
+                list_unimported(data, &wf_dir, dict::all_paths())
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
@@ -329,6 +329,10 @@ fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<std::fs::File> {
     let Some(_no_migration) = Job::Migrate.acquire(data)? else {
         bail!("an upgrade of the dictionaries is already running; try again when it has finished");
     };
+    // a bd before 0.10.0 marks its migration with its pid in the lock file instead of a flock
+    if Job::Migrate.held_by_older_bd(data, "bd") {
+        bail!("the previous version is still upgrading the dictionaries; try again when it has finished");
+    }
     let writing = share_data(data)?;
     migrate::remember_backup(data, backup)?;
     Ok(writing)
@@ -350,15 +354,32 @@ fn script_filter(
     json!({"items": [{"title": title, "subtitle": format!("{err:#}"), "valid": false}]})
 }
 
-/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet.
-fn list_unimported(data: &DataDir, paths: Vec<PathBuf>) -> Result<serde_json::Value> {
+/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, and imported
+/// ones (other than the built-ins, which have none) whose keyword is missing from the workflow
+/// in `wf_dir`, as when an import failed while editing it.
+fn list_unimported(
+    data: &DataDir,
+    wf_dir: &Path,
+    paths: Vec<PathBuf>,
+) -> Result<serde_json::Value> {
     let imported = imported_ids(data)?;
+    let wf = graph::Graph::load(wf_dir.join("info.plist")).ok();
+    let unwired =
+        |id: &str| !dict::is_builtin(id) && wf.as_ref().is_some_and(|g| !g.has_search_for(id));
     let mut items = vec![];
     for p in paths {
         match dict::read_info(&p) {
             Ok(info) => {
-                if !imported.contains(&dict::id_of(&info)) {
-                    items.push(json!({"title": dict::name_of(&info), "arg": p.to_string_lossy()}));
+                let (id, name, arg) = (
+                    dict::id_of(&info),
+                    dict::name_of(&info),
+                    p.to_string_lossy(),
+                );
+                if !imported.contains(&id) {
+                    items.push(json!({"title": name, "arg": arg}));
+                } else if unwired(&id) {
+                    let sub = "Imported, but its keyword is missing: select to add it";
+                    items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
                 }
             }
             Err(e) => eprintln!("Unable to process \"{}\": {e}", p.display()),
@@ -550,7 +571,7 @@ mod tests {
         };
         let (a, b) = (bundle("a.dictionary", "x.a"), bundle("b.dictionary", "x.b"));
         crate::store::register_dict(&data, "Same Name", "x-a").unwrap();
-        let out = list_unimported(&data, vec![a, b.clone()]).unwrap();
+        let out = list_unimported(&data, &root, vec![a.clone(), b.clone()]).unwrap();
         let args: Vec<&str> = out["items"]
             .as_array()
             .unwrap()
@@ -558,6 +579,45 @@ mod tests {
             .map(|i| i["arg"].as_str().unwrap())
             .collect();
         assert_eq!(args, [b.to_string_lossy()]);
+        // an import whose workflow edit failed is offered again until its keyword exists
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../info.plist"),
+            root.join("info.plist"),
+        )
+        .unwrap();
+        let offered = |data: &DataDir| {
+            let out = list_unimported(data, &root, vec![a.clone()]).unwrap();
+            out["items"].as_array().unwrap().len()
+        };
+        assert_eq!(offered(&data), 1);
+        import::create_workflow_objects(&root.join("info.plist"), "Same Name", "x-a").unwrap();
+        assert_eq!(offered(&data), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_waits_for_an_older_bds_migration() {
+        let root = std::env::temp_dir().join(format!("bd-cli-old-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&root).unwrap();
+        // a copy of `sleep` named bd stands in for the older bd
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .unwrap();
+        let fake = root.join("bd");
+        std::fs::copy(sleep, &fake).unwrap();
+        let mut old = std::process::Command::new(&fake).arg("30").spawn().unwrap();
+        std::fs::write(Job::Migrate.lock_path(&data), old.id().to_string()).unwrap();
+        assert!(Job::Migrate.held_by_older_bd(&data, "bd"));
+        assert!(prepare_upgrade(&data, Backup::Discard).is_err());
+        assert!(
+            !Job::Migrate.held_by_older_bd(&data, "sleep"),
+            "another program's pid"
+        );
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(!Job::Migrate.held_by_older_bd(&data, "bd"), "it has exited");
+        assert!(prepare_upgrade(&data, Backup::Discard).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

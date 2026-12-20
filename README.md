@@ -102,7 +102,8 @@ own in Alfred does not start a search.
 | `lookup d: happy` | dictionaries only (also `dict:` or `dictionary:`) |
 | `lookup t: happy` | thesauri only (also `thes:` or `thesaurus:`) |
 
-Third-party dictionaries count as dictionaries.
+`t:` means Apple's own thesauri; every third-party dictionary, a thesaurus
+included, counts as a dictionary.
 
 ### Adding a third-party dictionary
 Type `.dict-import` and pick a dictionary installed on your Mac (for
@@ -156,6 +157,8 @@ search index from your existing dictionaries, then deletes the old
 Meilisearch server and database and any leftover Python/`uv` files
 (`--keep-backup` keeps the database; `--no-migrate` lets the first `lookup`
 do the conversion in the background, still honouring `--keep-backup`).
-`upgrade.sh` only touches a folder holding the Better Dictionaries workflow,
+Old HTML pages that hold no readable entry are listed in `import.log`, and
+their folder is kept. `upgrade.sh` refuses while the previous version is still
+converting your dictionaries. `upgrade.sh` only touches a folder holding the Better Dictionaries workflow,
 and an edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`
 (`-2`, `-3`, … when an earlier backup with other contents has that name).

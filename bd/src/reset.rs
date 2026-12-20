@@ -1,15 +1,16 @@
 //! `bd factory-reset`: forget every import and restore the workflow's original `info.plist`.
-use crate::graph;
 use crate::store::{copy_atomic, is_lock_file, try_own_data, DataDir, Job};
+use crate::{env, graph};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Alfred keeps each workflow's data in `<this folder>/<bundle id>`.
 const ALFRED_DATA_PARENT: &str = "Workflow Data";
 
-/// The canonical data folder if it is safe to delete: a folder named for one workflow directly
-/// inside Alfred's `Workflow Data`, never that folder itself, `$HOME` or the filesystem root.
-fn checked_target(data: &DataDir) -> Result<PathBuf> {
+/// The canonical data folder if it is safe to delete: the folder named for this workflow's bundle
+/// id (from `wf_dir`'s plist) directly inside Alfred's `Workflow Data`, so never another
+/// workflow's data, that shared folder itself, `$HOME` or the filesystem root.
+fn checked_target(data: &DataDir, wf_dir: &Path) -> Result<PathBuf> {
     let path = data
         .path()
         .canonicalize()
@@ -21,6 +22,13 @@ fn checked_target(data: &DataDir) -> Result<PathBuf> {
     if !parent_ok {
         bail!(
             "refusing to delete {}: not a folder inside Alfred's '{ALFRED_DATA_PARENT}'",
+            path.display()
+        );
+    }
+    let id = env::bundle_id(&wf_dir.join("info.plist"))?;
+    if path.file_name() != Some(std::ffi::OsStr::new(&id)) {
+        bail!(
+            "refusing to delete {}: it is not the data folder of this workflow ({id})",
             path.display()
         );
     }
@@ -60,7 +68,7 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
 /// first so a failure there deletes nothing, and lock files stay so their holders keep excluding
 /// each other.
 pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
-    let target = checked_target(data)?;
+    let target = checked_target(data, wf_dir)?;
     let original = wf_dir.join("info.plist.orig");
     if !original.is_file() {
         bail!("{} is missing; nothing was deleted", original.display());
@@ -92,12 +100,15 @@ mod tests {
         d.canonicalize().unwrap()
     }
 
+    /// The edited workflow plist the tests start from.
+    const CHANGED: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string></dict></plist>";
+
     fn workflow_with_data(tag: &str) -> (PathBuf, PathBuf, DataDir) {
         let root = tmp_root(tag);
         let wf = root.join("wf");
         let data_path = root.join(ALFRED_DATA_PARENT).join("com.example.bd");
         std::fs::create_dir_all(&wf).unwrap();
-        std::fs::write(wf.join("info.plist"), "changed").unwrap();
+        std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
         std::fs::write(wf.join("info.plist.orig"), "original").unwrap();
         let data = DataDir::create(&data_path).unwrap();
         std::fs::write(data.file("imported.json"), "{}").unwrap();
@@ -116,26 +127,42 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(wf.join("info.plist.bkp")).unwrap(),
-            "changed"
+            CHANGED
         );
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn reset_refuses_folders_outside_alfreds_workflow_data() {
-        let root = tmp_root("outside");
+        let (root, wf, _data) = workflow_with_data("outside");
+        let check = |p: &Path| checked_target(&DataDir::new(p).unwrap(), &wf);
         for bad in [root.clone(), root.join("something")] {
             std::fs::create_dir_all(&bad).unwrap();
-            assert!(checked_target(&DataDir::new(&bad).unwrap()).is_err());
+            assert!(check(&bad).is_err());
         }
         let alfred = root.join(ALFRED_DATA_PARENT);
-        std::fs::create_dir_all(&alfred).unwrap();
         assert!(
-            checked_target(&DataDir::new(&alfred).unwrap()).is_err(),
+            check(&alfred).is_err(),
             "the shared parent holds every workflow's data"
         );
         let home = PathBuf::from(std::env::var("HOME").unwrap());
-        assert!(checked_target(&DataDir::new(home).unwrap()).is_err());
+        assert!(check(&home).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_refuses_another_workflows_data_folder() {
+        let (root, wf, _data) = workflow_with_data("other");
+        let other =
+            DataDir::create(root.join(ALFRED_DATA_PARENT).join("com.example.other")).unwrap();
+        std::fs::write(other.file("settings.json"), "theirs").unwrap();
+        let err = run(&other, &wf).unwrap_err();
+        assert!(format!("{err}").contains("not the data folder"), "{err}");
+        assert!(other.file("settings.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+            CHANGED
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -165,7 +192,7 @@ mod tests {
         assert!(data.file("imported.json").exists());
         assert_eq!(
             std::fs::read_to_string(wf.join("info.plist")).unwrap(),
-            "changed"
+            CHANGED
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -178,7 +205,7 @@ mod tests {
         assert!(data.file("imported.json").exists());
         assert_eq!(
             std::fs::read_to_string(wf.join("info.plist")).unwrap(),
-            "changed"
+            CHANGED
         );
         std::fs::remove_dir_all(root).unwrap();
     }

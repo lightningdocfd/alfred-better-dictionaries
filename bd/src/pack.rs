@@ -358,8 +358,15 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
         let last_word = chunk.last().map_or("", |c| c.2.word.as_str());
         prog.update(pos, buf.len(), last_word);
     }
-    builder.set_pack_len(u64::try_from(buf.len())?);
     let n = builder.len();
+    // an empty pack is damage: its index would look healthy and find nothing, ever
+    if n == 0 {
+        bail!(
+            "{} holds no definitions; re-import the dictionary",
+            pack_path.display()
+        );
+    }
+    builder.set_pack_len(u64::try_from(buf.len())?);
     builder.finish(data.index(id))?;
     prog.done();
     Ok(n)
@@ -538,6 +545,19 @@ mod tests {
         assert_eq!(reindex_from_pack(&data, "dict").unwrap(), 12);
         assert_eq!(doc_names(&data), before);
         assert_pack_matches_index(&data, "dict");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_empty_pack_is_not_given_an_index_that_looks_healthy() {
+        let data = tmp_data("emptypack");
+        pack_and_index(&data, "dict", words_set("w", 3)).unwrap();
+        std::fs::remove_file(data.index("dict")).unwrap();
+        std::fs::write(data.pack("dict"), b"").unwrap();
+        let err = reindex_from_pack(&data, "dict").unwrap_err();
+        assert!(format!("{err:#}").contains("no definitions"), "{err:#}");
+        assert!(!data.index("dict").exists());
+        assert!(!index_ok(&data, "dict"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

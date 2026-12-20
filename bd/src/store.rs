@@ -246,6 +246,28 @@ impl Job {
         try_lock_exclusive(&self.lock_path(data)).is_ok_and(|held| held.is_none())
     }
 
+    /// True while a `bd` before 0.10.0 runs the job: it wrote its pid into the lock file (and
+    /// deletes the file when done) instead of holding a flock. `name` is that program's file name.
+    pub fn held_by_older_bd(self, data: &DataDir, name: &str) -> bool {
+        let Ok(text) = std::fs::read_to_string(self.lock_path(data)) else {
+            return false;
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            return false;
+        };
+        // a stale pid now used by another program is not that bd
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .is_ok_and(|o| {
+                let comm = String::from_utf8_lossy(&o.stdout);
+                o.status.success()
+                    && Path::new(comm.trim())
+                        .file_name()
+                        .is_some_and(|n| n == name)
+            })
+    }
+
     /// Take the job's lock, or `None` when the job is already running. Waits a moment first:
     /// a lookup probing the lock (`is_running`) holds it for an instant and must not make a
     /// starting job give up.

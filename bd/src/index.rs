@@ -19,6 +19,7 @@ use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
@@ -402,6 +403,8 @@ pub struct Index {
     pub n: usize,
     pack_len: u64,
     sec: [(usize, usize); 5],
+    /// Device and inode of the mapped file.
+    file_id: (u64, u64),
 }
 
 impl Index {
@@ -411,6 +414,7 @@ impl Index {
         // SAFETY: bd replaces index files only by rename, never by writing in place, so the
         // mapped file is not truncated or modified while mapped.
         let mmap = unsafe { Mmap::map(&f)? };
+        let file_id = f.metadata().map(|m| (m.dev(), m.ino()))?;
         if mmap.len() < HEADER_LEN || &mmap[..8] != MAGIC {
             bail!(
                 "{} is not a BetterDict index (or is from a newer version)",
@@ -434,6 +438,7 @@ impl Index {
             n,
             pack_len,
             sec,
+            file_id,
         };
         let (offs, blob) = (ix.section(0), ix.section(1));
         if offs.len() != (n + 1) * 8 || u64_at(offs, n) != blob.len() as u64 {
@@ -455,6 +460,11 @@ impl Index {
                 .with_context(|| format!("{}: bad term section", path.display()))?;
         }
         Ok(ix)
+    }
+
+    /// True if `path` still names the file this index was opened from (not a newer one renamed over it).
+    pub fn is_file_at(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == self.file_id)
     }
 
     /// Byte length of the paired `defs.pack` recorded at build time (`None` if unknown).

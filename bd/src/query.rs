@@ -260,7 +260,7 @@ fn typos_allowed(tok: &str) -> usize {
 /// `TERM_EXPANSION_CAP`. For the last word, also terms whose *beginning* is within budget.
 fn fuzzy_terms(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<usize> {
     let k = typos_allowed(tok);
-    let Some(&first) = tok.as_bytes().first() else {
+    let Some(first) = tok.chars().next() else {
         return vec![];
     };
     if k == 0 {
@@ -268,8 +268,8 @@ fn fuzzy_terms(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<usize> {
     }
     let q: Vec<char> = tok.chars().collect();
     let ascii = tok.is_ascii();
-    // the first letter must be right, so only that slice of the sorted term table is scanned
-    let (lo, hi) = t.prefix_range(&[first]);
+    // the first letter (all its UTF-8 bytes) must be right, so only that slice of the term table is scanned
+    let (lo, hi) = t.prefix_range(first.encode_utf8(&mut [0; 4]).as_bytes());
     let mut found: Vec<(usize, usize)> = vec![];
     for i in lo..hi {
         let term = t.term(i);
@@ -917,6 +917,15 @@ mod tests {
         let found = fuzzy_terms(&head, "stone", true);
         assert_eq!(found.len(), TERM_EXPANSION_CAP);
         assert_eq!(head.term(found[0]), b"stoneware");
+    }
+
+    #[test]
+    fn a_wrong_first_letter_sharing_its_lead_byte_is_not_a_typo_match() {
+        // д and к both start with the UTF-8 byte 0xD0
+        let (_d, ix) = build(&[("книга", "", "x")]);
+        let head = ix.head();
+        assert!(fuzzy_terms(&head, "днига", false).is_empty());
+        assert_eq!(fuzzy_terms(&head, "кнгиа", false).len(), 1);
     }
 
     #[test]

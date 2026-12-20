@@ -89,8 +89,10 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
         println!("[{id}] {n} entries indexed");
     } else if html.is_dir() {
         println!("[{id}] reading old HTML files…");
+        let mut skipped = vec![];
         let built = pack_and_index_if_unpacked(data, id, || {
-            let words = read_legacy_html_dir(&html)?;
+            let (words, unread) = read_legacy_html_dir(&html)?;
+            skipped = unread;
             println!("[{id}] {} words; packing and indexing…", words.len());
             Ok(words)
         })?;
@@ -99,7 +101,17 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
             println!("[{id}] imported meanwhile; old HTML files left as they are");
             return Ok(Outcome::Skipped);
         }
-        if backup == Backup::Discard {
+        // pages that could not be read stay on disk, so nothing is deleted that was not migrated
+        if !skipped.is_empty() {
+            let msg = format!(
+                "[{id}] {} old pages had no readable entry and were kept in {} (first: {})",
+                skipped.len(),
+                html.display(),
+                skipped[..skipped.len().min(10)].join(", ")
+            );
+            println!("{msg}");
+            ui::log_line(data, &msg);
+        } else if backup == Backup::Discard {
             let _ = std::fs::remove_dir_all(&html);
         }
     } else {
@@ -134,12 +146,20 @@ fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     Ok(())
 }
 
-/// The old Meilisearch server and its database are no longer used.
+/// True if this workflow still has a trace of the old server (its binary or its pid file).
+fn has_old_server(data: &DataDir, wf_dir: &Path) -> bool {
+    data.file("server.pid").exists() || wf_dir.join("alfred-dict-server").exists()
+}
+
+/// The old Meilisearch server and its database are no longer used. The server is stopped only
+/// when this workflow has a trace of it, so a migration elsewhere never stops another's server.
 fn drop_old_server(data: &DataDir, wf_dir: &Path, backup: Backup) {
-    let _ = std::process::Command::new("pkill")
-        .args(["-x", "alfred-dict-server"])
-        .stderr(std::process::Stdio::null())
-        .status();
+    if has_old_server(data, wf_dir) {
+        let _ = std::process::Command::new("pkill")
+            .args(["-x", "alfred-dict-server"])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     let _ = std::fs::remove_file(data.file("server.pid"));
     if backup == Backup::Keep {
         return;
@@ -159,8 +179,12 @@ fn drop_old_server(data: &DataDir, wf_dir: &Path, backup: Backup) {
     let _ = std::fs::remove_file(wf_dir.join("alfred-dict-server"));
 }
 
-/// Definitions from the old layout's folder of one HTML page per entry, grouped by title.
-fn read_legacy_html_dir(dir: &Path) -> Result<Vec<(String, Vec<String>)>> {
+/// Definitions grouped by title, as the pack builder takes them.
+type Words = Vec<(String, Vec<String>)>;
+
+/// Definitions from the old layout's folder of one HTML page per entry, grouped by title, and
+/// the names of the pages that hold no readable titled entry.
+fn read_legacy_html_dir(dir: &Path) -> Result<(Words, Vec<String>)> {
     let mut names: Vec<_> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -168,16 +192,15 @@ fn read_legacy_html_dir(dir: &Path) -> Result<Vec<(String, Vec<String>)>> {
         .collect();
     names.sort();
     let mut defs = vec![];
+    let mut skipped = vec![];
     for n in names {
-        let text = String::from_utf8_lossy(&std::fs::read(dir.join(n))?).into_owned();
-        if let Some(m) = BODY_RE.captures(&text) {
-            let defn = m[1].to_string();
-            if title_of(&defn).is_some() {
-                defs.push(defn);
-            }
+        let text = String::from_utf8_lossy(&std::fs::read(dir.join(&n))?).into_owned();
+        match BODY_RE.captures(&text).map(|m| m[1].to_string()) {
+            Some(defn) if title_of(&defn).is_some() => defs.push(defn),
+            _ => skipped.push(n),
         }
     }
-    Ok(group_by_title(defs))
+    Ok((group_by_title(defs), skipped))
 }
 
 #[cfg(test)]
@@ -195,9 +218,46 @@ mod tests {
             format!("<html><body>{body}</body></html>"),
         )
         .unwrap();
-        let words = read_legacy_html_dir(&dir).unwrap();
+        let (words, skipped) = read_legacy_html_dir(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(words, vec![("word".to_string(), vec![body.to_string()])]);
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn old_pages_that_cannot_be_read_keep_the_html_folder() {
+        let dir = std::env::temp_dir().join(format!("bd-mig7-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let html = data.legacy_html("old");
+        std::fs::create_dir_all(&html).unwrap();
+        std::fs::write(
+            html.join("a.html"),
+            "<html><body><d:entry d:title=\"a\">x</d:entry></body></html>",
+        )
+        .unwrap();
+        // a truncated page: no closing body tag
+        std::fs::write(html.join("b.html"), "<html><body><d:entry d:title=\"b\">y").unwrap();
+        crate::store::register_dict(&data, "Old", "old").unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(index_ok(&data, "old"), "the readable page was migrated");
+        assert!(html.join("b.html").exists(), "the unread page was kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_old_server_is_stopped_only_where_it_left_a_trace() {
+        let dir = std::env::temp_dir().join(format!("bd-mig8-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        assert!(
+            !has_old_server(&data, &dir),
+            "tests never stop a real server"
+        );
+        std::fs::write(data.file("server.pid"), "1").unwrap();
+        assert!(has_old_server(&data, &dir));
+        std::fs::remove_file(data.file("server.pid")).unwrap();
+        std::fs::write(dir.join("alfred-dict-server"), "").unwrap();
+        assert!(has_old_server(&data, &dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

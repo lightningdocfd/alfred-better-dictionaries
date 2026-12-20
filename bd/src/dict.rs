@@ -87,18 +87,22 @@ pub fn all_paths() -> Vec<PathBuf> {
     out
 }
 
+/// Id prefix of Apple's own dictionaries.
+const APPLE_PREFIX: &str = "com-apple-dictionary-";
+
 /// True for Apple's own dictionaries and thesauri.
 pub fn is_builtin(id: &str) -> bool {
     BUILTIN_SUFFIXES
         .iter()
-        .any(|s| id.strip_prefix("com-apple-dictionary-") == Some(s))
+        .any(|s| id.strip_prefix(APPLE_PREFIX) == Some(s))
 }
 
-/// True for the thesauri among the built-in set (searched after the dictionaries).
+/// True for the thesauri among the built-in set (searched after the dictionaries); every other
+/// dictionary counts as a dictionary, whatever its id ends with.
 pub fn is_thesaurus(id: &str) -> bool {
     THESAURUS_SUFFIXES
         .iter()
-        .any(|s| id.ends_with(&format!("-{s}")))
+        .any(|s| id.strip_prefix(APPLE_PREFIX) == Some(s))
 }
 
 /// Paths of the built-in dictionaries found on this Mac, one per dictionary, with their ids.
@@ -130,6 +134,10 @@ mod tests {
         assert!(is_thesaurus("com-apple-dictionary-OAWT"));
         assert!(is_thesaurus("com-apple-dictionary-OTE"));
         assert!(!is_thesaurus("com-apple-dictionary-NOAD"));
+        assert!(
+            !is_thesaurus("com-example-OTE"),
+            "only Apple's own thesauri"
+        );
     }
 
     #[test]
