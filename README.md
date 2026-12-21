@@ -159,8 +159,11 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    a cached page is rewritten whenever the definition behind it has changed).
 
 ### Building and upgrading without re-importing
-You need only Rust (`rustup`). `./build.sh` makes
-`Better Dictionaries.arm64.alfredworkflow`.
+You need only Rust (`rustup`) and the Xcode Command Line Tools. `./build.sh`
+makes `Better Dictionaries.arm64.alfredworkflow`. It also repairs and slims the
+preview pane: restores the Sparkle framework's symlinks, keeps only the arm64
+code, strips local symbols, turns off automatic update checks (an update would
+undo the Alfred 6 patch) and re-signs the whole app.
 
 Re-importing a newer `.alfredworkflow` over an installed one loses the
 per-dictionary keywords/hotkeys. To upgrade in place instead, quit Alfred

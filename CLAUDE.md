@@ -50,7 +50,7 @@ Runtime paths come from `alfred_workflow_data` (data dir) and `BD_WORKFLOW_DIR` 
 
 ## Things to know
 
-- `wfbuild/` and `AlfredExtraPane.app` are build products/gitignored; `build.sh` regenerates `wfbuild/` via `bd package`, which refuses a non-empty `wfbuild/` without the `.bd-package` marker (delete such a folder yourself) and patches the pane's hard-coded Alfred 4 path to Alfred 6 (then re-signs).
+- `wfbuild/` and `AlfredExtraPane.app` are build products/gitignored; `build.sh` regenerates `wfbuild/` via `bd package`, which refuses a non-empty `wfbuild/` without the `.bd-package` marker (delete such a folder yourself). Before that it repairs and slims the local `AlfredExtraPane.app` on a copy (swapped in only if `codesign --verify --deep --strict` passes; every step is safe to repeat): patches the hard-coded Alfred 4 path to Alfred 6, restores Sparkle's symlinks, thins to arm64, `strip -x`, sets `SUEnableAutomaticChecks` false, re-signs inside out. The symlinks must survive: `zip -y` in `build.sh`, and `pkg::copy_recursive` recreates them in `package` and `upgrade`. `upgrade.sh` does not run these steps, so it installs the local pane as it is (run `build.sh` first).
 - Version lives in `bd/Cargo.toml` and `info.plist`, and is quoted in the README ("Rebuilt in Rust" section); bump all together. Release tag = `info.plist` version.
 - Search output is meant to be deterministic; the README documents benchmarks and ranking behavior, so update it with ranking or storage changes.
 - Keep dependencies lean and `cargo deny` clean; `bd` deliberately has no Python, no server process, and no bundled TLS.
