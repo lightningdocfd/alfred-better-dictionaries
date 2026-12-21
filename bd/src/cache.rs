@@ -272,6 +272,7 @@ mod tests {
                 ..Default::default()
             },
             full_terms: vec![],
+            shown: Default::default(),
         });
         b.finish(&ix_path).unwrap();
         crate::index::Index::open(&ix_path).unwrap()

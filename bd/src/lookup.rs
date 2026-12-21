@@ -1,6 +1,6 @@
 //! Alfred script-filter output for `lookup`, `search` and the combined search.
 use crate::cache::{materialize, pack_rev, read_definition};
-use crate::index::{DocView, Index};
+use crate::index::{DocView, Index, ShownView};
 use crate::item::{self, Sel};
 use crate::jobs::{self, Banners};
 use crate::pack::{open_paired, Paired};
@@ -11,8 +11,10 @@ use crate::store::{
     check_writable, imported_dicts, is_safe_id, modified_within, try_lock_exclusive, DataDir,
     DictRef, Job,
 };
+use crate::text::content_hash;
 use crate::text::unescape_entities;
 use anyhow::{bail, Result};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::path::Path;
@@ -48,6 +50,7 @@ fn item_json(
     id: &str,
     pack: &File,
     d: &DocView<'_>,
+    shown: &ShownView<'_>,
     label: Option<&str>,
 ) -> Value {
     let Ok(html) = read_definition(pack, d) else {
@@ -58,7 +61,12 @@ fn item_json(
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(e) => return unavailable(d, &format!("Couldn't save the definition page: {e:#}")),
     };
-    let (sub, pron) = item::display(sel, &String::from_utf8_lossy(&html));
+    // the index's precomputed line, unless it was derived from other bytes or is itself damaged
+    let (sub, pron) = if shown.hash == item::seal(content_hash(&html), shown.subtitle, shown.pron) {
+        (shown.subtitle.to_string(), shown.pron.to_string())
+    } else {
+        item::display(sel, &String::from_utf8_lossy(&html))
+    };
     let subtitle = match label {
         Some(l) => format!("[{l}] {sub}"),
         None => sub,
@@ -195,34 +203,57 @@ fn search_all(
     order_hits(&mut all);
     all.truncate(LIMIT);
     let sel = Sel::new()?;
-    let items: Vec<Value> = all
-        .iter()
-        .map(|(i, h)| {
-            let o = &opened[*i];
-            let d = o.index.doc(h.doc);
-            render_row(&d, || {
-                item_json(
-                    &sel,
-                    data,
-                    &o.dict.id,
-                    &o.pack,
-                    &d,
-                    (labels == Labels::Show).then_some(o.dict.title.as_str()),
-                )
-            })
+    let render = |(i, h): &(usize, Hit)| {
+        let o = &opened[*i];
+        let d = o.index.doc(h.doc);
+        render_row(&d, || {
+            item_json(
+                &sel,
+                data,
+                &o.dict.id,
+                &o.pack,
+                &d,
+                &o.index.shown(h.doc),
+                (labels == Labels::Show).then_some(o.dict.title.as_str()),
+            )
         })
-        .collect();
+    };
+    // rows wait mostly on the file system, so they are built side by side (in order of `all`)
+    let pool = (all.len() > 1).then(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(all.len().min(LIMIT))
+            .build()
+    });
+    let items: Vec<Value> = match pool {
+        Some(Ok(pool)) => pool.install(|| all.par_iter().map(render).collect()),
+        _ => all.iter().map(render).collect(),
+    };
     Ok((json!({ "items": items }), damaged))
 }
 
-fn open_extra_pane(wf_dir: &Path) {
-    let _ = Command::new("open")
+/// The preview pane is (re)launched at most this often; a pane the user quits comes back on the
+/// first lookup after the window has passed.
+const PANE_EVERY_SECS: u64 = 5;
+
+/// True if the pane should be launched now: no launch within `PANE_EVERY_SECS` per its marker.
+fn pane_due(data: &DataDir) -> bool {
+    !modified_within(&data.file("pane.opened"), PANE_EVERY_SECS)
+}
+
+fn open_extra_pane(data: &DataDir, wf_dir: &Path) {
+    if !pane_due(data) {
+        return;
+    }
+    let spawned = Command::new("open")
         .arg("-g")
         .arg(wf_dir.join("AlfredExtraPane.app"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    if spawned.is_ok() {
+        let _ = std::fs::write(data.file("pane.opened"), "");
+    }
 }
 
 /// What a job does when lookup asks for it; replaced in tests so no process starts.
@@ -269,7 +300,7 @@ fn lookup_with(
         );
         (m, false)
     } else {
-        open_extra_pane(wf_dir);
+        open_extra_pane(data, wf_dir);
         let picked: Vec<Opened> = chosen
             .iter()
             .filter_map(|d| {
@@ -445,6 +476,7 @@ mod tests {
                 len,
             },
             full_terms: vec![],
+            shown: Default::default(),
         });
         b.finish(data.index(id)).unwrap();
         (
@@ -480,7 +512,15 @@ mod tests {
     fn every_result_offers_the_text_view_on_option() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
-        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d1",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
         assert!(
             v["mods"]["alt"].get("arg").is_none(),
@@ -490,7 +530,15 @@ mod tests {
             r#"<d:entry d:title="word"><span d:prn="IPA" class="ph t_IPA">wɜrd</span></d:entry>"#
                 .as_bytes();
         let (ix, pack) = one_doc(&data, "d2", Some(ipa));
-        let v = item_json(&Sel::new().unwrap(), &data, "d2", &pack, &ix.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d2",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
         assert_eq!(v["mods"]["cmd"]["arg"], "wɜrd");
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -500,7 +548,15 @@ mod tests {
     fn text_view_reads_cached_pages_only() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(br#"<d:entry d:title="word"><span class="hg">word</span><span class="se2">one</span></d:entry>"#));
-        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d1",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         let page = Path::new(v["arg"].as_str().unwrap());
         assert_eq!(text_view(&data, page).unwrap(), "word\none\n");
         let outside = data.file("outside.html");
@@ -522,7 +578,15 @@ mod tests {
     fn unreadable_definition_is_not_cached() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", None);
-        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d1",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         assert_eq!(v["title"], "word");
         assert_eq!(v["valid"], false);
         assert!(!page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html").exists());
@@ -533,7 +597,15 @@ mod tests {
     fn readable_definition_is_cached() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
-        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d1",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         let path = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html");
         assert_eq!(v["arg"], path.to_string_lossy().as_ref());
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
@@ -547,7 +619,15 @@ mod tests {
         let path = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "<html><body></body></html>").unwrap();
-        item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
+        item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d1",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         assert!(std::fs::read_to_string(&path).unwrap().contains("hello"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -561,7 +641,15 @@ mod tests {
             "d1",
             Some(br#"<d:entry d:title="other">hi</d:entry>"#),
         );
-        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d1",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         assert_eq!(v["valid"], false);
         assert!(!page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n0.html").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -586,6 +674,7 @@ mod tests {
             "d",
             &p.pack,
             &p.index.doc(0),
+            &p.index.shown(0),
             None,
         );
         let page = std::fs::read_to_string(v["arg"].as_str().unwrap()).unwrap();
@@ -598,7 +687,15 @@ mod tests {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
         std::fs::write(data.cache(), "a file where the cache folder goes").unwrap();
-        let v = item_json(&Sel::new().unwrap(), &data, "d1", &pack, &ix.doc(0), None);
+        let v = item_json(
+            &Sel::new().unwrap(),
+            &data,
+            "d1",
+            &pack,
+            &ix.doc(0),
+            &ix.shown(0),
+            None,
+        );
         assert_eq!(v["valid"], false);
         assert!(v.get("arg").is_none() && v.get("quicklookurl").is_none());
         assert!(v["subtitle"].as_str().unwrap().contains("Couldn't save"));
@@ -952,6 +1049,127 @@ mod tests {
                 id: "a".into()
             }]
         );
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn the_precomputed_line_is_the_one_display_derives() {
+        let data = temp();
+        let ipa = r#"<d:entry d:title="word"><span class="infg">(words)</span><span d:prn="IPA" class="ph t_IPA">wɜrd, wərd</span><span d:def="1">a unit of language</span></d:entry>"#;
+        pack_and_index(&data, "d", vec![("word".into(), vec![ipa.into()])]).unwrap();
+        let p = open_paired(&data, "d").unwrap();
+        let sel = Sel::new().unwrap();
+        let (d, shown) = (p.index.doc(0), p.index.shown(0));
+        assert_eq!(
+            (shown.subtitle, shown.pron),
+            (item::display(&sel, ipa).0.as_str(), "wɜrd"),
+            "the index holds the line display() derives"
+        );
+        let row = item_json(&sel, &data, "d", &p.pack, &d, &shown, Some("D"));
+        // the same row as one rendered from the definition alone (no precomputed line)
+        let none = ShownView {
+            hash: 0,
+            subtitle: "",
+            pron: "",
+        };
+        assert_eq!(
+            item_json(&sel, &data, "d", &p.pack, &d, &none, Some("D")),
+            row
+        );
+        assert_eq!(row["mods"]["cmd"]["arg"], "wɜrd");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_precomputed_line_for_other_pack_bytes_is_not_shown() {
+        let data = temp();
+        let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
+        let sel = Sel::new().unwrap();
+        // a line recorded for a definition the pack does not hold
+        let wrong = ShownView {
+            hash: content_hash(b"other"),
+            subtitle: "stale line",
+            pron: "stale",
+        };
+        let v = item_json(&sel, &data, "d1", &pack, &ix.doc(0), &wrong, None);
+        assert_eq!(v["subtitle"], "hello");
+        assert!(v["mods"].get("cmd").is_none());
+        // the line is used once it is the one for these bytes
+        let right = ShownView {
+            hash: item::seal(content_hash(HELLO), "stale line", "stale"),
+            ..wrong
+        };
+        let damaged = ShownView {
+            subtitle: "stale linf",
+            ..right
+        };
+        let v = item_json(&sel, &data, "d1", &pack, &ix.doc(0), &damaged, None);
+        assert_eq!(v["subtitle"], "hello", "a damaged stored line is not shown");
+        let v = item_json(&sel, &data, "d1", &pack, &ix.doc(0), &right, None);
+        assert_eq!(v["subtitle"], "stale line");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn the_preview_pane_is_launched_at_most_every_few_seconds() {
+        let data = temp();
+        assert!(pane_due(&data), "never launched");
+        std::fs::write(data.file("pane.opened"), "").unwrap();
+        assert!(!pane_due(&data), "just launched");
+        let old = SystemTime::now() - Duration::from_secs(PANE_EVERY_SECS + 1);
+        std::fs::File::options()
+            .write(true)
+            .open(data.file("pane.opened"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(
+            pane_due(&data),
+            "a quit pane comes back once the window has passed"
+        );
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn rows_built_side_by_side_keep_the_ranked_order() {
+        let data = temp();
+        let words: Vec<(String, Vec<String>)> = [
+            "wordiest",
+            "word",
+            "wordy",
+            "words",
+            "wordier",
+            "wordplay",
+            "wordless",
+            "wording",
+            "wordbook",
+            "wordsmith",
+        ]
+        .iter()
+        .map(|w| {
+            (
+                w.to_string(),
+                vec![format!(r#"<d:entry d:title="{w}">{w} sense</d:entry>"#)],
+            )
+        })
+        .collect();
+        pack_and_index(&data, "d", words).unwrap();
+        register_dict(&data, "D", "d").unwrap();
+        std::fs::write(data.file("setup.done"), "").unwrap();
+        let spawn = |_: &DataDir, _: Job, _: Banners| {};
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert_eq!(
+            titles(&v),
+            // shorter titles first, then the order the dictionary lists them in
+            [
+                "word", "wordy", "words", "wordier", "wording", "wordiest", "wordplay", "wordless",
+                "wordbook"
+            ]
+        );
+        for (i, item) in v["items"].as_array().unwrap().iter().enumerate() {
+            let t = item["title"].as_str().unwrap();
+            assert_eq!(item["subtitle"], format!("[D] {t} sense"), "row {i}");
+        }
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 }

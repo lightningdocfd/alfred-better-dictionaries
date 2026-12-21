@@ -32,9 +32,10 @@ Python 3.14 + Meilisearch 1.6.1) on the New Oxford American Dictionary
 **Storage.** The original stored every entry twice: a 449 MB search database
 plus 111,606 pre-rendered HTML files (480 MB). `bd` keeps only the compressed
 source definitions in one pack file (`defs.pack`, 79 MB) and a compact
-memory-mapped index (`index.bin`, 23 MB). The HTML shown in Alfred's preview
+memory-mapped index (`index.bin`, 37 MB, which includes each entry's
+precomputed result line so a lookup parses no HTML). The HTML shown in Alfred's preview
 is generated on demand for the handful of results on screen and cached. That
-is 929 MB down to 102 MB, and the 480 MB of HTML becomes the 79 MB pack, about
+is 929 MB down to 116 MB, and the 480 MB of HTML becomes the 79 MB pack, about
 6× smaller, with nothing pre-rendered.
 
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
@@ -137,7 +138,9 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    Apple Silicon only.
 
  - Searches take a few milliseconds: the index is a single file per
-   dictionary that is memory-mapped on demand. Results are ranked: exact
+   dictionary that is memory-mapped on demand and fully checked once per
+   file, not on every lookup. The preview pane is relaunched at most every
+   5 seconds, so if you quit it, it comes back on the next lookup after that. Results are ranked: exact
    title, then inflected forms ("ran" finds *run*), then title prefixes
    and words, then sub-phrases and typos, then the words of the definition itself.
 

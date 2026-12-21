@@ -1,19 +1,26 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
-//! Layout (version 3; all integers little-endian):
-//!   header  : magic[8] | n_docs u32 | reserved u32 | pack_len u64 | 5 x (offset u64, len u64)
+//! Layout (version 4; all integers little-endian):
+//!   header  : magic[8] | n_docs u32 | reserved u32 | pack_len u64 | 7 x (offset u64, len u64)
 //!             (`pack_len` is the byte length of the paired `defs.pack`; 0 = unknown)
 //!   section 0: doc offsets   u64 x (n+1)       into section 1
 //!   section 1: doc records   varint-prefixed strings + varints
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
 //!   section 3: head terms    words of titles + inflected forms (every `.infg .inf`)
 //!   section 4: full terms    words of the definition text (common words dropped)
+//!   section 5: shown offsets u64 x (n+1)       into section 6
+//!   section 6: shown records hash u64 | subtitle | pronunciation (varint-prefixed strings):
+//!              the result line `item::display` derives, precomputed, and the hash of the
+//!              definition it was derived from sealed with the line (`item::seal`)
 //!
 //! A term section is: n u32 | term_off u32 x (n+1) | post_off u64 x (n+1) |
 //! term bytes | postings. Terms are sorted (byte order), postings are
 //! varint delta-coded.  Head postings store `doc << 1 | in_title`.
+//!
+//! `Index::open` checks every offset table in full (O(n)) only when the sidecar
+//! `index.bin.ok` does not vouch for this exact file; see [`Index::open`].
 use crate::item::Prepared;
-use crate::store::{write_atomic_with, Durability};
+use crate::store::{sibling, write_atomic, write_atomic_with, Durability};
 use crate::text::tokens;
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
@@ -23,14 +30,20 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
-const MAGIC: &[u8; 8] = b"BDIDX003";
+const MAGIC: &[u8; 8] = b"BDIDX004";
+/// Bumped whenever `Index::open`'s full checks change, so older validation markers stop counting.
+const CHECKS: u32 = 1;
+/// Number of sections.
+const SECTIONS: usize = 7;
 /// Largest doc id a head posting (`doc << 1 | in_title`) can hold.
 const MAX_DOCS: u32 = u32::MAX >> 1;
 /// Byte offset of the section table in the header.
 const SECTION_TABLE: usize = 8 + 4 + 4 + 8;
-const HEADER_LEN: usize = SECTION_TABLE + 5 * 16;
+const HEADER_LEN: usize = SECTION_TABLE + SECTIONS * 16;
 /// Smallest doc record: three length-prefixed strings and two varints, one byte each at least.
 const MIN_RECORD_LEN: u64 = 5;
+/// Smallest shown record: the hash and two length-prefixed strings.
+const MIN_SHOWN_LEN: u64 = 8 + 2;
 
 /// Append `v` as a little-endian base-128 varint.
 pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -101,6 +114,8 @@ pub struct Builder {
     doc_offsets: Vec<u64>,
     doc_blob: Vec<u8>,
     keys: Vec<String>,
+    shown_offsets: Vec<u64>,
+    shown_blob: Vec<u8>,
     head: HashMap<String, Vec<u32>>,
     full: HashMap<String, Vec<u32>>,
     pack_len: u64,
@@ -135,6 +150,11 @@ impl Builder {
         }
         write_varint(&mut self.doc_blob, r.off);
         write_varint(&mut self.doc_blob, r.len);
+        self.shown_offsets.push(self.shown_blob.len() as u64);
+        let sealed = crate::item::seal(p.shown.hash, &p.shown.subtitle, &p.shown.pron);
+        self.shown_blob.extend(sealed.to_le_bytes());
+        write_str(&mut self.shown_blob, &p.shown.subtitle);
+        write_str(&mut self.shown_blob, &p.shown.pron);
 
         let title_toks = tokens(&r.title);
         self.keys.push(title_toks.join(" "));
@@ -208,11 +228,15 @@ impl Builder {
         }
         let n = self.keys.len();
         let n32 = u32::try_from(n).context("index: too many documents")?;
-        let mut doc_offsets: Vec<u8> = Vec::with_capacity((n + 1) * 8);
-        for o in &self.doc_offsets {
-            doc_offsets.extend(o.to_le_bytes());
-        }
-        doc_offsets.extend((self.doc_blob.len() as u64).to_le_bytes());
+        let offset_table = |offsets: &[u64], end: usize| {
+            let mut t: Vec<u8> = Vec::with_capacity((n + 1) * 8);
+            for o in offsets.iter().chain([&(end as u64)]) {
+                t.extend(o.to_le_bytes());
+            }
+            t
+        };
+        let doc_offsets = offset_table(&self.doc_offsets, self.doc_blob.len());
+        let shown_offsets = offset_table(&self.shown_offsets, self.shown_blob.len());
 
         let mut order: Vec<u32> = (0..n32).collect();
         order.sort_unstable_by(|&a, &b| {
@@ -231,7 +255,15 @@ impl Builder {
         let head = Self::term_section(self.head, usize::MAX)?;
         let full = Self::term_section(self.full, max_df)?;
 
-        let sections: [&[u8]; 5] = [&doc_offsets, &self.doc_blob, &sorted, &head, &full];
+        let sections: [&[u8]; SECTIONS] = [
+            &doc_offsets,
+            &self.doc_blob,
+            &sorted,
+            &head,
+            &full,
+            &shown_offsets,
+            &self.shown_blob,
+        ];
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(MAGIC);
         header.extend(n32.to_le_bytes());
@@ -397,24 +429,68 @@ pub struct DocView<'a> {
     pub len: u64,
 }
 
+/// An entry's precomputed result line (`item::Shown`), borrowed from the index.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ShownView<'a> {
+    pub hash: u64,
+    pub subtitle: &'a str,
+    pub pron: &'a str,
+}
+
 #[derive(Debug)]
 pub struct Index {
     mmap: Mmap,
     pub n: usize,
     pack_len: u64,
-    sec: [(usize, usize); 5],
+    sec: [(usize, usize); SECTIONS],
     /// Device and inode of the mapped file.
     file_id: (u64, u64),
 }
 
+/// What the validation marker records for the index file `m`: the format, the checks, and the
+/// file's identity and change times. Any write to the file changes its ctime (which no user call
+/// can set), and a copy or a rebuild is a new inode, so a match means these very bytes passed.
+fn marker_key(m: &std::fs::Metadata) -> String {
+    format!(
+        "{} checks {CHECKS} dev {} ino {} len {} mtime {}.{} ctime {}.{}\n",
+        String::from_utf8_lossy(MAGIC),
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    )
+}
+
+/// The sidecar that records the last full validation of the index at `path`.
+pub fn marker_path(path: &Path) -> std::path::PathBuf {
+    sibling(path, "ok")
+}
+
+/// True if the strictly rising offset table `offs` (n + 1 entries) starts at 0, steps by at least
+/// `min_step` and ends at `end`.
+fn offsets_ok(offs: &[u8], n: usize, min_step: u64, end: usize) -> bool {
+    offs.len() == (n + 1) * 8
+        && u64_at(offs, n) == end as u64
+        && u64_at(offs, 0) == 0
+        && !(0..n).any(|i| u64_at(offs, i + 1) < u64_at(offs, i).saturating_add(min_step))
+}
+
 impl Index {
+    /// Map and check the index at `path`. The header, section bounds and table sizes are checked
+    /// every time (O(1)); the O(n) pass over every offset table runs only when the marker
+    /// (`index.bin.ok`) does not name this exact file, and a pass that succeeds writes the
+    /// marker (best effort), so the checks run once per file, not once per lookup.
     pub fn open(path: impl AsRef<Path>) -> Result<Index> {
         let path = path.as_ref();
         let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: bd replaces index files only by rename, never by writing in place, so the
         // mapped file is not truncated or modified while mapped.
         let mmap = unsafe { Mmap::map(&f)? };
-        let file_id = f.metadata().map(|m| (m.dev(), m.ino()))?;
+        let meta = f.metadata()?;
+        let file_id = (meta.dev(), meta.ino());
         if mmap.len() < HEADER_LEN || &mmap[..8] != MAGIC {
             bail!(
                 "{} is not a BetterDict index (or is from a newer version)",
@@ -422,7 +498,7 @@ impl Index {
             );
         }
         let n = u32_at(&mmap, 2) as usize;
-        let mut sec = [(0, 0); 5];
+        let mut sec = [(0, 0); SECTIONS];
         for (i, s) in sec.iter_mut().enumerate() {
             let base = SECTION_TABLE + i * 16;
             let off = u64::from_le_bytes(le_bytes(&mmap, base)) as usize;
@@ -440,25 +516,42 @@ impl Index {
             sec,
             file_id,
         };
-        let (offs, blob) = (ix.section(0), ix.section(1));
-        if offs.len() != (n + 1) * 8 || u64_at(offs, n) != blob.len() as u64 {
+        let sized = |i: usize, len: usize| ix.section(i).len() == len;
+        if !sized(0, (n + 1) * 8) || u64_at(ix.section(0), n) != ix.section(1).len() as u64 {
             bail!("{} has a corrupt document table", path.display());
         }
-        // offsets start at 0 and rise strictly: every record holds at least its five fields
-        if u64_at(offs, 0) != 0
-            || (0..n).any(|i| u64_at(offs, i + 1) < u64_at(offs, i).saturating_add(MIN_RECORD_LEN))
-        {
+        if !sized(2, n * 4) {
+            bail!("{} has a corrupt title order", path.display());
+        }
+        if !sized(5, (n + 1) * 8) || u64_at(ix.section(5), n) != ix.section(6).len() as u64 {
+            bail!("{} has a corrupt result line table", path.display());
+        }
+        let terms = |i: usize| {
+            Terms::parse(ix.section(i), n, i == 3)
+                .with_context(|| format!("{}: bad term section", path.display()))
+        };
+        let (head, full) = (terms(3)?, terms(4)?);
+        let key = marker_key(&meta);
+        let marker = marker_path(path);
+        if std::fs::read(&marker).is_ok_and(|k| k == key.as_bytes()) {
+            return Ok(ix);
+        }
+        // offsets start at 0 and rise strictly: every record holds at least its fields
+        if !offsets_ok(ix.section(0), n, MIN_RECORD_LEN, ix.section(1).len()) {
             bail!("{} has a corrupt document table", path.display());
         }
         let order = ix.section(2);
-        if order.len() != n * 4 || (0..n).any(|i| u32_at(order, i) as usize >= n) {
+        if (0..n).any(|i| u32_at(order, i) as usize >= n) {
             bail!("{} has a corrupt title order", path.display());
         }
-        for i in [3, 4] {
-            Terms::parse(ix.section(i), n, i == 3)
-                .and_then(|t| t.validate())
+        if !offsets_ok(ix.section(5), n, MIN_SHOWN_LEN, ix.section(6).len()) {
+            bail!("{} has a corrupt result line table", path.display());
+        }
+        for t in [head, full] {
+            t.validate()
                 .with_context(|| format!("{}: bad term section", path.display()))?;
         }
+        let _ = write_atomic(&marker, key);
         Ok(ix)
     }
 
@@ -498,6 +591,25 @@ impl Index {
             name,
             off,
             len,
+        }
+    }
+
+    /// The precomputed result line of doc `i`, decoded within its own record.
+    pub fn shown(&self, i: u32) -> ShownView<'_> {
+        let offs = self.section(5);
+        let (start, end) = (u64_at(offs, i as usize), u64_at(offs, i as usize + 1));
+        let rec = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .and_then(|(s, e)| self.section(6).get(s..e))
+            .unwrap_or_default();
+        let mut pos = 8.min(rec.len());
+        let subtitle = read_str(rec, &mut pos);
+        let pron = read_str(rec, &mut pos);
+        ShownView {
+            hash: u64::from_le_bytes(le_bytes(rec, 0)),
+            subtitle,
+            pron,
         }
     }
 
@@ -554,6 +666,7 @@ mod tests {
                     len: 1,
                 },
                 full_terms: vec![format!("def{i}")],
+                shown: Default::default(),
             });
         }
         b.finish(path).unwrap();
@@ -568,7 +681,175 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let r = Index::open(&path);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(marker_path(Path::new(&path)));
         r
+    }
+
+    /// Write offs[5] = offs[4] into the index at `path` in place, which only the full checks catch.
+    fn corrupt_in_place(path: &str) {
+        let mut b = std::fs::read(path).unwrap();
+        let at = sec(&b, 0).0 + 5 * 8;
+        let four = b[at - 8..at].to_vec();
+        b[at..at + 8].copy_from_slice(&four);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .write_all(&b)
+            .unwrap();
+    }
+
+    fn remove_with_marker(path: &str) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(marker_path(Path::new(path)));
+    }
+
+    #[test]
+    fn a_full_validation_writes_the_marker_for_this_exact_file() {
+        let path = tmp("marker-new");
+        build(50, &path);
+        let marker = marker_path(Path::new(&path));
+        assert!(!marker.exists(), "building alone vouches for nothing");
+        Index::open(&path).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), marker_key(&meta));
+        remove_with_marker(&path);
+    }
+
+    #[test]
+    fn a_matching_marker_skips_only_the_full_checks() {
+        let path = tmp("marker-skip");
+        build(50, &path);
+        corrupt_in_place(&path);
+        assert!(
+            Index::open(&path).is_err(),
+            "no marker: the full checks run"
+        );
+        // a marker naming exactly this file is trusted, so the O(n) pass is skipped
+        let key = marker_key(&std::fs::metadata(&path).unwrap());
+        std::fs::write(marker_path(Path::new(&path)), &key).unwrap();
+        assert!(Index::open(&path).is_ok());
+        // the O(1) checks still run: a truncated section table is refused despite the marker
+        let mut b = std::fs::read(&path).unwrap();
+        let at = SECTION_TABLE + 8;
+        b[at..at + 8].copy_from_slice(&16u64.to_le_bytes());
+        std::fs::write(&path, &b).unwrap();
+        let key = marker_key(&std::fs::metadata(&path).unwrap());
+        std::fs::write(marker_path(Path::new(&path)), &key).unwrap();
+        assert!(Index::open(&path).is_err());
+        remove_with_marker(&path);
+    }
+
+    #[test]
+    fn an_index_changed_after_its_validation_is_checked_again() {
+        let path = tmp("marker-stale");
+        build(50, &path);
+        Index::open(&path).unwrap();
+        corrupt_in_place(&path);
+        assert!(Index::open(&path).is_err(), "a stale marker is ignored");
+        remove_with_marker(&path);
+    }
+
+    #[test]
+    fn a_rewrite_that_restores_the_mtime_is_still_checked_again() {
+        let path = tmp("marker-ctime");
+        build(50, &path);
+        Index::open(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        corrupt_in_place(&path);
+        // same inode, length and mtime: only the change time (which no call can set) differs
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(Index::open(&path).is_err());
+        remove_with_marker(&path);
+    }
+
+    #[test]
+    fn a_marker_that_names_another_file_or_is_garbage_is_ignored() {
+        let (good, bad) = (tmp("marker-good"), tmp("marker-bad"));
+        build(50, &good);
+        Index::open(&good).unwrap();
+        build(50, &bad);
+        corrupt_in_place(&bad);
+        let (good_marker, bad_marker) =
+            (marker_path(Path::new(&good)), marker_path(Path::new(&bad)));
+        std::fs::copy(&good_marker, &bad_marker).unwrap();
+        assert!(Index::open(&bad).is_err(), "another file's marker");
+        std::fs::write(&bad_marker, "garbage").unwrap();
+        assert!(Index::open(&bad).is_err(), "a garbage marker");
+        // an index copied with its marker is a new inode, so it is checked again
+        let copy = tmp("marker-copy");
+        std::fs::copy(&bad, &copy).unwrap();
+        let key = marker_key(&std::fs::metadata(&bad).unwrap());
+        std::fs::write(marker_path(Path::new(&copy)), &key).unwrap();
+        assert!(Index::open(&copy).is_err(), "a copied marker");
+        for p in [&good, &bad, &copy] {
+            remove_with_marker(p);
+        }
+    }
+
+    #[test]
+    fn result_lines_round_trip_and_their_table_is_checked() {
+        let path = tmp("shown");
+        let mut b = Builder::new();
+        for i in 0..3u64 {
+            b.add(&Prepared {
+                rec: DocRec {
+                    title: format!("w{i}"),
+                    name: "n".into(),
+                    ..Default::default()
+                },
+                full_terms: vec![],
+                shown: crate::item::Shown {
+                    subtitle: format!("sub é {i}"),
+                    pron: if i == 1 {
+                        String::new()
+                    } else {
+                        format!("p{i}")
+                    },
+                    hash: u64::MAX - i,
+                },
+            });
+        }
+        b.finish(&path).unwrap();
+        let ix = Index::open(&path).unwrap();
+        for i in 0..3u32 {
+            let s = ix.shown(i);
+            let i64 = u64::from(i);
+            assert_eq!(s.subtitle, format!("sub é {i}"));
+            assert_eq!(
+                s.pron,
+                if i == 1 {
+                    String::new()
+                } else {
+                    format!("p{i}")
+                }
+            );
+            assert_eq!(
+                s.hash,
+                crate::item::seal(u64::MAX - i64, s.subtitle, s.pron)
+            );
+        }
+        drop(ix);
+        remove_with_marker(&path);
+        // offsets that do not rise by a whole record are refused
+        assert!(open_patched("shownoff", |b| {
+            let at = sec(b, 5).0 + 2 * 8;
+            let one = b[at - 8..at].to_vec();
+            b[at..at + 8].copy_from_slice(&one);
+        })
+        .is_err());
+        // a table that does not end at the end of the records is refused
+        assert!(open_patched("shownend", |b| {
+            let at = SECTION_TABLE + 6 * 16 + 8;
+            let len = u64::from_le_bytes(le_bytes(b, at));
+            b[at..at + 8].copy_from_slice(&(len - 1).to_le_bytes());
+        })
+        .is_err());
     }
 
     fn sec(bytes: &[u8], i: usize) -> (usize, usize) {
@@ -731,7 +1012,7 @@ mod tests {
             Some(big),
             "packs past 4 GiB"
         );
-        let _ = std::fs::remove_file(&path);
+        remove_with_marker(&path);
     }
 
     #[test]
@@ -757,6 +1038,6 @@ mod tests {
             std::hint::black_box(&ix);
         }
         eprintln!("open: {:?} per call", t.elapsed() / 100);
-        let _ = std::fs::remove_file(&path);
+        remove_with_marker(&path);
     }
 }

@@ -1,5 +1,6 @@
 //! Writing a dictionary's data: the compressed definition pack and its search index.
 use crate::store::{lock_exclusive, sibling, temp_path, DataDir};
+use crate::text::content_hash;
 use crate::{index, item, ui};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -347,6 +348,8 @@ fn build_and_publish<T>(
     builder.set_pack_len(offset);
     builder.finish(&publish.index_new)?;
     let registered = register(&|| publish.run(&PUBLISH))?;
+    // validate once now, so the first lookup finds the marker and skips the full checks
+    let _ = index::Index::open(&publish.index);
     prog.done();
     Ok((total, registered))
 }
@@ -369,30 +372,33 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     let mut pos = 0usize;
     while pos < buf.len() {
         // decode up to CHUNK members, remembering where each one sits
-        let mut chunk: Vec<(u64, u64, Doc)> = vec![];
+        let mut chunk: Vec<(u64, u64, u64, Doc)> = vec![];
         while pos < buf.len() && chunk.len() < CHUNK {
             let (raw, consumed) = gunzip_member(&buf[pos..]).with_context(|| {
                 format!("corrupt member at byte {pos} of {}", pack_path.display())
             })?;
+            // lookup hashes the bytes it reads from the pack, which may not be valid UTF-8
+            let hash = content_hash(&raw);
             let defn = String::from_utf8_lossy(&raw).into_owned();
             let word = title_of(&defn).unwrap_or_default();
             let name = namer.next(&word);
-            chunk.push((pos as u64, consumed as u64, Doc { word, name, defn }));
+            chunk.push((pos as u64, consumed as u64, hash, Doc { word, name, defn }));
             pos += consumed;
         }
         let built: Vec<item::Prepared> = chunk
             .par_iter()
-            .map(|(off, len, d)| {
+            .map(|(off, len, hash, d)| {
                 let mut p = item::prepare(&sel, &d.word, &d.name, &d.defn);
                 p.rec.off = *off;
                 p.rec.len = *len;
+                p.shown.hash = *hash;
                 p
             })
             .collect();
         for p in &built {
             builder.add(p);
         }
-        let last_word = chunk.last().map_or("", |c| c.2.word.as_str());
+        let last_word = chunk.last().map_or("", |c| c.3.word.as_str());
         prog.update(pos, buf.len(), last_word);
     }
     let n = builder.len();
@@ -405,6 +411,8 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     }
     builder.set_pack_len(u64::try_from(buf.len())?);
     builder.finish(data.index(id))?;
+    // validate once now, so the first lookup finds the marker and skips the full checks
+    let _ = index::Index::open(data.index(id));
     prog.done();
     Ok(n)
 }
@@ -751,5 +759,85 @@ mod tests {
     #[test]
     fn gunzip_rejects_garbage() {
         assert!(gunzip_member(b"not gzip at all").is_err());
+    }
+
+    /// Every entry's precomputed result line and hashes, in doc order.
+    fn shown_lines(data: &DataDir, id: &str) -> Vec<item::Shown> {
+        let ix = index::Index::open(data.index(id)).unwrap();
+        (0..ix.n as u32)
+            .map(|i| {
+                let s = ix.shown(i);
+                item::Shown {
+                    subtitle: s.subtitle.into(),
+                    pron: s.pron.into(),
+                    hash: s.hash,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn import_and_reindex_record_the_same_result_lines_and_hashes() {
+        let data = tmp_data("shown");
+        let big = format!(
+            r#"<d:entry d:title="big"><span d:def="1">early</span>{}<span d:prn="IPA">late</span></d:entry>"#,
+            "é".repeat(20_000)
+        );
+        let words = vec![
+            (
+                "word".to_string(),
+                vec![r#"<d:entry d:title="word"><span d:prn="IPA">wɜrd</span><span d:def="1">a unit</span></d:entry>"#.to_string()],
+            ),
+            ("big".to_string(), vec![big.clone()]),
+        ];
+        pack_and_index(&data, "d", words).unwrap();
+        let imported = shown_lines(&data, "d");
+        let sel = item::Sel::new().unwrap();
+        assert_eq!(
+            (imported[1].subtitle.clone(), imported[1].pron.clone()),
+            item::display(&sel, &big),
+            "a definition past the display cut is read the way lookup reads it"
+        );
+        assert_eq!(imported[0].pron, "wɜrd");
+        let pack = std::fs::read(data.pack("d")).unwrap();
+        let ix = index::Index::open(data.index("d")).unwrap();
+        for (i, s) in imported.iter().enumerate() {
+            let d = ix.doc(i as u32);
+            let member = &pack[d.off as usize..(d.off + d.len) as usize];
+            let (html, _) = gunzip_member(member).unwrap();
+            assert_eq!(
+                s.hash,
+                item::seal(content_hash(&html), &s.subtitle, &s.pron)
+            );
+        }
+        drop(ix);
+        std::fs::remove_file(data.index("d")).unwrap();
+        reindex_from_pack(&data, "d").unwrap();
+        assert_eq!(shown_lines(&data, "d"), imported);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_index_of_the_previous_format_is_rebuilt_not_refused() {
+        let data = tmp_data("oldformat");
+        pack_and_index(&data, "d", colliding_words()).unwrap();
+        let mut bytes = std::fs::read(data.index("d")).unwrap();
+        bytes[..8].copy_from_slice(b"BDIDX003");
+        std::fs::write(data.index("d"), &bytes).unwrap();
+        assert!(
+            !index_ok(&data, "d"),
+            "an index without result lines is not used"
+        );
+        assert!(
+            !needs_reimport(&data, "d"),
+            "lookup's repair can rebuild it"
+        );
+        assert_eq!(reindex_from_pack(&data, "d").unwrap(), 12);
+        assert!(index_ok(&data, "d"));
+        assert!(
+            index::marker_path(&data.index("d")).exists(),
+            "and vouched for at once"
+        );
+        std::fs::remove_dir_all(data.path()).unwrap();
     }
 }

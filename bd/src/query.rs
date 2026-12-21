@@ -88,15 +88,21 @@ fn typo_distance(ix: &Index, doc: u32, qt: &[String]) -> usize {
 /// Edits (at most `k`) between query word `q` and term `w`; with `prefix`, also against any
 /// beginning of `w` of about the query's length (the user is still typing).
 fn edit_cost<T: PartialEq + Copy>(q: &[T], w: &[T], k: usize, prefix: bool) -> Option<usize> {
-    let full = lev_le(q, w, k);
-    let pre = prefix
-        .then(|| {
-            (q.len().saturating_sub(k)..=(q.len() + k).min(w.len()))
-                .filter_map(|n| lev_le(q, &w[..n], k))
-                .min()
-        })
-        .flatten();
-    full.into_iter().chain(pre).min()
+    if !prefix {
+        return lev_le(q, w, k);
+    }
+    // too long a query, or a term shorter than the query by more than `k`, is never within budget
+    if q.len() > 64 || w.len() + k < q.len() {
+        return None;
+    }
+    // one table over the longest beginning needed: its last row holds the distance from `q` to
+    // every beginning of up to `width` units, the whole of `w` included when it is that short
+    let width = w.len().min(q.len() + k).min(64);
+    let row = lev_row(q, &w[..width], k)?;
+    (q.len().saturating_sub(k)..=width)
+        .map(|n| usize::from(row[n]))
+        .filter(|&d| d <= k)
+        .min()
 }
 
 /// Record a candidate; untitled entries (front matter) are never results.
@@ -223,31 +229,40 @@ fn lev_le<T: PartialEq + Copy>(a: &[T], b: &[T], k: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > k || a.len() > 64 || b.len() > 64 {
         return None;
     }
-    let mut prev2 = [0usize; 65];
-    let mut prev = [0usize; 65];
-    let mut cur = [0usize; 65];
-    for (j, p) in prev.iter_mut().enumerate().take(b.len() + 1) {
-        *p = j;
+    let d = usize::from(lev_row(a, b, k)?[b.len()]);
+    (d <= k).then_some(d)
+}
+
+/// The last row of the edit table of `a` against `b` (both at most 64 units): cell `n` is the
+/// distance from `a` to `b[..n]`. `None` once a whole row exceeds `k`, as every later cell does.
+fn lev_row<T: PartialEq + Copy>(a: &[T], b: &[T], k: usize) -> Option<[u8; 65]> {
+    // three rows (two back, previous, current) rotated by index, never copied; cells hold at most 65
+    let mut rows = [[0u8; 65]; 3];
+    let (mut back2, mut prev, mut cur) = (0, 1, 2);
+    for (j, p) in rows[prev].iter_mut().enumerate().take(b.len() + 1) {
+        *p = j as u8;
     }
     for i in 1..=a.len() {
-        cur[0] = i;
-        let mut rowmin = i;
+        rows[cur][0] = i as u8;
+        let mut rowmin = i as u8;
         for j in 1..=b.len() {
-            let cost = (a[i - 1] != b[j - 1]) as usize;
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            let cost = (a[i - 1] != b[j - 1]) as u8;
+            let mut v = (rows[prev][j] + 1)
+                .min(rows[cur][j - 1] + 1)
+                .min(rows[prev][j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                cur[j] = cur[j].min(prev2[j - 2] + 1);
+                v = v.min(rows[back2][j - 2] + 1);
             }
-            rowmin = rowmin.min(cur[j]);
+            rows[cur][j] = v;
+            rowmin = rowmin.min(v);
         }
         // a swap only ever matches the cost of the cell before it, so this cut-off stays exact
-        if rowmin > k {
+        if usize::from(rowmin) > k {
             return None;
         }
-        std::mem::swap(&mut prev2, &mut prev);
-        std::mem::swap(&mut prev, &mut cur);
+        (back2, prev, cur) = (prev, cur, back2);
     }
-    (prev[b.len()] <= k).then_some(prev[b.len()])
+    Some(rows[prev])
 }
 
 fn typos_allowed(tok: &str) -> usize {
@@ -541,6 +556,7 @@ mod tests {
                     len: 10,
                 },
                 full_terms: ft,
+                shown: Default::default(),
             });
         }
         let path = format!("{}/index.bin", dir.path);
@@ -984,5 +1000,90 @@ mod tests {
         ]);
         assert_eq!(titles(&ix, "beleive")[0], "believe");
         assert_eq!(titles(&ix, "recieve")[0], "receive");
+    }
+
+    /// The edit distance as first written: a fresh table per prefix length.
+    fn edit_cost_reference(q: &[char], w: &[char], k: usize, prefix: bool) -> Option<usize> {
+        fn lev(a: &[char], b: &[char], k: usize) -> Option<usize> {
+            if a.len().abs_diff(b.len()) > k || a.len() > 64 || b.len() > 64 {
+                return None;
+            }
+            let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+            for (i, row) in d.iter_mut().enumerate() {
+                row[0] = i;
+            }
+            for (j, cell) in d[0].iter_mut().enumerate() {
+                *cell = j;
+            }
+            for i in 1..=a.len() {
+                for j in 1..=b.len() {
+                    let cost = usize::from(a[i - 1] != b[j - 1]);
+                    let mut v = (d[i - 1][j] + 1)
+                        .min(d[i][j - 1] + 1)
+                        .min(d[i - 1][j - 1] + cost);
+                    if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        v = v.min(d[i - 2][j - 2] + 1);
+                    }
+                    d[i][j] = v;
+                }
+            }
+            (d[a.len()][b.len()] <= k).then_some(d[a.len()][b.len()])
+        }
+        let full = lev(q, w, k);
+        let pre = prefix
+            .then(|| {
+                (q.len().saturating_sub(k)..=(q.len() + k).min(w.len()))
+                    .filter_map(|n| lev(q, &w[..n], k))
+                    .min()
+            })
+            .flatten();
+        full.into_iter().chain(pre).min()
+    }
+
+    #[test]
+    fn edit_cost_matches_a_table_per_prefix_on_random_words() {
+        // xorshift, so the cases are the same every run
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let alphabet: Vec<char> = "abcdeé".chars().collect();
+        for case in 0..200_000 {
+            let long = case % 50 == 0;
+            let word = |next: &mut dyn FnMut(usize) -> usize, max: usize| -> Vec<char> {
+                let len = next(max + 1);
+                (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
+            };
+            let q = word(&mut next, if long { 70 } else { 9 });
+            let w = if next(3) == 0 {
+                // the query with an edit or two, or a continuation of it
+                let mut w = q.clone();
+                for _ in 0..next(3) {
+                    match next(3) {
+                        0 if !w.is_empty() => {
+                            let at = next(w.len());
+                            w.remove(at);
+                        }
+                        1 => w.insert(next(w.len() + 1), alphabet[next(alphabet.len())]),
+                        _ => w.push(alphabet[next(alphabet.len())]),
+                    }
+                }
+                w
+            } else {
+                word(&mut next, if long { 70 } else { 12 })
+            };
+            for k in 0..=2 {
+                for prefix in [false, true] {
+                    assert_eq!(
+                        edit_cost(&q, &w, k, prefix),
+                        edit_cost_reference(&q, &w, k, prefix),
+                        "{q:?} {w:?} k={k} prefix={prefix}"
+                    );
+                }
+            }
+        }
     }
 }

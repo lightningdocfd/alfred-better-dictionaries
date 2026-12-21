@@ -61,8 +61,7 @@ impl Sel {
     }
 }
 
-/// What the index stores per entry. The subtitle and pronunciation are *not*
-/// stored (they are derived from the definition for the few hits shown).
+/// What the index stores per entry to find it and its definition.
 #[derive(Clone, Debug, Default)]
 pub struct DocRec {
     pub title: String,
@@ -74,12 +73,34 @@ pub struct DocRec {
     pub len: u64,
 }
 
+/// An entry's result line and pronunciation as [`display`] derives them, computed at index time
+/// so a lookup need not parse the definition; `hash` (`text::content_hash` of the definition's
+/// bytes in the pack) tells whether they belong to the definition a lookup reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub subtitle: String,
+    pub pron: String,
+    pub hash: u64,
+}
+
+/// The hash an index stores for a result line: `def_hash` (of the definition it was derived
+/// from) sealed with the line itself, so damage to either the pack or the stored line shows.
+pub fn seal(def_hash: u64, subtitle: &str, pron: &str) -> u64 {
+    // 0xFF never occurs in UTF-8, so it separates the two strings unambiguously
+    let mut line = Vec::with_capacity(subtitle.len() + 1 + pron.len());
+    line.extend_from_slice(subtitle.as_bytes());
+    line.push(0xFF);
+    line.extend_from_slice(pron.as_bytes());
+    def_hash ^ text::content_hash(&line).rotate_left(1)
+}
+
 /// A document ready to be added to the index builder.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Prepared {
     pub rec: DocRec,
     /// unique, sorted search terms of the (truncated) full text
     pub full_terms: Vec<String>,
+    pub shown: Shown,
 }
 
 /// Every inflected form of the entry: each `.inf` inside its `.infg` groups (the dictionary puts
@@ -100,9 +121,15 @@ fn inflections(sel: &Sel, doc: &Html) -> String {
         .unwrap_or_default()
 }
 
-/// The index record and search terms of one definition.
+/// The index record, search terms and result line of one definition.
 pub fn prepare(sel: &Sel, word: &str, name: &str, definition: &str) -> Prepared {
     let doc = Html::parse_fragment(definition);
+    // the result line parses at most a prefix; when that is the whole definition, reuse the tree
+    let (subtitle, pron) = if definition.len() <= DISPLAY_PARSE_MAX_BYTES {
+        display_of(sel, &doc)
+    } else {
+        display(sel, definition)
+    };
     let fulltext = trunc(&text_of(doc.root_element().text()), FULLTEXT_MAX_CHARS);
     let forms = inflections(sel, &doc);
     let mut full_terms: Vec<String> = text::tokens(&fulltext)
@@ -120,13 +147,22 @@ pub fn prepare(sel: &Sel, word: &str, name: &str, definition: &str) -> Prepared 
             len: 0,
         },
         full_terms,
+        shown: Shown {
+            subtitle,
+            pron,
+            hash: text::content_hash(definition.as_bytes()),
+        },
     }
 }
 
 /// The result line shown under the title, plus the IPA pronunciation (if any).
 pub fn display(sel: &Sel, definition: &str) -> (String, String) {
     let definition = text::prefix_bytes(definition, DISPLAY_PARSE_MAX_BYTES);
-    let doc = Html::parse_fragment(definition);
+    display_of(sel, &Html::parse_fragment(definition))
+}
+
+/// [`display`] of an already parsed definition (prefix).
+fn display_of(sel: &Sel, doc: &Html) -> (String, String) {
     let mut snippet = text_of(doc.root_element().text());
     if let Some(e) = doc.select(&sel.def).next() {
         snippet = text_of(e.text());
@@ -304,5 +340,23 @@ mod tests {
         // a definition beyond the cut is not parsed
         let (sub, _) = display(&sel, &format!(r#"{filler}<span d:def="1">late</span>"#));
         assert!(!sub.contains("late"));
+    }
+
+    #[test]
+    fn prepare_records_the_line_display_derives() {
+        let sel = Sel::new().unwrap();
+        let filler = "é".repeat(DISPLAY_PARSE_MAX_BYTES);
+        for defn in [
+            RUN.to_string(),
+            r#"<d:entry d:title="x">plain</d:entry>"#.to_string(),
+            // past the cut: the line comes from the prefix only, as at lookup
+            format!(
+                r#"<d:entry d:title="x"><span d:def="1">early</span>{filler}<span d:prn="IPA">late</span></d:entry>"#
+            ),
+        ] {
+            let p = prepare(&sel, "x", "n", &defn);
+            assert_eq!((p.shown.subtitle, p.shown.pron), display(&sel, &defn));
+            assert_eq!(p.shown.hash, text::content_hash(defn.as_bytes()));
+        }
     }
 }
