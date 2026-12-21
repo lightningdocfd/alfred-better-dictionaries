@@ -261,6 +261,8 @@ mod tests {
     use super::*;
 
     /// The run entry's inflection groups as the New Oxford American Dictionary writes them.
+    const GOLDEN: u64 = 0x5d54_01c0_9ebe_0bb4;
+
     const RUN: &str = r#"<d:entry d:title="run"><span class="hg"><span class="hw">run</span><span class="infg"><span class="gp tg_infg">(</span><span class="inf">runs</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span>, <span class="inf">running </span><span class="pr"> | <span d:prn="IPA" class="ph t_IPA">ˈrənɪŋ</span> |</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span><span class="sy">past</span>; <span class="inf">ran </span><span class="pr"> | <span d:prn="IPA" class="ph t_IPA">ræn</span> |</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span><span class="sy">past participle</span>; <span class="inf">run </span></span></span><span class="se2">move fast</span></d:entry>"#;
 
     #[test]
@@ -340,6 +342,34 @@ mod tests {
         // a definition beyond the cut is not parsed
         let (sub, _) = display(&sel, &format!(r#"{filler}<span d:def="1">late</span>"#));
         assert!(!sub.contains("late"));
+    }
+
+    /// Result-line fixtures: entities, a long definition, an empty one, a pronunciation.
+    fn display_fixtures() -> Vec<String> {
+        vec![
+            r#"<d:entry d:title="a"><span d:def="1">fish &amp; chips &lt;3 &#233;t&#233;</span></d:entry>"#.to_string(),
+            format!(r#"<d:entry d:title="b"><span d:def="1">{}</span></d:entry>"#, "long ".repeat(200)),
+            String::new(),
+            r#"<d:entry d:title="c"><span class="infg">(pl. cs) </span><span d:prn="IPA solitary">siː, sɪ</span><span d:def="1">a letter</span></d:entry>"#.to_string(),
+            RUN.to_string(),
+        ]
+    }
+
+    #[test]
+    fn display_output_is_pinned() {
+        let sel = Sel::new().unwrap();
+        let shown = display_fixtures()
+            .iter()
+            .map(|d| display(&sel, d))
+            .collect::<Vec<_>>();
+        let hash = text::content_hash(format!("{shown:?}").as_bytes());
+        // Stored result lines are trusted while their seal matches, and the seal does not cover
+        // this logic: changing the selectors, limits or output means `index::MAGIC` must be
+        // bumped in the same change, then this golden value updated.
+        assert_eq!(
+            hash, GOLDEN,
+            "item::display output changed: bump index::MAGIC together with this golden value ({hash:#x}); {shown:?}"
+        );
     }
 
     #[test]

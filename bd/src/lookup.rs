@@ -219,16 +219,32 @@ fn search_all(
         })
     };
     // rows wait mostly on the file system, so they are built side by side (in order of `all`)
-    let pool = (all.len() > 1).then(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(all.len().min(LIMIT))
-            .build()
-    });
-    let items: Vec<Value> = match pool {
-        Some(Ok(pool)) => pool.install(|| all.par_iter().map(render).collect()),
-        _ => all.iter().map(render).collect(),
-    };
+    let items = map_rows(&all, render, row_pool(all.len()).as_ref());
     Ok((json!({ "items": items }), damaged))
+}
+
+/// A pool with a thread per row (at most `LIMIT`), or none for fewer than two rows or if the
+/// threads cannot start.
+fn row_pool(rows: usize) -> Option<rayon::ThreadPool> {
+    if rows < 2 {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(rows.min(LIMIT))
+        .build()
+        .ok()
+}
+
+/// `f` over `items` in order: on `pool` when there is one, else one after another.
+fn map_rows<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync + Send,
+    pool: Option<&rayon::ThreadPool>,
+) -> Vec<R> {
+    match pool {
+        Some(pool) => pool.install(|| items.par_iter().map(&f).collect()),
+        None => items.iter().map(f).collect(),
+    }
 }
 
 /// The preview pane is (re)launched at most this often; a pane the user quits comes back on the
@@ -241,19 +257,29 @@ fn pane_due(data: &DataDir) -> bool {
 }
 
 fn open_extra_pane(data: &DataDir, wf_dir: &Path) {
+    open_pane_with(data, wf_dir, &launch_pane);
+}
+
+/// Launch the pane app, unless one was launched within the window; the marker is written only
+/// when `launch` succeeded.
+fn open_pane_with(data: &DataDir, wf_dir: &Path, launch: &dyn Fn(&Path) -> std::io::Result<()>) {
     if !pane_due(data) {
         return;
     }
-    let spawned = Command::new("open")
+    if launch(&wf_dir.join("AlfredExtraPane.app")).is_ok() {
+        let _ = std::fs::write(data.file("pane.opened"), "");
+    }
+}
+
+fn launch_pane(app: &Path) -> std::io::Result<()> {
+    Command::new("open")
         .arg("-g")
-        .arg(wf_dir.join("AlfredExtraPane.app"))
+        .arg(app)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    if spawned.is_ok() {
-        let _ = std::fs::write(data.file("pane.opened"), "");
-    }
+        .spawn()
+        .map(|_| ())
 }
 
 /// What a job does when lookup asks for it; replaced in tests so no process starts.
@@ -1128,6 +1154,76 @@ mod tests {
             "a quit pane comes back once the window has passed"
         );
         std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn the_pane_launcher_is_skipped_inside_the_window_and_a_failed_launch_leaves_no_marker() {
+        let data = temp();
+        let wf = data.file("wf");
+        let calls = RefCell::new(vec![]);
+        let fails = |app: &Path| {
+            calls.borrow_mut().push(app.to_path_buf());
+            Err(std::io::Error::other("no such app"))
+        };
+        open_pane_with(&data, &wf, &fails);
+        assert_eq!(calls.borrow().len(), 1, "launched when due");
+        assert!(
+            !data.file("pane.opened").exists(),
+            "a failed launch is retried"
+        );
+        let works = |app: &Path| {
+            calls.borrow_mut().push(app.to_path_buf());
+            Ok(())
+        };
+        open_pane_with(&data, &wf, &works);
+        assert_eq!(calls.borrow()[1], wf.join("AlfredExtraPane.app"));
+        assert!(data.file("pane.opened").exists(), "marker after a launch");
+        open_pane_with(&data, &wf, &works);
+        assert_eq!(
+            calls.borrow().len(),
+            2,
+            "not launched again inside the window"
+        );
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_index_of_the_previous_format_starts_the_upgrade_job() {
+        let data = data_with_good_dict();
+        let mut bytes = std::fs::read(data.index("good")).unwrap();
+        bytes[..8].copy_from_slice(b"BDIDX003");
+        std::fs::write(data.index("good"), &bytes).unwrap();
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job, b: Banners| started.borrow_mut().push((job, b));
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert_eq!(*started.borrow(), [(Job::Migrate, Banners::Show)]);
+        assert!(titles(&v)[0].starts_with("Upgrading"), "{:?}", titles(&v));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn rows_run_on_the_pool_or_in_sequence_and_keep_their_order() {
+        let items: Vec<u32> = (0..9).collect();
+        let here = std::thread::current().id();
+        // later items finish first, so only the collect keeps the order
+        let work = |n: &u32| {
+            std::thread::sleep(Duration::from_millis(u64::from(9 - n) * 3));
+            (*n, std::thread::current().id())
+        };
+        let pool = row_pool(items.len());
+        let pooled = map_rows(&items, work, pool.as_ref());
+        assert!(pooled.iter().all(|(_, t)| *t != here), "ran on the pool");
+        let sequential = map_rows(&items, work, None);
+        assert!(
+            sequential.iter().all(|(_, t)| *t == here),
+            "ran in sequence"
+        );
+        for rows in [pooled, sequential] {
+            let order: Vec<u32> = rows.iter().map(|(n, _)| *n).collect();
+            assert_eq!(order, items);
+        }
+        assert!(row_pool(0).is_none() && row_pool(1).is_none());
+        assert!(row_pool(2).is_some());
     }
 
     #[test]
