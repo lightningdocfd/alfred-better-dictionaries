@@ -24,7 +24,7 @@ pub const MAX_DEFINITION_BYTES: u64 = 64 << 20;
 
 /// Definitions are compressed together up to this many bytes, so the markup they share is
 /// stored once per block rather than once per definition; a lookup inflates one block per row.
-const BLOCK_BYTES: usize = 64 << 10;
+const BLOCK_BYTES: usize = 32 << 10;
 
 /// Start of a version 2 pack.
 const PACK_MAGIC: &[u8; 8] = b"BDPACK02";
