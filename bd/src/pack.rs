@@ -291,8 +291,23 @@ fn build_and_publish<T>(
     };
     let _cleanup = RemoveOnDrop(vec![publish.pack_tmp.clone(), publish.index_new.clone()]);
 
+    let entries = || words.iter().filter(|(w, _)| !w.is_empty());
+    let total: usize = entries().map(|(_, defs)| defs.len()).sum();
+    // an empty build would replace the dictionary (or the old data it is built from) with nothing
+    if total == 0 {
+        bail!("{id} has no definitions; nothing was published");
+    }
+
+    if entries()
+        .flat_map(|(_, defs)| defs)
+        .any(|d| d.len() as u64 > MAX_DEFINITION_BYTES)
+    {
+        bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
+    }
+
+    // each definition is moved out as its batch is taken, so it is freed once that batch is packed
     let mut namer = Namer::default();
-    let docs: Vec<Doc> = words
+    let mut docs = words
         .into_iter()
         .filter(|(w, _)| !w.is_empty())
         .flat_map(|(word, defs)| defs.into_iter().map(move |defn| (word.clone(), defn)))
@@ -300,20 +315,7 @@ fn build_and_publish<T>(
             name: namer.next(&word),
             word,
             defn,
-        })
-        .collect();
-    let total = docs.len();
-    // an empty build would replace the dictionary (or the old data it is built from) with nothing
-    if total == 0 {
-        bail!("{id} has no definitions; nothing was published");
-    }
-
-    if docs
-        .iter()
-        .any(|d| d.defn.len() as u64 > MAX_DEFINITION_BYTES)
-    {
-        bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
-    }
+        });
 
     let mut prog = ui::Progress::new(data, "Packing definitions & building index");
     let sel = item::Sel::new()?;
@@ -321,7 +323,11 @@ fn build_and_publish<T>(
     let mut pack = std::io::BufWriter::new(std::fs::File::create(&publish.pack_tmp)?);
     let mut offset: u64 = 0;
     let mut done = 0;
-    for group in docs.chunks(CHUNK) {
+    loop {
+        let group: Vec<Doc> = docs.by_ref().take(CHUNK).collect();
+        if group.is_empty() {
+            break;
+        }
         let built: Vec<(Vec<u8>, item::Prepared)> = group
             .par_iter()
             .map(|d| {
@@ -419,6 +425,8 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     fn tmp_data(tag: &str) -> DataDir {
         let d = std::env::temp_dir().join(format!("bd-{tag}-{}", uuid::Uuid::new_v4()));
@@ -649,6 +657,72 @@ mod tests {
         assert!(err.to_string().contains("definition is larger"));
         assert_eq!(std::fs::read(data.pack(id)).unwrap(), before);
         assert_pack_matches_index(&data, id);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    /// Allocations of exactly `MARKED` bytes now alive: only the definitions of the test below
+    /// are that size, so other tests running beside it do not count.
+    static MARKED_LIVE: AtomicUsize = AtomicUsize::new(0);
+    const MARKED: usize = 70_001;
+
+    struct CountMarked;
+
+    fn count(size: usize, add: bool) {
+        if size == MARKED {
+            if add {
+                MARKED_LIVE.fetch_add(1, SeqCst);
+            } else {
+                MARKED_LIVE.fetch_sub(1, SeqCst);
+            }
+        }
+    }
+
+    // SAFETY: every call is passed on unchanged to the system allocator.
+    unsafe impl GlobalAlloc for CountMarked {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            count(l.size(), true);
+            // SAFETY: the caller upholds `alloc`'s contract.
+            unsafe { System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            count(l.size(), false);
+            // SAFETY: `p` came from `System` with this layout.
+            unsafe { System.dealloc(p, l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            count(l.size(), false);
+            count(new, true);
+            // SAFETY: `p` came from `System` with this layout.
+            unsafe { System.realloc(p, l, new) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountMarked = CountMarked;
+
+    #[test]
+    fn packed_definitions_are_freed_before_the_build_is_published() {
+        let data = tmp_data("freed");
+        let words: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|w| {
+                let mut d = String::with_capacity(MARKED);
+                d.push_str(&defn(w, 1));
+                (w.to_string(), vec![d])
+            })
+            .collect();
+        assert_eq!(MARKED_LIVE.load(SeqCst), 3, "the definitions are counted");
+        pack_import(&data, "dict", words, |publish| {
+            assert_eq!(
+                MARKED_LIVE.load(SeqCst),
+                0,
+                "packed definitions are still held"
+            );
+            publish()
+        })
+        .unwrap();
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

@@ -2,6 +2,8 @@
 //! Original format notes: https://gist.github.com/josephg/5e134adf70760ee7e49d
 use anyhow::{bail, Context, Result};
 use flate2::read::ZlibDecoder;
+use memmap2::Mmap;
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -105,7 +107,13 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
 /// Every definition (an `<d:entry ...>` XML string) in the file.
 pub fn definitions(path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let reading = || format!("reading {}", path.display());
+    let file = File::open(path).with_context(reading)?;
+    // Mapped, not read, so the file is not held in memory beside the definitions parsed from it.
+    // SAFETY: bd never writes a Body.data, and the map is dropped before this returns. Should
+    // another program truncate the file meanwhile, the process is stopped by SIGBUS while parsing,
+    // before anything is published, so a working import is left as it was.
+    let data = unsafe { Mmap::map(&file) }.with_context(reading)?;
     parse(&data, MAX_SECTION_BYTES)
 }
 
@@ -219,6 +227,21 @@ mod tests {
         d.truncate(d.len() - 3);
         let err = parse(&d, MAX_SECTION_BYTES).unwrap_err().to_string();
         assert!(err.contains("past end of file"), "{err}");
+    }
+
+    #[test]
+    fn a_mapped_file_is_read_and_an_empty_or_missing_one_errors() {
+        let dir = std::env::temp_dir().join(format!("bd-map-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Body.data");
+        assert!(definitions(&path).is_err(), "missing");
+        std::fs::write(&path, b"").unwrap();
+        let err = format!("{:#}", definitions(&path).unwrap_err());
+        assert!(err.contains("truncated"), "{err}");
+        let e = entry(1);
+        std::fs::write(&path, body_data(&[section(&e, e.len() as i32)], true)).unwrap();
+        assert_eq!(definitions(&path).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
