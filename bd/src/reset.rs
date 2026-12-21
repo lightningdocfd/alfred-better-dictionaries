@@ -154,15 +154,19 @@ fn has_required_graph(root: &Dictionary) -> Option<bool> {
     };
     let lookup = graph::LOOKUP_INPUT;
     let opener = graph::LOOKUP_OPENER;
-    let reset = "B1C33335-D970-4488-8953-913D6C7E3D6F";
-    let action = "402C89C1-C3F3-4786-9683-19ACD884E06E";
+    let reset = graph::RESET_KEYWORD;
+    let action = graph::RESET_ACTION;
+    // a script filter with a confirmation row; a plain keyword in a backup no upgrade has patched
+    let reset_config = object(reset, "alfred.workflow.input.scriptfilter")
+        .filter(|config| runnable(config))
+        .or_else(|| object(reset, "alfred.workflow.input.keyword"))?;
     let lookup_config = object(lookup, "alfred.workflow.input.scriptfilter")?;
     object(opener, "alfred.workflow.action.openfile")?;
     Some(
         nonempty(lookup_config, "keyword")
             && runnable(lookup_config)
             && wired(lookup, opener)?
-            && nonempty(object(reset, "alfred.workflow.input.keyword")?, "keyword")
+            && nonempty(reset_config, "keyword")
             && runnable(object(action, "alfred.workflow.action.script")?)
             && wired(reset, action)?,
     )

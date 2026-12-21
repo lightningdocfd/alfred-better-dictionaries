@@ -1,42 +1,15 @@
-//! Progress reporting: macOS notifications (osascript, works everywhere,
-//! no helper app) plus a status file and a log the user can read.
+//! Progress reporting: a status file (shown by lookup's waiting rows) and a log the user can
+//! read. Nothing pops up from here; an action's result goes to Alfred's Post Notification object.
 use crate::store::DataDir;
 use std::io::Write;
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
-/// True if a `BD_QUIET` value asks for no banners (set and not empty or "0").
-fn quiet_value(v: Option<&str>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Record `title: message` in the status file and, unless `BD_QUIET` is set, show a notification.
+/// Record `title: message` in the status file.
 pub fn notify(data: &DataDir, title: &str, message: &str) {
     let _ = std::fs::write(data.file("progress.txt"), format!("{title}: {message}\n"));
-    if cfg!(test) || quiet_value(std::env::var("BD_QUIET").ok().as_deref()) {
-        return;
-    }
-    let clean = |s: &str| {
-        s.replace(['"', '\\'], "'")
-            .chars()
-            .take(120)
-            .collect::<String>()
-    };
-    let _ = Command::new("osascript")
-        .args([
-            "-e",
-            &format!(
-                "display notification \"{}\" with title \"BetterDict\" subtitle \"{}\"",
-                clean(message),
-                clean(title)
-            ),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
 }
 
-/// Reports a long job as notifications at each tenth of progress, with an ETA.
+/// Records a long job's status at each tenth of progress, with an ETA.
 #[derive(Debug)]
 pub struct Progress {
     data: DataDir,
@@ -96,19 +69,5 @@ pub fn log_line(data: &DataDir, line: &str) {
         .open(data.file("import.log"))
     {
         let _ = writeln!(f, "{line}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::quiet_value;
-
-    #[test]
-    fn quiet_env_values() {
-        assert!(!quiet_value(None));
-        assert!(!quiet_value(Some("")));
-        assert!(!quiet_value(Some("0")));
-        assert!(quiet_value(Some("1")));
-        assert!(quiet_value(Some("yes")));
     }
 }
