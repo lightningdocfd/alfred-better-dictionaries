@@ -1,16 +1,11 @@
-*.pyc
 *~
 *.log
 *.alfredworkflow
 *.orig
 *.bkp
-*.spec
-__pycache__
 alfred-dict-server
-dist
-build
-jq
 wfbuild
 AlfredExtraPane.app
 bd/target
 .DS_Store
+.idea

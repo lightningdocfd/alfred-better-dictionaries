@@ -17,12 +17,8 @@ env:
 
 jobs:
   lint:
-    name: Lint (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Lint (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       RUSTFLAGS: -D warnings
@@ -48,13 +44,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -66,7 +58,7 @@ jobs:
           workspaces: bd
       - name: Unit tests
         working-directory: bd
-        run: cargo test --release --locked
+        run: cargo test --locked
 
   deny:
     name: Dependency audit
@@ -92,20 +84,30 @@ jobs:
       - name: shellcheck *.sh
         run: shellcheck ./*.sh
 
+  # The only macOS job: lint and test the macOS-only code, then build and smoke-test.
   build:
     name: Build workflow (Apple silicon)
     needs: [lint, test, deny, shellcheck]
     runs-on: macos-latest
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: -D warnings
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
+      - name: Clippy
+        working-directory: bd
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit tests
+        working-directory: bd
+        run: cargo test --locked
       - name: Build
         run: ./build.sh
       - name: Smoke test the packaged workflow
@@ -127,6 +129,30 @@ jobs:
           # empty-data lookup prints valid Alfred JSON
           mkdir -p "$T/wfdata"
           alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" lookup "" | plutil -extract items.0 json -o - -
+          # import a made-up dictionary (which also adds its keyword to info.plist) and search it
+          export alfred_workflow_data="$T/fixture-data" BD_WORKFLOW_DIR="$T/wf" BD_QUIET=1
+          python3 .github/fixtures/make_dictionary.py "$T"
+          "$T/wf/bd" import "$T/MadeUp.dictionary"
+          plutil -lint "$T/wf/info.plist"
+          # no first-run setup of the runner's own dictionaries, and no preview pane
+          touch "$alfred_workflow_data/setup.done" "$alfred_workflow_data/pane.opened"
+          "$T/wf/bd" lookup glimmerwick > "$T/exact.json"
+          "$T/wf/bd" lookup snorbitted > "$T/inflected.json"
+          "$T/wf/bd" search com-example-betterdict-madeup plonkery > "$T/keyword.json"
+          python3 - "$T" <<'PY'
+          import json, pathlib, sys
+
+          def first(name, title, text):
+              row = json.loads(pathlib.Path(sys.argv[1], name).read_text())["items"][0]
+              assert row["title"] == title and text in row["subtitle"], row
+              assert title in pathlib.Path(row["arg"]).read_text(), row
+              return row
+
+          row = first("exact.json", "glimmerwick", "only shines on Tuesdays")
+          assert "[Made Up Dictionary]" in row["subtitle"], row
+          first("inflected.json", "snorbit", "fold a map")
+          first("keyword.json", "plonkery", "left-handed teaspoons")
+          PY
       - name: Read version
         id: version
         run: echo "version=$(plutil -extract version raw -o - info.plist)" >> "$GITHUB_OUTPUT"

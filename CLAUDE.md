@@ -11,16 +11,16 @@ The git repo is this directory (`alfred-better-dictionaries/`); its parent folde
 ## Commands
 
 ```bash
-cd bd && cargo test --release --locked          # all tests (what CI runs)
-cd bd && cargo test --release <name>            # single test, e.g. cargo test --release run_away
-cd bd && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings   # CI lint job
+cd bd && cargo test --locked                    # all tests, dev profile (what CI runs)
+cd bd && cargo test <name>                      # single test, e.g. cargo test run_away
+cd bd && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings   # CI lint
 cd bd && cargo deny --locked check              # advisories/licenses/sources (CI job; config in bd/deny.toml)
 shellcheck ./*.sh                               # CI shellcheck job
 ./build.sh                                      # release bd + "Better Dictionaries.arm64.alfredworkflow"
 ./upgrade.sh [workflow folder] [--no-migrate] [--keep-backup]   # patch the installed workflow in place
 ```
 
-CI (`.github/workflows/build.yml`, also `workflow_dispatch`): `lint` (fmt + clippy, warnings denied, on ubuntu and macOS so the macOS-only code is linted), `test` (ubuntu + macOS), `deny` (cargo-deny) and `shellcheck` run in parallel; `build` (macOS) needs all four, runs `build.sh`, smoke-tests the packaged workflow and uploads it. `release` runs only on pushes to the default branch, needs `build`, and publishes a GitHub release tagged with the `info.plist` version at the exact commit; it skips with a notice (never overwrites) if that release or tag already exists, so bump the version for every release. `lint` also checks that `bd/Cargo.toml` and `info.plist` carry the same version. Third-party actions are pinned to commit SHAs (Dependabot updates them weekly, as well as cargo deps). `build.sh` pins AlfredExtraPane to a release URL plus SHA-256 and builds with `--locked`. Quit Alfred Preferences before `upgrade.sh`.
+CI (`.github/workflows/build.yml`, also `workflow_dispatch`): `lint` (fmt + clippy, warnings denied), `test`, `deny` (cargo-deny) and `shellcheck` run in parallel on Linux; `build`, the only macOS job (runners are scarce), needs all four, runs clippy (so the macOS-only code is linted), the tests and `build.sh`, smoke-tests the packaged workflow and uploads it. The smoke test imports a made-up dictionary (`.github/fixtures/make_dictionary.py`, which writes a `.dictionary` bundle) into the unzipped workflow and searches it, so keep its words and the assertions in step. `release` runs only on pushes to the default branch, needs `build`, and publishes a GitHub release tagged with the `info.plist` version at the exact commit; it skips with a notice (never overwrites) if that release or tag already exists, so bump the version for every release. `lint` also checks that `bd/Cargo.toml` and `info.plist` carry the same version. Third-party actions are pinned to commit SHAs (Dependabot updates them weekly, as well as cargo deps). `build.sh` pins AlfredExtraPane to a release URL plus SHA-256 and builds with `--locked`. Quit Alfred Preferences before `upgrade.sh`.
 
 ## Architecture
 
