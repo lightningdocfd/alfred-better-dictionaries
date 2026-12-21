@@ -1,10 +1,12 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
-//! Layout (version 4; all integers little-endian):
+//! Layout (version 5; all integers little-endian):
 //!   header  : magic[8] | n_docs u32 | reserved u32 | pack_len u64 | 7 x (offset u64, len u64)
 //!             (`pack_len` is the byte length of the paired `defs.pack`; 0 = unknown)
 //!   section 0: doc offsets   u64 x (n+1)       into section 1
-//!   section 1: doc records   varint-prefixed strings + varints
+//!   section 1: doc records   title | forms | page name (varint-prefixed strings), then varints
+//!              off | len (the gzip block in `defs.pack`) | start | size (the definition in the
+//!              inflated block)
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
 //!   section 3: head terms    words of titles + inflected forms (every `.infg .inf`)
 //!   section 4: full terms    words of the definition text (common words dropped)
@@ -30,9 +32,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
-const MAGIC: &[u8; 8] = b"BDIDX004";
+const MAGIC: &[u8; 8] = b"BDIDX005";
 /// Bumped whenever `Index::open`'s full checks change, so older validation markers stop counting.
-const CHECKS: u32 = 1;
+const CHECKS: u32 = 2;
 /// Number of sections.
 const SECTIONS: usize = 7;
 /// Largest doc id a head posting (`doc << 1 | in_title`) can hold.
@@ -40,8 +42,8 @@ const MAX_DOCS: u32 = u32::MAX >> 1;
 /// Byte offset of the section table in the header.
 const SECTION_TABLE: usize = 8 + 4 + 4 + 8;
 const HEADER_LEN: usize = SECTION_TABLE + SECTIONS * 16;
-/// Smallest doc record: three length-prefixed strings and two varints, one byte each at least.
-const MIN_RECORD_LEN: u64 = 5;
+/// Smallest doc record: three length-prefixed strings and four varints, one byte each at least.
+const MIN_RECORD_LEN: u64 = 7;
 /// Smallest shown record: the hash and two length-prefixed strings.
 const MIN_SHOWN_LEN: u64 = 8 + 2;
 
@@ -150,6 +152,8 @@ impl Builder {
         }
         write_varint(&mut self.doc_blob, r.off);
         write_varint(&mut self.doc_blob, r.len);
+        write_varint(&mut self.doc_blob, r.start);
+        write_varint(&mut self.doc_blob, r.size);
         self.shown_offsets.push(self.shown_blob.len() as u64);
         let sealed = crate::item::seal(p.shown.hash, &p.shown.subtitle, &p.shown.pron);
         self.shown_blob.extend(sealed.to_le_bytes());
@@ -425,8 +429,12 @@ pub struct DocView<'a> {
     pub title: &'a str,
     pub forms: &'a str,
     pub name: &'a str,
+    /// the definition's block in `defs.pack`
     pub off: u64,
     pub len: u64,
+    /// the definition within the inflated block
+    pub start: u64,
+    pub size: u64,
 }
 
 /// An entry's precomputed result line (`item::Shown`), borrowed from the index.
@@ -585,12 +593,16 @@ impl Index {
         let name = read_str(blob, &mut pos);
         let off = read_varint(blob, &mut pos);
         let len = read_varint(blob, &mut pos);
+        let start = read_varint(blob, &mut pos);
+        let size = read_varint(blob, &mut pos);
         DocView {
             title,
             forms,
             name,
             off,
             len,
+            start,
+            size,
         }
     }
 
@@ -664,6 +676,7 @@ mod tests {
                     name: "n".into(),
                     off: i as u64,
                     len: 1,
+                    ..Default::default()
                 },
                 full_terms: vec![format!("def{i}")],
                 shown: Default::default(),

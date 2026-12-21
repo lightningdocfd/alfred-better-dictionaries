@@ -492,7 +492,7 @@ mod tests {
     use crate::cache::page_path;
     use crate::index::Builder;
     use crate::item::{DocRec, Prepared};
-    use crate::pack::{gzip, index_ok, pack_and_index};
+    use crate::pack::{index_ok, pack_and_index, single_definition_pack};
     use crate::store::register_dict;
     use std::cell::RefCell;
     use std::time::{Duration, SystemTime};
@@ -506,23 +506,21 @@ mod tests {
     /// given, else the pack holds bytes that are not a definition.
     fn one_doc(data: &DataDir, id: &str, pack: Option<&[u8]>) -> (Index, File) {
         std::fs::create_dir_all(data.dict_dir(id)).unwrap();
-        let mut len = 10;
-        match pack {
-            Some(html) => {
-                let gz = gzip(html).unwrap();
-                len = gz.len() as u64;
-                std::fs::write(data.pack(id), gz).unwrap();
-            }
-            None => std::fs::write(data.pack(id), [0u8; 10]).unwrap(),
-        }
+        let (bytes, off, len, start, size) = match pack {
+            Some(html) => single_definition_pack(html),
+            None => (vec![0u8; 10], 0, 10, 0, 0),
+        };
+        std::fs::write(data.pack(id), bytes).unwrap();
         let mut b = Builder::new();
         b.add(&Prepared {
             rec: DocRec {
                 title: "word".into(),
                 forms: String::new(),
                 name: "n0.html".into(),
-                off: 0,
+                off,
                 len,
+                start,
+                size,
             },
             full_terms: vec![],
             shown: Default::default(),

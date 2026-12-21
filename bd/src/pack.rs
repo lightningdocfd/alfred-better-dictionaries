@@ -1,15 +1,20 @@
 //! Writing a dictionary's data: the compressed definition pack and its search index.
+//!
+//! `defs.pack` (version 2) is `BDPACK02`, 8 reserved bytes (zero), then gzip members ("blocks").
+//! A block holds definitions in import order, each as `length u32 LE | bytes`, and is closed
+//! before it would pass [`BLOCK_BYTES`]; a larger definition gets a block of its own. So the pack
+//! alone still holds every definition and its boundaries. A pack written before version 2 is one
+//! gzip member per definition with no header; [`reindex_from_pack`] rewrites it as version 2.
 use crate::store::{lock_exclusive, sibling, temp_path, DataDir};
 use crate::text::content_hash;
 use crate::{index, item, ui};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 
 /// Definitions prepared and indexed per parallel batch.
 const CHUNK: usize = 2000;
@@ -17,18 +22,32 @@ const CHUNK: usize = 2000;
 /// Largest definition accepted when decompressing, a guard against corrupt or hostile packs.
 pub const MAX_DEFINITION_BYTES: u64 = 64 << 20;
 
-static TITLE_RE: LazyLock<Result<Regex, regex::Error>> =
-    LazyLock::new(|| Regex::new(r#"d:title="(.*?)""#));
+/// Definitions are compressed together up to this many bytes, so the markup they share is
+/// stored once per block rather than once per definition; a lookup inflates one block per row.
+const BLOCK_BYTES: usize = 64 << 10;
+
+/// Start of a version 2 pack.
+const PACK_MAGIC: &[u8; 8] = b"BDPACK02";
+/// The magic and 8 reserved bytes, written as zero and ignored when read.
+const PACK_HEADER_LEN: usize = 16;
+/// Start of a gzip member, and so of a pack written before version 2.
+const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
+/// The length prefix of a definition inside a block.
+const LEN_BYTES: usize = 4;
 
 /// The `d:title` of a definition's opening tag; an empty title counts as none, so migration
 /// and the pack builder accept exactly the same definitions.
 pub fn title_of(defn: &str) -> Option<String> {
-    TITLE_RE
-        .as_ref()
-        .ok()?
-        .captures(defn)
-        .map(|c| c[1].to_string())
-        .filter(|t| !t.is_empty())
+    const OPEN: &str = "d:title=\"";
+    let mut rest = defn;
+    loop {
+        rest = &rest[rest.find(OPEN)? + OPEN.len()..];
+        // a value does not run across lines: then this was not the attribute
+        let end = rest.find(['"', '\n'])?;
+        if rest[end..].starts_with('"') {
+            return (end > 0).then(|| rest[..end].to_string());
+        }
+    }
 }
 
 /// Definitions grouped by title, titles in first-seen order; definitions without a title are dropped.
@@ -61,14 +80,65 @@ pub fn gzip(data: &[u8]) -> Result<Vec<u8>> {
 pub fn gunzip_member(buf: &[u8]) -> Result<(Vec<u8>, usize)> {
     let mut dec = flate2::bufread::GzDecoder::new(buf);
     let mut out = Vec::new();
+    // the largest block holds one definition of the largest size and its length;
     // one byte over the cap tells "exactly at the limit" from "past it"
-    (&mut dec)
-        .take(MAX_DEFINITION_BYTES + 1)
-        .read_to_end(&mut out)?;
-    if out.len() as u64 > MAX_DEFINITION_BYTES {
+    let cap = MAX_DEFINITION_BYTES + LEN_BYTES as u64;
+    (&mut dec).take(cap + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > cap {
         bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
     }
     Ok((out, buf.len() - dec.into_inner().len()))
+}
+
+/// The definitions of an inflated block, each with its position in it. A block with none, or
+/// with a record that runs past its end, is damage.
+fn split_block(block: &[u8]) -> Result<Vec<(usize, &[u8])>> {
+    let mut out = vec![];
+    let mut at = 0;
+    while at < block.len() {
+        let len = block
+            .get(at..at + LEN_BYTES)
+            .context("a block ends inside a definition's length")?;
+        let len = usize::try_from(u32::from_le_bytes(len.try_into()?))?;
+        let start = at + LEN_BYTES;
+        let end = start
+            .checked_add(len)
+            .filter(|&e| e <= block.len())
+            .context("a definition runs past the end of its block")?;
+        out.push((start, &block[start..end]));
+        at = end;
+    }
+    if out.is_empty() {
+        bail!("a block holds no definitions");
+    }
+    Ok(out)
+}
+
+/// The definition of `size` bytes at `start` of the block stored as the `len` bytes at `off` of
+/// the open pack. The block's checksum is verified, and the length recorded before the
+/// definition must be `size`, so a position from another pack is refused.
+pub fn read_from_pack(pack: &File, off: u64, len: u64, start: u64, size: u64) -> Result<Vec<u8>> {
+    if off.saturating_add(len) > pack.metadata().context("defs.pack")?.len() {
+        bail!("definition lies outside defs.pack");
+    }
+    let mut buf = vec![0u8; usize::try_from(len)?];
+    pack.read_exact_at(&mut buf, off)
+        .context("reading defs.pack")?;
+    let (mut block, _) = gunzip_member(&buf)?;
+    let start = usize::try_from(start)?;
+    let end = start.checked_add(usize::try_from(size)?);
+    let prefix = start
+        .checked_sub(LEN_BYTES)
+        .and_then(|a| block.get(a..start));
+    let (Some(end), Some(prefix)) = (end.filter(|&e| e <= block.len()), prefix) else {
+        bail!("definition lies outside its block");
+    };
+    if u64::from(u32::from_le_bytes(prefix.try_into()?)) != size {
+        bail!("no definition of that size starts there");
+    }
+    block.truncate(end);
+    block.drain(..start);
+    Ok(block)
 }
 
 /// Longest hex stem a cache file name keeps verbatim; longer ones are cut and given a hash, so
@@ -111,6 +181,83 @@ struct Doc {
     word: String,
     name: String,
     defn: String,
+}
+
+/// A block still to be written: its bytes, and the entries in it waiting to learn where it lands.
+#[derive(Debug, Default)]
+struct Block {
+    bytes: Vec<u8>,
+    entries: Vec<item::Prepared>,
+}
+
+/// Groups definitions into blocks, compresses them, and adds each entry to the index once its
+/// block's place in the pack is known. Entries reach the index in the order they were pushed.
+#[derive(Debug)]
+struct PackWriter<W: Write> {
+    out: W,
+    /// bytes written to `out`
+    offset: u64,
+    open: Block,
+    full: Vec<Block>,
+}
+
+impl<W: Write> PackWriter<W> {
+    fn new(mut out: W) -> Result<Self> {
+        let mut header = [0u8; PACK_HEADER_LEN];
+        header[..PACK_MAGIC.len()].copy_from_slice(PACK_MAGIC);
+        out.write_all(&header)?;
+        Ok(PackWriter {
+            out,
+            offset: PACK_HEADER_LEN as u64,
+            open: Block::default(),
+            full: vec![],
+        })
+    }
+
+    /// Add one definition, closing the open block first if it would grow past the target.
+    fn push(&mut self, definition: &[u8], mut entry: item::Prepared) -> Result<()> {
+        let len = u32::try_from(definition.len()).context("definition too large")?;
+        if !self.open.bytes.is_empty()
+            && self.open.bytes.len() + LEN_BYTES + definition.len() > BLOCK_BYTES
+        {
+            self.full.push(std::mem::take(&mut self.open));
+        }
+        self.open.bytes.extend(len.to_le_bytes());
+        entry.rec.start = self.open.bytes.len() as u64;
+        entry.rec.size = u64::from(len);
+        self.open.bytes.extend_from_slice(definition);
+        self.open.entries.push(entry);
+        Ok(())
+    }
+
+    /// Compress the closed blocks (in parallel), write them and index their entries.
+    fn flush(&mut self, builder: &mut index::Builder) -> Result<()> {
+        let blocks = std::mem::take(&mut self.full);
+        let compressed: Vec<Vec<u8>> = blocks
+            .par_iter()
+            .map(|b| gzip(&b.bytes))
+            .collect::<Result<_>>()?;
+        for (block, blob) in blocks.into_iter().zip(compressed) {
+            self.out.write_all(&blob)?;
+            for mut entry in block.entries {
+                entry.rec.off = self.offset;
+                entry.rec.len = blob.len() as u64;
+                builder.add(&entry);
+            }
+            self.offset += blob.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Write the last block, record the pack's length in the index, and hand back the output.
+    fn finish(mut self, builder: &mut index::Builder) -> Result<W> {
+        if !self.open.bytes.is_empty() {
+            self.full.push(std::mem::take(&mut self.open));
+        }
+        self.flush(builder)?;
+        builder.set_pack_len(self.offset);
+        Ok(self.out)
+    }
 }
 
 /// Deletes its files when dropped (temp files left by a failed build; renamed files are already gone).
@@ -212,6 +359,24 @@ struct Publish {
 }
 
 impl Publish {
+    fn new(data: &DataDir, id: &str) -> Self {
+        Publish {
+            pack_tmp: temp_path(&data.pack(id)),
+            pack: data.pack(id),
+            index_new: sibling(&data.index(id), "new"),
+            index: data.index(id),
+        }
+    }
+
+    /// Removes whatever of the temp files a build leaves unpublished.
+    fn cleanup(&self) -> RemoveOnDrop {
+        RemoveOnDrop(vec![self.pack_tmp.clone(), self.index_new.clone()])
+    }
+
+    fn create_pack(&self) -> Result<PackWriter<std::io::BufWriter<File>>> {
+        PackWriter::new(std::io::BufWriter::new(File::create(&self.pack_tmp)?))
+    }
+
     fn run(&self, steps: &[Step]) -> Result<()> {
         for step in steps {
             match step {
@@ -242,6 +407,19 @@ pub fn pack_import<T>(
 ) -> Result<(usize, T)> {
     let _lock = lock_dict(data, id)?;
     build_and_publish(data, id, words, register)
+}
+
+/// A pack holding just `definition`, and its block's place in it: `(pack, off, len, start, size)`.
+#[cfg(test)]
+pub fn single_definition_pack(definition: &[u8]) -> (Vec<u8>, u64, u64, u64, u64) {
+    let mut builder = index::Builder::new();
+    let mut pack = PackWriter::new(vec![]).unwrap_or_else(|e| panic!("{e}"));
+    pack.push(definition, item::Prepared::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let blob = pack.finish(&mut builder).unwrap_or_else(|e| panic!("{e}"));
+    let off = PACK_HEADER_LEN as u64;
+    let len = blob.len() as u64 - off;
+    (blob, off, len, LEN_BYTES as u64, definition.len() as u64)
 }
 
 /// Build and publish fixture data without a registry entry.
@@ -284,16 +462,26 @@ fn build_and_publish<T>(
     words: Vec<(String, Vec<String>)>,
     register: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<(usize, T)> {
-    let publish = Publish {
-        pack_tmp: temp_path(&data.pack(id)),
-        pack: data.pack(id),
-        index_new: sibling(&data.index(id), "new"),
-        index: data.index(id),
-    };
-    let _cleanup = RemoveOnDrop(vec![publish.pack_tmp.clone(), publish.index_new.clone()]);
+    let publish = Publish::new(data, id);
+    let _cleanup = publish.cleanup();
 
+    let entries = || words.iter().filter(|(w, _)| !w.is_empty());
+    let total: usize = entries().map(|(_, defs)| defs.len()).sum();
+    // an empty build would replace the dictionary (or the old data it is built from) with nothing
+    if total == 0 {
+        bail!("{id} has no definitions; nothing was published");
+    }
+
+    if entries()
+        .flat_map(|(_, defs)| defs)
+        .any(|d| d.len() as u64 > MAX_DEFINITION_BYTES)
+    {
+        bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
+    }
+
+    // each definition is moved out as its batch is taken, so it is freed once that batch is packed
     let mut namer = Namer::default();
-    let docs: Vec<Doc> = words
+    let mut docs = words
         .into_iter()
         .filter(|(w, _)| !w.is_empty())
         .flat_map(|(word, defs)| defs.into_iter().map(move |defn| (word.clone(), defn)))
@@ -301,51 +489,33 @@ fn build_and_publish<T>(
             name: namer.next(&word),
             word,
             defn,
-        })
-        .collect();
-    let total = docs.len();
-    // an empty build would replace the dictionary (or the old data it is built from) with nothing
-    if total == 0 {
-        bail!("{id} has no definitions; nothing was published");
-    }
-
-    if docs
-        .iter()
-        .any(|d| d.defn.len() as u64 > MAX_DEFINITION_BYTES)
-    {
-        bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
-    }
+        });
 
     let mut prog = ui::Progress::new(data, "Packing definitions & building index");
     let sel = item::Sel::new()?;
     let mut builder = index::Builder::new();
-    let mut pack = std::io::BufWriter::new(std::fs::File::create(&publish.pack_tmp)?);
-    let mut offset: u64 = 0;
+    let mut pack = publish.create_pack()?;
     let mut done = 0;
-    for group in docs.chunks(CHUNK) {
-        let built: Vec<(Vec<u8>, item::Prepared)> = group
-            .par_iter()
-            .map(|d| {
-                Ok((
-                    gzip(d.defn.as_bytes())?,
-                    item::prepare(&sel, &d.word, &d.name, &d.defn),
-                ))
-            })
-            .collect::<Result<_>>()?;
-        for (blob, mut p) in built {
-            p.rec.off = offset;
-            p.rec.len = blob.len() as u64;
-            pack.write_all(&blob)?;
-            offset += blob.len() as u64;
-            builder.add(&p);
+    loop {
+        let group: Vec<Doc> = docs.by_ref().take(CHUNK).collect();
+        if group.is_empty() {
+            break;
         }
+        let built: Vec<item::Prepared> = group
+            .par_iter()
+            .map(|d| item::prepare(&sel, &d.word, &d.name, &d.defn))
+            .collect();
+        for (d, p) in group.iter().zip(built) {
+            pack.push(d.defn.as_bytes(), p)?;
+        }
+        pack.flush(&mut builder)?;
         done += group.len();
         prog.update(done, total, group.last().map_or("", |d| d.word.as_str()));
     }
+    let pack = pack.finish(&mut builder)?;
     sync(pack.into_inner().map_err(|e| e.into_error())?)?;
 
     ui::notify(data, "Writing the search index", "almost done…");
-    builder.set_pack_len(offset);
     builder.finish(&publish.index_new)?;
     let registered = register(&|| publish.run(&PUBLISH))?;
     // validate once now, so the first lookup finds the marker and skips the full checks
@@ -354,9 +524,31 @@ fn build_and_publish<T>(
     Ok((total, registered))
 }
 
-/// Rebuild only the search index of a dictionary from its existing pack
-/// (the pack alone holds every definition, in import order). Does nothing when, once the
-/// dictionary's lock is held, the index already pairs with the pack (an import just wrote it).
+/// Where a definition sits in a version 2 pack.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    off: u64,
+    len: u64,
+    start: u64,
+    size: u64,
+}
+
+/// A definition read back from a pack.
+#[derive(Debug)]
+struct Stored {
+    doc: Doc,
+    /// of the pack's bytes: lookup hashes what it reads, which may not be valid UTF-8
+    hash: u64,
+    raw: Vec<u8>,
+    /// `None` in a pack from before version 2, which is being rewritten
+    place: Option<Place>,
+}
+
+/// Rebuild the search index of a dictionary from its existing pack (the pack alone holds every
+/// definition, in import order). A pack from before version 2 is rewritten in blocks and
+/// published with its index, the old index first removed, so a crash leaves a pack to rebuild
+/// from. Does nothing when, once the dictionary's lock is held, the index already pairs with the
+/// pack (an import just wrote it).
 pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     let _lock = lock_dict(data, id)?;
     if let Some(p) = open_paired(data, id) {
@@ -365,54 +557,112 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     let pack_path = data.pack(id);
     let buf =
         std::fs::read(&pack_path).with_context(|| format!("reading {}", pack_path.display()))?;
+    let publish = Publish::new(data, id);
+    let _cleanup = publish.cleanup();
+    let old = buf.starts_with(GZIP_MAGIC);
+    let mut pos = if old || buf.is_empty() {
+        0
+    } else if buf.len() >= PACK_HEADER_LEN && buf.starts_with(PACK_MAGIC) {
+        PACK_HEADER_LEN
+    } else {
+        bail!(
+            "{} is damaged or from a newer version; re-import the dictionary",
+            pack_path.display()
+        );
+    };
+    let mut rewrite = if old {
+        Some(publish.create_pack()?)
+    } else {
+        None
+    };
     let sel = item::Sel::new()?;
     let mut builder = index::Builder::new();
     let mut namer = Namer::default();
     let mut prog = ui::Progress::new(data, &format!("Building search index ({id})"));
-    let mut pos = 0usize;
     while pos < buf.len() {
-        // decode up to CHUNK members, remembering where each one sits
-        let mut chunk: Vec<(u64, u64, u64, Doc)> = vec![];
+        // decode members up to about CHUNK definitions, remembering where each one sits
+        let mut chunk: Vec<Stored> = vec![];
         while pos < buf.len() && chunk.len() < CHUNK {
-            let (raw, consumed) = gunzip_member(&buf[pos..]).with_context(|| {
-                format!("corrupt member at byte {pos} of {}", pack_path.display())
-            })?;
-            // lookup hashes the bytes it reads from the pack, which may not be valid UTF-8
-            let hash = content_hash(&raw);
-            let defn = String::from_utf8_lossy(&raw).into_owned();
-            let word = title_of(&defn).unwrap_or_default();
-            let name = namer.next(&word);
-            chunk.push((pos as u64, consumed as u64, hash, Doc { word, name, defn }));
+            let damaged = || format!("corrupt member at byte {pos} of {}", pack_path.display());
+            let (member, consumed) = gunzip_member(&buf[pos..]).with_context(damaged)?;
+            let definitions = if old {
+                if member.len() as u64 > MAX_DEFINITION_BYTES {
+                    bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
+                }
+                vec![(0, member.as_slice())]
+            } else {
+                split_block(&member).with_context(damaged)?
+            };
+            for (start, raw) in definitions {
+                let defn = String::from_utf8_lossy(raw).into_owned();
+                let word = title_of(&defn).unwrap_or_default();
+                let name = namer.next(&word);
+                chunk.push(Stored {
+                    hash: content_hash(raw),
+                    raw: if old { raw.to_vec() } else { vec![] },
+                    place: (!old).then_some(Place {
+                        off: pos as u64,
+                        len: consumed as u64,
+                        start: start as u64,
+                        size: raw.len() as u64,
+                    }),
+                    doc: Doc { word, name, defn },
+                });
+            }
             pos += consumed;
         }
         let built: Vec<item::Prepared> = chunk
             .par_iter()
-            .map(|(off, len, hash, d)| {
-                let mut p = item::prepare(&sel, &d.word, &d.name, &d.defn);
-                p.rec.off = *off;
-                p.rec.len = *len;
-                p.shown.hash = *hash;
+            .map(|s| {
+                let mut p = item::prepare(&sel, &s.doc.word, &s.doc.name, &s.doc.defn);
+                p.shown.hash = s.hash;
                 p
             })
             .collect();
-        for p in &built {
-            builder.add(p);
+        for (s, mut p) in chunk.iter().zip(built) {
+            match (&mut rewrite, s.place) {
+                (Some(pack), _) => pack.push(&s.raw, p)?,
+                (None, Some(at)) => {
+                    p.rec.off = at.off;
+                    p.rec.len = at.len;
+                    p.rec.start = at.start;
+                    p.rec.size = at.size;
+                    builder.add(&p);
+                }
+                (None, None) => bail!("a definition without a place in the pack"),
+            }
         }
-        let last_word = chunk.last().map_or("", |c| c.3.word.as_str());
+        if let Some(pack) = &mut rewrite {
+            pack.flush(&mut builder)?;
+        }
+        let last_word = chunk.last().map_or("", |s| s.doc.word.as_str());
         prog.update(pos, buf.len(), last_word);
     }
-    let n = builder.len();
-    // an empty pack is damage: its index would look healthy and find nothing, ever
-    if n == 0 {
-        bail!(
-            "{} holds no definitions; re-import the dictionary",
-            pack_path.display()
-        );
-    }
-    builder.set_pack_len(u64::try_from(buf.len())?);
-    builder.finish(data.index(id))?;
+    let n = match rewrite {
+        Some(pack) => {
+            let pack = pack.finish(&mut builder)?;
+            sync(pack.into_inner().map_err(|e| e.into_error())?)?;
+            let n = builder.len();
+            builder.finish(&publish.index_new)?;
+            publish.run(&PUBLISH)?;
+            n
+        }
+        None => {
+            let n = builder.len();
+            // an empty pack is damage: its index would look healthy and find nothing, ever
+            if n == 0 {
+                bail!(
+                    "{} holds no definitions; re-import the dictionary",
+                    pack_path.display()
+                );
+            }
+            builder.set_pack_len(u64::try_from(buf.len())?);
+            builder.finish(&publish.index)?;
+            n
+        }
+    };
     // validate once now, so the first lookup finds the marker and skips the full checks
-    let _ = index::Index::open(data.index(id));
+    let _ = index::Index::open(&publish.index);
     prog.done();
     Ok(n)
 }
@@ -420,6 +670,8 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     fn tmp_data(tag: &str) -> DataDir {
         let d = std::env::temp_dir().join(format!("bd-{tag}-{}", uuid::Uuid::new_v4()));
@@ -436,19 +688,54 @@ mod tests {
     /// Every index entry must decode, from its offset in the pack, to a definition with its own title.
     fn assert_pack_matches_index(data: &DataDir, id: &str) {
         let idx = index::Index::open(data.index(id)).unwrap();
-        let pack = std::fs::read(data.pack(id)).unwrap();
         for i in 0..idx.n as u32 {
             let d = idx.doc(i);
-            let end = (d.off + d.len) as usize;
-            assert!(end <= pack.len(), "doc {i} lies outside the pack");
-            let (html, _) = gunzip_member(&pack[d.off as usize..end])
-                .unwrap_or_else(|e| panic!("doc {i} is not a gzip member: {e}"));
-            let html = String::from_utf8(html).unwrap();
+            let html = String::from_utf8(definition(data, id, i)).unwrap();
             assert!(
                 html.contains(&format!("d:title=\"{}\"", d.title)),
                 "doc {i} has the wrong body"
             );
         }
+    }
+
+    /// The bytes of doc `i`, read the way a lookup reads them.
+    fn definition(data: &DataDir, id: &str, i: u32) -> Vec<u8> {
+        let idx = index::Index::open(data.index(id)).unwrap();
+        let d = idx.doc(i);
+        let pack = File::open(data.pack(id)).unwrap();
+        read_from_pack(&pack, d.off, d.len, d.start, d.size)
+            .unwrap_or_else(|e| panic!("doc {i} cannot be read: {e:#}"))
+    }
+
+    /// A pack and index as written before version 2: one gzip member per definition.
+    fn write_old_pack(data: &DataDir, id: &str, words: &[(String, Vec<String>)]) {
+        std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+        let blob: Vec<u8> = words
+            .iter()
+            .flat_map(|(_, defs)| defs)
+            .flat_map(|d| gzip(d.as_bytes()).unwrap())
+            .collect();
+        std::fs::write(data.pack(id), blob).unwrap();
+        std::fs::write(data.index(id), b"BDIDX004 an index from an older bd").unwrap();
+    }
+
+    /// Definitions that share markup, as a dictionary's do; `big` is larger than a block.
+    fn markup_words(n: usize) -> Vec<(String, Vec<String>)> {
+        let mut words: Vec<_> = (0..n)
+            .map(|i| {
+                let w = format!("w{i}");
+                let d = format!(
+                    r#"<d:entry d:title="{w}" class="entry"><span class="hg x_xh0"><span role="text" class="hw">{w} </span><span d:prn="IPA" class="ph t_IPA">w{i}</span></span><span class="sg"><span class="se1 x_xd0"><span d:def="1" class="df">sense number {i} </span></span></span></d:entry>"#
+                );
+                (w, vec![d])
+            })
+            .collect();
+        let big = format!(
+            r#"<d:entry d:title="big">{}</d:entry>"#,
+            "<span class=\"df\">long </span>".repeat(BLOCK_BYTES / 20)
+        );
+        words.insert(n / 2, ("big".into(), vec![big]));
+        words
     }
 
     fn words_set(prefix: &str, n: usize) -> Vec<(String, Vec<String>)> {
@@ -653,6 +940,226 @@ mod tests {
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
+    /// Allocations of exactly `MARKED` bytes now alive: only the definitions of the test below
+    /// are that size, so other tests running beside it do not count.
+    static MARKED_LIVE: AtomicUsize = AtomicUsize::new(0);
+    const MARKED: usize = 70_001;
+
+    struct CountMarked;
+
+    fn count(size: usize, add: bool) {
+        if size == MARKED {
+            if add {
+                MARKED_LIVE.fetch_add(1, SeqCst);
+            } else {
+                MARKED_LIVE.fetch_sub(1, SeqCst);
+            }
+        }
+    }
+
+    // SAFETY: every call is passed on unchanged to the system allocator.
+    unsafe impl GlobalAlloc for CountMarked {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            count(l.size(), true);
+            // SAFETY: the caller upholds `alloc`'s contract.
+            unsafe { System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            count(l.size(), false);
+            // SAFETY: `p` came from `System` with this layout.
+            unsafe { System.dealloc(p, l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            count(l.size(), false);
+            count(new, true);
+            // SAFETY: `p` came from `System` with this layout.
+            unsafe { System.realloc(p, l, new) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountMarked = CountMarked;
+
+    #[test]
+    fn packed_definitions_are_freed_before_the_build_is_published() {
+        let data = tmp_data("freed");
+        let words: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|w| {
+                let mut d = String::with_capacity(MARKED);
+                d.push_str(&defn(w, 1));
+                (w.to_string(), vec![d])
+            })
+            .collect();
+        assert_eq!(MARKED_LIVE.load(SeqCst), 3, "the definitions are counted");
+        pack_import(&data, "dict", words, |publish| {
+            assert_eq!(
+                MARKED_LIVE.load(SeqCst),
+                0,
+                "packed definitions are still held"
+            );
+            publish()
+        })
+        .unwrap();
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn definitions_share_blocks_and_each_reads_back_exactly() {
+        let data = tmp_data("blocks");
+        let words = markup_words(3000);
+        let alone: usize = words
+            .iter()
+            .map(|w| gzip(w.1[0].as_bytes()).unwrap().len())
+            .sum();
+        pack_and_index(&data, "dict", words.clone()).unwrap();
+        let size = std::fs::metadata(data.pack("dict")).unwrap().len();
+        assert!(size * 4 < alone as u64, "{size} against {alone} one by one");
+
+        let ix = index::Index::open(data.index("dict")).unwrap();
+        let mut blocks = std::collections::BTreeMap::new();
+        for (i, w) in words.iter().enumerate() {
+            assert_eq!(definition(&data, "dict", i as u32), w.1[0].as_bytes());
+            let d = ix.doc(i as u32);
+            blocks
+                .entry(d.off)
+                .or_insert_with(Vec::new)
+                .push((w.0.as_str(), d.size));
+        }
+        assert!(blocks.len() > 3, "several blocks");
+        for entries in blocks.values() {
+            let bytes: u64 = entries.iter().map(|e| e.1 + LEN_BYTES as u64).sum();
+            if entries[0].0 == "big" {
+                assert_eq!(entries.len(), 1, "an oversized definition is alone");
+            } else {
+                assert!(bytes <= BLOCK_BYTES as u64, "{bytes}");
+            }
+        }
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn an_old_pack_is_rewritten_as_a_fresh_import_would_write_it() {
+        let data = tmp_data("upgrade");
+        // more than one batch, so blocks straddle batches in both paths
+        let words = markup_words(CHUNK + 500);
+        let n = pack_and_index(&data, "fresh", words.clone()).unwrap();
+        write_old_pack(&data, "old", &words);
+        assert!(!index_ok(&data, "old") && !needs_reimport(&data, "old"));
+        assert_eq!(reindex_from_pack(&data, "old").unwrap(), n);
+        for file in [DataDir::pack, DataDir::index] {
+            assert_eq!(
+                std::fs::read(file(&data, "old")).unwrap(),
+                std::fs::read(file(&data, "fresh")).unwrap()
+            );
+        }
+        // and the new pack is indexed in place, not rewritten
+        std::fs::remove_file(data.index("old")).unwrap();
+        let before = std::fs::metadata(data.pack("old"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(reindex_from_pack(&data, "old").unwrap(), n);
+        assert_eq!(
+            std::fs::metadata(data.pack("old"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            std::fs::read(data.index("old")).unwrap(),
+            std::fs::read(data.index("fresh")).unwrap()
+        );
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_pack_is_refused_and_left_as_it_is() {
+        let data = tmp_data("damaged");
+        pack_and_index(&data, "dict", words_set("w", 2000)).unwrap();
+        let good = std::fs::read(data.pack("dict")).unwrap();
+        let block = |plain: &[u8]| [&good[..PACK_HEADER_LEN], &gzip(plain).unwrap()].concat();
+        let mut flipped = good.clone();
+        flipped[PACK_HEADER_LEN + 40] ^= 1;
+        let mut newer = good.clone();
+        newer[7] = b'3';
+        let old_pack: Vec<u8> = gzip(defn("a", 1).as_bytes()).unwrap();
+        let cases: [(&str, Vec<u8>, &str); 9] = [
+            (
+                "cut inside a block",
+                good[..good.len() - 5].to_vec(),
+                "corrupt member",
+            ),
+            ("cut inside the header", good[..10].to_vec(), "damaged"),
+            (
+                "header only",
+                good[..PACK_HEADER_LEN].to_vec(),
+                "no definitions",
+            ),
+            ("a changed byte", flipped, "corrupt member"),
+            ("a newer version", newer, "newer version"),
+            (
+                "record past its block",
+                block(&[9, 0, 0, 0, b'x']),
+                "past the end",
+            ),
+            (
+                "clipped record length",
+                block(&[1, 0, 0, 0, b'x', 1]),
+                "inside a definition",
+            ),
+            ("an empty block", block(b""), "holds no definitions"),
+            (
+                "an old pack cut short",
+                old_pack[..old_pack.len() - 3].to_vec(),
+                "corrupt member",
+            ),
+        ];
+        for (what, bytes, want) in cases {
+            std::fs::write(data.pack("dict"), &bytes).unwrap();
+            let _ = std::fs::remove_file(data.index("dict"));
+            let err = format!("{:#}", reindex_from_pack(&data, "dict").unwrap_err());
+            assert!(err.contains(want), "{what}: {err}");
+            assert!(!data.index("dict").exists(), "{what}");
+            assert_eq!(std::fs::read(data.pack("dict")).unwrap(), bytes, "{what}");
+            let temps = std::fs::read_dir(data.dict_dir("dict"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".tmp") || n.ends_with(".new"))
+                .count();
+            assert_eq!(temps, 0, "{what}: temp files left behind");
+        }
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_position_that_is_not_a_definitions_is_refused() {
+        let data = tmp_data("position");
+        pack_and_index(&data, "dict", words_set("w", 3)).unwrap();
+        let ix = index::Index::open(data.index("dict")).unwrap();
+        let d = ix.doc(1);
+        let pack = File::open(data.pack("dict")).unwrap();
+        let read = |off, len, start, size| read_from_pack(&pack, off, len, start, size);
+        assert!(read(d.off, d.len, d.start, d.size).is_ok());
+        for (start, size) in [
+            (d.start + 1, d.size),
+            (d.start, d.size - 1),
+            (d.start, u64::MAX),
+            (u64::MAX, d.size),
+            (0, d.size),
+            (1 << 20, d.size),
+        ] {
+            assert!(read(d.off, d.len, start, size).is_err(), "{start} {size}");
+        }
+        assert!(read(d.off, u64::MAX, d.start, d.size).is_err());
+        assert!(read(d.off, d.len - 1, d.start, d.size).is_err());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
     #[test]
     fn failed_build_leaves_no_temp_files() {
         let data = tmp_data("failbuild");
@@ -668,20 +1175,18 @@ mod tests {
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
-    /// Titles of every index entry as read back from the pack, or `None` when there is no index.
+    /// Whether each index entry reads back from the pack with its own title, or `None` when
+    /// there is no index.
     fn pack_titles(data: &DataDir, id: &str) -> Option<Vec<bool>> {
         let idx = index::Index::open(data.index(id)).ok()?;
-        let pack = std::fs::read(data.pack(id)).unwrap();
+        let pack = File::open(data.pack(id)).unwrap();
         Some(
             (0..idx.n as u32)
                 .map(|i| {
                     let d = idx.doc(i);
-                    let end = (d.off + d.len) as usize;
-                    end <= pack.len()
-                        && gunzip_member(&pack[d.off as usize..end]).is_ok_and(|(h, _)| {
-                            String::from_utf8_lossy(&h)
-                                .contains(&format!("d:title=\"{}\"", d.title))
-                        })
+                    read_from_pack(&pack, d.off, d.len, d.start, d.size).is_ok_and(|h| {
+                        String::from_utf8_lossy(&h).contains(&format!("d:title=\"{}\"", d.title))
+                    })
                 })
                 .collect(),
         )
@@ -695,31 +1200,23 @@ mod tests {
             ("b".to_string(), vec![defn("b", 5)]),
         ];
         let b: Vec<_> = a.iter().rev().cloned().collect();
-        for stop in 0..=PUBLISH.len() {
+        for (stop, old_format) in (0..=PUBLISH.len()).flat_map(|s| [(s, false), (s, true)]) {
             let data = tmp_data("publish");
-            pack_and_index(&data, "dict", a.clone()).unwrap();
-            let old_len = std::fs::metadata(data.pack("dict")).unwrap().len();
+            if old_format {
+                write_old_pack(&data, "dict", &a);
+            } else {
+                pack_and_index(&data, "dict", a.clone()).unwrap();
+            }
             // build the new generation's files, then publish only the first `stop` steps
+            let publish = Publish::new(&data, "dict");
             let mut builder = index::Builder::new();
             let sel = item::Sel::new().unwrap();
-            let mut blob = vec![];
+            let mut pack = publish.create_pack().unwrap();
             for (w, defs) in &b {
-                let gz = gzip(defs[0].as_bytes()).unwrap();
-                let mut p = item::prepare(&sel, w, &entry_name(w, 0), &defs[0]);
-                p.rec.off = blob.len() as u64;
-                p.rec.len = gz.len() as u64;
-                blob.extend(gz);
-                builder.add(&p);
+                let p = item::prepare(&sel, w, &entry_name(w, 0), &defs[0]);
+                pack.push(defs[0].as_bytes(), p).unwrap();
             }
-            assert_eq!(blob.len() as u64, old_len);
-            builder.set_pack_len(blob.len() as u64);
-            let publish = Publish {
-                pack_tmp: temp_path(&data.pack("dict")),
-                pack: data.pack("dict"),
-                index_new: sibling(&data.index("dict"), "new"),
-                index: data.index("dict"),
-            };
-            std::fs::write(&publish.pack_tmp, &blob).unwrap();
+            drop(pack.finish(&mut builder).unwrap());
             builder.finish(&publish.index_new).unwrap();
             publish.run(&PUBLISH[..stop]).unwrap();
             if let Some(ok) = pack_titles(&data, "dict") {
@@ -729,8 +1226,31 @@ mod tests {
                 );
                 assert!(index_ok(&data, "dict"));
             }
+            // whatever is left, a repair from the pack brings the dictionary back
+            if !index_ok(&data, "dict") && !(old_format && stop == 0) {
+                reindex_from_pack(&data, "dict").unwrap();
+                assert_pack_matches_index(&data, "dict");
+            }
             std::fs::remove_dir_all(data.path()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_title_is_the_first_quoted_value_on_one_line() {
+        let title = |d: &str| title_of(d);
+        assert_eq!(title(r#"<d:entry d:title="a b">"#).as_deref(), Some("a b"));
+        assert_eq!(title(r#"d:title="x" d:title="y""#).as_deref(), Some("x"));
+        assert_eq!(
+            title("d:title=\"cut\noff d:title=\"next\"").as_deref(),
+            Some("next")
+        );
+        assert_eq!(
+            title(r#"d:title="" d:title="y""#),
+            None,
+            "empty counts as none"
+        );
+        assert_eq!(title(r#"d:title="unterminated"#), None);
+        assert_eq!(title("no title"), None);
     }
 
     #[test]
@@ -799,18 +1319,13 @@ mod tests {
             "a definition past the display cut is read the way lookup reads it"
         );
         assert_eq!(imported[0].pron, "wɜrd");
-        let pack = std::fs::read(data.pack("d")).unwrap();
-        let ix = index::Index::open(data.index("d")).unwrap();
         for (i, s) in imported.iter().enumerate() {
-            let d = ix.doc(i as u32);
-            let member = &pack[d.off as usize..(d.off + d.len) as usize];
-            let (html, _) = gunzip_member(member).unwrap();
+            let html = definition(&data, "d", i as u32);
             assert_eq!(
                 s.hash,
                 item::seal(content_hash(&html), &s.subtitle, &s.pron)
             );
         }
-        drop(ix);
         std::fs::remove_file(data.index("d")).unwrap();
         reindex_from_pack(&data, "d").unwrap();
         assert_eq!(shown_lines(&data, "d"), imported);
@@ -822,7 +1337,7 @@ mod tests {
         let data = tmp_data("oldformat");
         pack_and_index(&data, "d", colliding_words()).unwrap();
         let mut bytes = std::fs::read(data.index("d")).unwrap();
-        bytes[..8].copy_from_slice(b"BDIDX003");
+        bytes[..8].copy_from_slice(b"BDIDX004");
         std::fs::write(data.index("d"), &bytes).unwrap();
         assert!(
             !index_ok(&data, "d"),
