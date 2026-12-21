@@ -9,6 +9,61 @@
 </h1>
 Better search and live previews for built-in macOS dictionaries.
 
+### Rebuilt in Rust
+This fork replaces the original Python + Meilisearch backend with `bd`, a
+single native Rust binary (v0.10.0, source in `bd/`). The workflow's look and
+features are unchanged; what changed is everything underneath.
+
+Measured head-to-head against the original
+([6829ce8](https://github.com/mr-pennyworth/alfred-better-dictionaries),
+Python 3.14 + Meilisearch 1.6.1) on the New Oxford American Dictionary
+(111,579 entries), same Apple Silicon Mac:
+
+| | Original | Rust `bd` | |
+|---|---|---|---|
+| Import time | 47.3 s | 3.3–3.4 s | ~14× faster |
+| Disk per dictionary | 929 MB | 102 MB | ~9× smaller |
+| Peak memory during import | 1.13 GB | 0.45 GB | ~2.5× less |
+| Warm lookup (whole command, process start included) | 40–46 ms | 10–15 ms | ~3–4× faster |
+| First lookup after a fresh import | 56–198 ms (first call could return nothing) | 15–19 ms | |
+| Background processes | permanent Meilisearch server | none | |
+| Runtime dependencies | Python, venv, `uv`, Meilisearch, first-run download | none | |
+
+**Storage.** The original stored every entry twice: a 449 MB search database
+plus 111,606 pre-rendered HTML files (480 MB). `bd` keeps only the compressed
+source definitions in one pack file (`defs.pack`, 79 MB) and a compact
+memory-mapped index (`index.bin`, 23 MB). The HTML shown in Alfred's preview
+is generated on demand for the handful of results on screen and cached. That
+is 929 MB down to 102 MB, and the 480 MB of HTML becomes the 79 MB pack, about
+6× smaller, with nothing pre-rendered.
+
+**Ranking.** Results are tiered: exact title, inflected form (`ran` finds
+*run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
+typo-tolerant match (fewer edits first; swapped neighbouring letters count as
+one typo, so `beleive` finds *believe*; the first letter must be right), then the words of the
+definition. For multi-word queries, entries whose title is the query or part
+of it come first. The fallback counts each query term once, prefers exact
+matches to prefixes and gives rare words more weight than common or function words (`run away` returns *run*, `kick the bucket` returns
+*croak* and *expire*). Output is deterministic.
+
+**Dependencies.** `bd` builds from a handful of well-known crates, and CI runs
+`cargo deny` (advisories, licenses, sources) on every push, and a release is
+published only when formatting, clippy (warnings denied) and the tests on Linux and
+macOS, the audit and shellcheck all pass, so an unmaintained or vulnerable
+dependency blocks the release. Search results and the generated
+HTML were verified byte-identical across the last dependency upgrade.
+
+**Caveats.** Timings are from one machine. The Rust figures were re-measured
+on v0.10.0 (import: three runs; lookups: 100 runs each of six queries, timed as
+whole `bd lookup` commands, where an empty process already costs 2–4 ms). The
+original's figures are from the earlier head-to-head and were not re-run: its
+import time is a single run (it hung twice on Python 3.14 until a fork-safety
+workaround was set). The "first lookup" figures had a warm OS page cache. Natural-language
+questions ("where do babies come from") still return only loose matches.
+
+Credit: the workflow design, UI and idea are
+[mr-pennyworth's](https://github.com/mr-pennyworth/alfred-better-dictionaries).
+
 ### Features
  - IPA (phonetic) pronunciations:
    Press `⌘↩` to hear the pronunciation.
@@ -31,58 +86,6 @@ Better search and live previews for built-in macOS dictionaries.
  - Dictionary and thesaurus set up automatically; add any compatible
    third-party dictionary
 
-
-### Rebuilt in Rust
-This fork replaces the original Python + Meilisearch backend with `bd`, a
-single native Rust binary (v0.10.0, source in `bd/`). The workflow's look and
-features are unchanged; what changed is everything underneath.
-
-Measured head-to-head against the original
-([6829ce8](https://github.com/mr-pennyworth/alfred-better-dictionaries),
-Python 3.14 + Meilisearch 1.6.1) on the New Oxford American Dictionary
-(111,579 entries), same Apple Silicon Mac:
-
-| | Original | Rust `bd` | |
-|---|---|---|---|
-| Import time | 47.3 s | 3.5–3.7 s | ~13× faster |
-| Disk per dictionary | 929 MB | 103 MB | ~9× smaller |
-| Peak memory during import | 1.13 GB | 0.43 GB | ~2.6× less |
-| Warm lookup | 40–46 ms | 4–15 ms | ~5–8× faster |
-| First lookup after idle | 56–198 ms (first call could return nothing) | 16 ms | |
-| Background processes | permanent Meilisearch server | none | |
-| Runtime dependencies | Python, venv, `uv`, Meilisearch, first-run download | none | |
-
-**Storage.** The original stored every entry twice: a 449 MB search database
-plus 111,606 pre-rendered HTML files (480 MB). `bd` keeps only the compressed
-source definitions in one pack file (`defs.pack`, 79 MB) and a compact
-memory-mapped index (`index.bin`, 23 MB). The HTML shown in Alfred's preview
-is generated on demand for the handful of results on screen and cached. That
-is 929 MB down to 103 MB, and the 480 MB of HTML becomes the 79 MB pack, about
-6× smaller, with nothing pre-rendered.
-
-**Ranking.** Results are tiered: exact title, inflected form (`ran` finds
-*run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
-typo-tolerant match (fewer edits first; swapped neighbouring letters count as
-one typo, so `beleive` finds *believe*; the first letter must be right), then the words of the
-definition. For multi-word queries, entries whose title is the query or part
-of it come first. The fallback counts each query term once, prefers exact
-matches to prefixes and gives rare words more weight than common or function words (`run away` returns *run*, `kick the bucket` returns
-*croak* and *expire*). Output is deterministic.
-
-**Dependencies.** `bd` builds from a handful of well-known crates, and CI runs
-`cargo deny` (advisories, licenses, sources) on every push, and a release is
-published only when formatting, clippy (warnings denied) and the tests on Linux and
-macOS, the audit and shellcheck all pass, so an unmaintained or vulnerable
-dependency blocks the release. Search results and the generated
-HTML were verified byte-identical across the last dependency upgrade.
-
-**Caveats.** Timings are from one machine; the original's import time is a
-single run (it hung twice on Python 3.14 until a fork-safety workaround was
-set), and the "first lookup" figures had a warm OS page cache. Natural-language
-questions ("where do babies come from") still return only loose matches.
-
-Credit: the workflow design, UI and idea are
-[mr-pennyworth's](https://github.com/mr-pennyworth/alfred-better-dictionaries).
 
 ### Getting started
 Import the workflow and type `lookup` followed by a word. The first time,
