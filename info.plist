@@ -93,6 +93,19 @@
 				<false/>
 			</dict>
 		</array>
+		<key>402C89C1-C3F3-4786-9683-19ACD884E06E</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>9C1F4B7A-2E83-4D6A-B5F0-8A3E1D7C6B24</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
+		</array>
 		<key>5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3</key>
 		<array>
 			<dict>
@@ -361,7 +374,8 @@
 				<key>runningsubtext</key>
 				<string>loading...</string>
 				<key>script</key>
-				<string>./lookup.sh "$1"</string>
+				<string>[ -e .setup-done ] || { ./setup.sh &gt;/dev/null 2&gt;&amp;1 &amp;&amp; touch .setup-done; }
+exec ./bd lookup "$1"</string>
 				<key>scriptargtype</key>
 				<integer>1</integer>
 				<key>scriptfile</key>
@@ -536,14 +550,11 @@
 				<key>escaping</key>
 				<integer>102</integer>
 				<key>script</key>
-				<string>function confirm() {
-  osascript -e 'display alert "Do you really want to delete all imported dictionaries?" message "This will delete the HTML previews and search index. You can re-import the dictionaries later." as critical buttons {"Cancel", "Delete"} default button "Cancel" cancel button "Cancel"' &gt;/dev/null 2&gt;&amp;1 &amp;&amp; echo 1
-}
+				<string>[ "$1" = delete ] || exit 0
 
-if [ "$(confirm)" = "1" ]; then
-  ./setup.sh --no-orig
-  ./bd factory-reset "$alfred_workflow_data"
-fi</string>
+./setup.sh --no-orig &gt;/dev/null
+out=$(./bd factory-reset "$alfred_workflow_data") || out=${out:-"Factory reset failed: see import.log in the workflow data folder"}
+printf '%s' "$out"</string>
 				<key>scriptargtype</key>
 				<integer>1</integer>
 				<key>scriptfile</key>
@@ -561,23 +572,56 @@ fi</string>
 		<dict>
 			<key>config</key>
 			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>alfredfiltersresultsmatchmode</key>
+				<integer>0</integer>
+				<key>argumenttreatemptyqueryasnil</key>
+				<true/>
+				<key>argumenttrimmode</key>
+				<integer>0</integer>
 				<key>argumenttype</key>
 				<integer>2</integer>
+				<key>escaping</key>
+				<integer>102</integer>
 				<key>keyword</key>
 				<string>.dict-factory-reset</string>
+				<key>queuedelaycustom</key>
+				<integer>3</integer>
+				<key>queuedelayimmediatelyinitially</key>
+				<true/>
+				<key>queuedelaymode</key>
+				<integer>0</integer>
+				<key>queuemode</key>
+				<integer>1</integer>
+				<key>runningsubtext</key>
+				<string></string>
+				<key>script</key>
+				<string>cat &lt;&lt;EOF
+{"items": [
+    {"title": "Cancel", "subtitle": "Keep the imported dictionaries", "arg": "cancel"},
+    {"title": "Delete all imported dictionaries", "subtitle": "Removes the previews and search index; you can re-import later", "arg": "delete"}
+]}
+EOF</string>
+				<key>scriptargtype</key>
+				<integer>1</integer>
+				<key>scriptfile</key>
+				<string></string>
 				<key>subtext</key>
 				<string>keyword: '.dict-factory-reset'</string>
-				<key>text</key>
+				<key>title</key>
 				<string>Factory Reset BetterDictionary: Clear All Imported</string>
+				<key>type</key>
+				<integer>0</integer>
 				<key>withspace</key>
 				<false/>
 			</dict>
 			<key>type</key>
-			<string>alfred.workflow.input.keyword</string>
+			<string>alfred.workflow.input.scriptfilter</string>
 			<key>uid</key>
 			<string>B1C33335-D970-4488-8953-913D6C7E3D6F</string>
 			<key>version</key>
-			<integer>1</integer>
+			<integer>3</integer>
 		</dict>
 		<dict>
 			<key>config</key>
@@ -590,8 +634,9 @@ fi</string>
 				<string>query=$1
 
 mkdir -p "$alfred_workflow_data"
-./setup.sh
-./bd import "$query" "$alfred_workflow_data"</string>
+./setup.sh &gt;/dev/null
+out=$(./bd import "$query" "$alfred_workflow_data") || out=${out:-"Import failed: see import.log in the workflow data folder"}
+printf '%s' "$out"</string>
 				<key>scriptargtype</key>
 				<integer>1</integer>
 				<key>scriptfile</key>
@@ -663,13 +708,13 @@ mkdir -p "$alfred_workflow_data"
 				<key>lastpathcomponent</key>
 				<false/>
 				<key>onlyshowifquerypopulated</key>
-				<false/>
+				<true/>
 				<key>removeextension</key>
 				<false/>
 				<key>text</key>
-				<string></string>
+				<string>{query}</string>
 				<key>title</key>
-				<string>Dictionary Imported!</string>
+				<string>Better Dictionaries</string>
 			</dict>
 			<key>type</key>
 			<string>alfred.workflow.output.notification</string>
@@ -806,6 +851,27 @@ EOF</string>
 			<key>version</key>
 			<integer>3</integer>
 		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>lastpathcomponent</key>
+				<false/>
+				<key>onlyshowifquerypopulated</key>
+				<true/>
+				<key>removeextension</key>
+				<false/>
+				<key>text</key>
+				<string>{query}</string>
+				<key>title</key>
+				<string>Better Dictionaries</string>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.output.notification</string>
+			<key>uid</key>
+			<string>9C1F4B7A-2E83-4D6A-B5F0-8A3E1D7C6B24</string>
+			<key>version</key>
+			<integer>1</integer>
+		</dict>
 	</array>
 	<key>readme</key>
 	<string>### Note:
@@ -936,6 +1002,13 @@ Subsequent searches should be snappy
 			<real>185.0</real>
 			<key>ypos</key>
 			<real>500.0</real>
+		</dict>
+		<key>9C1F4B7A-2E83-4D6A-B5F0-8A3E1D7C6B24</key>
+		<dict>
+			<key>xpos</key>
+			<real>330.0</real>
+			<key>ypos</key>
+			<real>280.0</real>
 		</dict>
 		<key>B1C33335-D970-4488-8953-913D6C7E3D6F</key>
 		<dict>

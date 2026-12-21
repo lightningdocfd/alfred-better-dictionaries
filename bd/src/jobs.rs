@@ -4,16 +4,9 @@ use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-/// Whether a job may pop up notification banners.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Banners {
-    Show,
-    Quiet,
-}
-
 /// Start `bd <job> <data_dir>` detached from this (short-lived) script-filter process.
 /// Setup checks eligibility in the worker so a caller's lock probe cannot consume a retry.
-pub fn spawn(data: &DataDir, job: Job, banners: Banners) {
+pub fn spawn(data: &DataDir, job: Job) {
     if job == Job::Migrate && job.is_running(data) {
         return;
     }
@@ -27,9 +20,6 @@ pub fn spawn(data: &DataDir, job: Job, banners: Banners) {
         .process_group(0);
     if job == Job::Setup {
         c.arg("--background");
-    }
-    if banners == Banners::Quiet {
-        c.env("BD_QUIET", "1");
     }
     let log = OpenOptions::new()
         .create(true)

@@ -123,8 +123,9 @@ Older entries can be re-imported by a bundle matching the stored ID and
 display name when no other installed bundle also matches.
 Definitions larger than 64 MiB are rejected before an import is published.
 
-`.dict-factory-reset` removes everything imported; the next `lookup` sets
-the built-in dictionary and thesaurus up again. It refuses while an import,
+`.dict-factory-reset` shows two rows, "Cancel" and "Delete all imported
+dictionaries"; the second removes everything imported, and the next `lookup`
+sets the built-in dictionary and thesaurus up again. It refuses while an import,
 setup or upgrade is still running (a notification says so), and restores the
 original workflow (keeping the current one as `info.plist.bkp`) before deleting
 anything. The original copy (`info.plist.orig`) must belong to this workflow
@@ -138,6 +139,10 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    Python, no virtual environment, no search server, no download.
    The workflow is just `bd`, a few tiny shell scripts and the extra pane.
    Apple Silicon only.
+
+ - No AppleScript. Alfred shows one notification when an import or a factory
+   reset finishes or fails; setup and upgrade progress shows in the `lookup`
+   row that is waiting for them.
 
  - Searches take a few milliseconds: the index is a single file per
    dictionary that is memory-mapped on demand and fully checked once per

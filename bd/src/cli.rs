@@ -236,7 +236,7 @@ fn execute(command: Command) -> Result<()> {
             if r.is_ok() {
                 ui::log_line(&data, "OK: import finished");
             }
-            reported(&data, "Import", r)
+            announced(&data, "Import", r)
         }
         Command::ListUnimported { data } => {
             let out = script_filter(data_dir(data, &wf_dir), |data| {
@@ -262,7 +262,7 @@ fn execute(command: Command) -> Result<()> {
         }
         Command::Search { id, query, data } => {
             let out = script_filter(data_dir(data, &wf_dir), |data| {
-                lookup::search_dict(data, &id, &query)
+                lookup::search_dict(data, &wf_dir, &id, &query)
             });
             println!("{out}");
             Ok(())
@@ -285,7 +285,11 @@ fn execute(command: Command) -> Result<()> {
         }
         Command::FactoryReset { data } => {
             let data = data_dir(data, &wf_dir)?;
-            reported(&data, "Factory reset", reset::run(&data, &wf_dir))
+            let r = reset::run(&data, &wf_dir).map(|()| {
+                "All imported dictionaries were deleted; the next lookup sets up the built-in ones"
+                    .to_string()
+            });
+            announced(&data, "Factory reset", r)
         }
         Command::Package { repo, out } => pkg::package(Path::new(&repo), Path::new(&out)),
         Command::Upgrade {
@@ -333,8 +337,22 @@ fn execute(command: Command) -> Result<()> {
     }
 }
 
-/// Log and announce a failure of a command Alfred runs, which shows nothing it prints.
-fn reported(data: &DataDir, what: &str, r: Result<()>) -> Result<()> {
+/// Print the one line Alfred's notification shows for an action: what it did, or why it failed.
+fn announced(data: &DataDir, what: &str, r: Result<String>) -> Result<()> {
+    let r = reported(data, what, r);
+    println!("{}", result_line(what, &r));
+    r.map(drop)
+}
+
+fn result_line(what: &str, r: &Result<String>) -> String {
+    match r {
+        Ok(done) => done.clone(),
+        Err(e) => format!("{what} failed: {e}").replace('\n', " "),
+    }
+}
+
+/// Log a failure of a command Alfred runs and record it in the status file.
+fn reported<T>(data: &DataDir, what: &str, r: Result<T>) -> Result<T> {
     if let Err(e) = &r {
         ui::log_line(data, &format!("ERROR ({what}): {e:?}"));
         ui::notify(data, &format!("{what} failed"), &format!("{e}"));
@@ -761,6 +779,14 @@ mod tests {
             "the stale pid is cleared"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_action_prints_one_line_that_depends_on_success() {
+        let ok: Result<String> = Ok("Imported Book: 3 entries".into());
+        assert_eq!(result_line("Import", &ok), "Imported Book: 3 entries");
+        let failed: Result<String> = Err(anyhow::anyhow!("bad\nfile"));
+        assert_eq!(result_line("Import", &failed), "Import failed: bad file");
     }
 
     #[test]

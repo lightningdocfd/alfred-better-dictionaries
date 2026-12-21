@@ -21,6 +21,30 @@ pub const LOOKUP_INPUT: &str = "18D17FBB-4E03-4E94-9802-19E31E8C516C";
 /// The browser opener’s stable Alfred object ID.
 pub const LOOKUP_OPENER: &str = "07542750-62D5-4658-B992-090595513ACF";
 
+/// The `.dict-factory-reset` script filter (a plain keyword before `bd` 0.11).
+pub const RESET_KEYWORD: &str = "B1C33335-D970-4488-8953-913D6C7E3D6F";
+/// The script that runs the factory reset.
+pub const RESET_ACTION: &str = "402C89C1-C3F3-4786-9683-19ACD884E06E";
+/// The notification showing the factory reset's result line.
+pub const RESET_NOTIFICATION: &str = "9C1F4B7A-2E83-4D6A-B5F0-8A3E1D7C6B24";
+/// The notification showing an import's result line.
+pub const IMPORT_NOTIFICATION: &str = "6E224CAA-82D7-45F9-9037-58E8D3C2F854";
+
+/// The script of the search object for the dictionary `id`.
+pub fn search_script(id: &str) -> String {
+    format!("exec ./bd search \"{id}\" \"$1\"")
+}
+
+/// The dictionary id, if `script` is exactly what earlier versions generated for a dictionary's
+/// search object (through `search.sh`); an edited script is not recognised.
+pub fn legacy_search_id(script: &str) -> Option<&str> {
+    script
+        .trim_end()
+        .strip_prefix("open -g ./AlfredExtraPane.app\n\nquery=\"$1\"\n\n./search.sh \"$query\" \"")?
+        .strip_suffix('"')
+        .filter(|id| !id.is_empty() && !id.contains(['"', '\n']))
+}
+
 /// Alfred’s Command modifier.
 pub const CMD: i64 = 1048576;
 /// Alfred’s Option modifier.
@@ -66,9 +90,11 @@ impl Graph {
         write_plist(&self.path, &Value::Dictionary(self.root.clone()))
     }
 
-    /// True if some script filter already searches the dictionary `id` (its script ends with the id).
+    /// True if some script filter already searches the dictionary `id`: its script runs
+    /// [`search_script`], or ends with the id as scripts calling `search.sh` do.
     pub fn has_search_for(&self, id: &str) -> bool {
-        let needle = format!("\"{id}\"");
+        let current = search_script(id);
+        let through_shell = format!("\"{id}\"");
         self.root
             .get("objects")
             .and_then(Value::as_array)
@@ -80,7 +106,8 @@ impl Graph {
                     == Some("alfred.workflow.input.scriptfilter")
             })
             .filter_map(|o| o.get("config")?.as_dictionary()?.get("script")?.as_string())
-            .any(|script| script.trim_end().ends_with(&needle))
+            .map(str::trim_end)
+            .any(|script| script.ends_with(&current) || script.ends_with(&through_shell))
     }
 
     fn arr(&mut self, key: &str) -> Result<&mut Vec<Value>> {

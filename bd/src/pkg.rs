@@ -283,37 +283,67 @@ const TEXT_VIEW_OBJECTS: [&str; 2] = [
     "B2E8C4A6-1D93-4F57-A0B8-6C3E9F1A7D52",
 ];
 
-/// Give an installed workflow the Text View objects, and wire Option-Return from
-/// every search that already has a Command-Return pronunciation action.
-fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
-    let [action, _] = TEXT_VIEW_OBJECTS;
-    let root = dict(wf)?;
-    let find = |r: &Dictionary, uid: &str| {
-        r.get("objects").and_then(Value::as_array).and_then(|a| {
-            a.iter()
-                .find(|o| uid_of(o).as_deref() == Some(uid))
-                .cloned()
-        })
-    };
-    let Some(new_root) = new.as_dictionary().filter(|n| find(n, action).is_some()) else {
-        return Ok(());
-    };
-    for uid in TEXT_VIEW_OBJECTS {
-        let Some(obj) = find(new_root, uid).filter(|_| find(root, uid).is_none()) else {
+fn find_object<'a>(root: &'a Dictionary, uid: &str) -> Option<&'a Value> {
+    root.get("objects")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|o| uid_of(o).as_deref() == Some(uid))
+}
+
+fn object_type(object: &Value) -> Option<&str> {
+    object.as_dictionary()?.get("type")?.as_string()
+}
+
+/// Copy each of `uids` the installed workflow lacks, with its canvas entry and connections,
+/// from the release's plist.
+fn add_objects(root: &mut Dictionary, new_root: &Dictionary, uids: &[&str]) {
+    for uid in uids {
+        let Some(obj) = find_object(new_root, uid).filter(|_| find_object(root, uid).is_none())
+        else {
             continue;
         };
         if let Some(Value::Array(objs)) = root.get_mut("objects") {
-            objs.push(obj);
+            objs.push(obj.clone());
         }
         for key in ["uidata", "connections"] {
             let from = new_root.get(key).and_then(Value::as_dictionary);
             if let (Some(v), Some(Value::Dictionary(to))) =
                 (from.and_then(|f| f.get(uid)), root.get_mut(key))
             {
-                to.insert(uid.into(), v.clone());
+                to.insert((*uid).into(), v.clone());
             }
         }
     }
+}
+
+fn connection(destination: &str, modifiers: i64) -> Value {
+    let mut c = Dictionary::new();
+    c.insert("destinationuid".into(), Value::String(destination.into()));
+    c.insert("modifiers".into(), Value::Integer(modifiers.into()));
+    c.insert("modifiersubtext".into(), Value::String(String::new()));
+    c.insert("vitoclose".into(), Value::Boolean(false));
+    Value::Dictionary(c)
+}
+
+fn connects_to(c: &Value, destination: &str) -> bool {
+    c.as_dictionary()
+        .and_then(|c| c.get("destinationuid"))
+        .and_then(Value::as_string)
+        == Some(destination)
+}
+
+/// Give an installed workflow the Text View objects, and wire Option-Return from
+/// every search that already has a Command-Return pronunciation action.
+fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
+    let [action, _] = TEXT_VIEW_OBJECTS;
+    let root = dict(wf)?;
+    let Some(new_root) = new
+        .as_dictionary()
+        .filter(|n| find_object(n, action).is_some())
+    else {
+        return Ok(());
+    };
+    add_objects(root, new_root, &TEXT_VIEW_OBJECTS);
     let is_mod = |c: &Value, m: i64| {
         c.as_dictionary()
             .and_then(|c| c.get("modifiers"))
@@ -323,23 +353,104 @@ fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
     if let Some(Value::Dictionary(conns)) = root.get_mut("connections") {
         for (src, list) in conns.iter_mut() {
             let Value::Array(list) = list else { continue };
-            let wired = list.iter().any(|c| {
-                c.as_dictionary()
-                    .and_then(|c| c.get("destinationuid"))
-                    .and_then(Value::as_string)
-                    == Some(action)
-            });
+            let wired = list.iter().any(|c| connects_to(c, action));
             if src != action && !wired && list.iter().any(|c| is_mod(c, graph::CMD)) {
-                let mut c = Dictionary::new();
-                c.insert("destinationuid".into(), Value::String(action.into()));
-                c.insert("modifiers".into(), Value::Integer(graph::ALT.into()));
-                c.insert("modifiersubtext".into(), Value::String(String::new()));
-                c.insert("vitoclose".into(), Value::Boolean(false));
-                list.push(Value::Dictionary(c));
+                list.push(connection(action, graph::ALT));
             }
         }
     }
     Ok(())
+}
+
+/// Turn the plain `.dict-factory-reset` keyword into the release's script filter, whose rows
+/// replace the old confirmation dialog. A keyword the user renamed stays renamed.
+fn update_reset_keyword(root: &mut Dictionary, new_root: &Dictionary) {
+    let Some(new) = find_object(new_root, graph::RESET_KEYWORD)
+        .filter(|o| object_type(o) == Some("alfred.workflow.input.scriptfilter"))
+    else {
+        return;
+    };
+    let Some(old) = root
+        .get_mut("objects")
+        .and_then(Value::as_array_mut)
+        .and_then(|objs| {
+            objs.iter_mut().find(|o| {
+                uid_of(o).as_deref() == Some(graph::RESET_KEYWORD)
+                    && object_type(o) == Some("alfred.workflow.input.keyword")
+            })
+        })
+    else {
+        return;
+    };
+    let keyword = old
+        .as_dictionary()
+        .and_then(|o| o.get("config")?.as_dictionary()?.get("keyword"))
+        .filter(|k| k.as_string().is_some_and(|k| !k.trim().is_empty()))
+        .cloned();
+    let mut replacement = new.clone();
+    if let (Some(keyword), Some(config)) = (
+        keyword,
+        replacement
+            .as_dictionary_mut()
+            .and_then(|o| o.get_mut("config"))
+            .and_then(Value::as_dictionary_mut),
+    ) {
+        config.insert("keyword".into(), keyword);
+    }
+    *old = replacement;
+}
+
+/// Make the import notification show the line `bd import` prints, so it depends on the result.
+fn update_import_notification(root: &mut Dictionary, new_root: &Dictionary) {
+    let Some(new) = find_object(new_root, graph::IMPORT_NOTIFICATION)
+        .and_then(|o| o.as_dictionary()?.get("config")?.as_dictionary())
+    else {
+        return;
+    };
+    let Some(config) = root
+        .get_mut("objects")
+        .and_then(Value::as_array_mut)
+        .and_then(|objs| {
+            objs.iter_mut()
+                .find(|o| uid_of(o).as_deref() == Some(graph::IMPORT_NOTIFICATION))
+        })
+        .and_then(|o| {
+            o.as_dictionary_mut()?
+                .get_mut("config")?
+                .as_dictionary_mut()
+        })
+    else {
+        return;
+    };
+    for k in ["title", "text", "onlyshowifquerypopulated"] {
+        if let Some(v) = new.get(k) {
+            config.insert(k.into(), v.clone());
+        }
+    }
+}
+
+/// Add the factory reset's result notification and wire the reset script to it.
+fn add_reset_notification(root: &mut Dictionary, new_root: &Dictionary) {
+    add_objects(root, new_root, &[graph::RESET_NOTIFICATION]);
+    if find_object(root, graph::RESET_NOTIFICATION).is_none()
+        || find_object(root, graph::RESET_ACTION).is_none()
+    {
+        return;
+    }
+    let Some(Value::Dictionary(conns)) = root.get_mut("connections") else {
+        return;
+    };
+    if !conns.contains_key(graph::RESET_ACTION) {
+        conns.insert(graph::RESET_ACTION.into(), Value::Array(vec![]));
+    }
+    if let Some(Value::Array(list)) = conns.get_mut(graph::RESET_ACTION) {
+        if !list
+            .iter()
+            .any(|c| connects_to(c, graph::RESET_NOTIFICATION))
+        {
+            list.push(connection(graph::RESET_NOTIFICATION, 0));
+        }
+    }
 }
 
 // The argument object identifies the two-stage lookup route in older plists.
@@ -374,8 +485,20 @@ fn update_legacy_lookup(root: &mut Dictionary) {
     }
 }
 
-/// Make an installed workflow's own plist use the new scripts, leaving every
-/// dictionary, keyword and hotkey it holds untouched. Callers hold [`graph::lock_workflow`].
+/// Point a dictionary's own search object at `bd`, if its script is still the generated one.
+fn update_dictionary_search(config: &mut Dictionary) {
+    if let Some(id) = config
+        .get("script")
+        .and_then(Value::as_string)
+        .and_then(graph::legacy_search_id)
+    {
+        let script = graph::search_script(id);
+        config.insert("script".into(), Value::String(script));
+    }
+}
+
+/// Make an installed workflow's own plist use the new scripts and objects, keeping every
+/// dictionary, keyword and hotkey it holds. Callers hold [`graph::lock_workflow`].
 fn patch_plist(path: &Path, new: &Value) -> Result<()> {
     let mut wf = Value::from_file(path)?;
     let new_objs: Vec<Value> = new
@@ -388,6 +511,14 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
         for o in objs.iter_mut() {
             let Some(uid) = uid_of(o) else { continue };
             let Some(n) = new_objs.iter().find(|n| uid_of(n).as_deref() == Some(&uid)) else {
+                // an object `bd import` added, under an id of its own
+                if let Some(config) = o
+                    .as_dictionary_mut()
+                    .and_then(|d| d.get_mut("config"))
+                    .and_then(Value::as_dictionary_mut)
+                {
+                    update_dictionary_search(config);
+                }
                 continue;
             };
             let (Some(oc), Some(nc)) = (
@@ -422,6 +553,12 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
         }
     }
     update_legacy_lookup(dict(&mut wf)?);
+    if let Some(new_root) = new.as_dictionary() {
+        let root = dict(&mut wf)?;
+        update_reset_keyword(root, new_root);
+        update_import_notification(root, new_root);
+        add_reset_notification(root, new_root);
+    }
     add_text_view(&mut wf, new)?;
     if let Some(v) = new.as_dictionary().and_then(|d| d.get("version")) {
         dict(&mut wf)?.insert("version".into(), v.clone());
@@ -671,6 +808,236 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    /// The released workflow before Alfred called `bd` directly and before AppleScript went.
+    const BEFORE: &[u8] = include_bytes!("../testdata/info-before-direct-bd.plist");
+    const LATEST: &[u8] = include_bytes!("../../info.plist");
+
+    /// The search script earlier versions generated for an imported dictionary.
+    fn generated_search(id: &str) -> String {
+        format!("open -g ./AlfredExtraPane.app\n\nquery=\"$1\"\n\n./search.sh \"$query\" \"{id}\"")
+    }
+
+    fn read(bytes: &[u8]) -> Value {
+        Value::from_reader_xml(bytes).unwrap()
+    }
+
+    fn config<'a>(wf: &'a Value, uid: &str) -> &'a plist::Dictionary {
+        super::find_object(wf.as_dictionary().unwrap(), uid)
+            .unwrap()
+            .as_dictionary()
+            .unwrap()["config"]
+            .as_dictionary()
+            .unwrap()
+    }
+
+    fn scripts(wf: &Value) -> Vec<String> {
+        wf.as_dictionary().unwrap()["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.as_dictionary()?.get("config")?.as_dictionary())
+            .filter_map(|c| c.get("script")?.as_string().map(String::from))
+            .collect()
+    }
+
+    fn edges(wf: &Value, from: &str, to: &str) -> usize {
+        wf.as_dictionary().unwrap()["connections"]
+            .as_dictionary()
+            .unwrap()
+            .get(from)
+            .and_then(Value::as_array)
+            .map_or(0, |l| {
+                l.iter().filter(|c| super::connects_to(c, to)).count()
+            })
+    }
+
+    /// An install of the previous release with two imported dictionaries (one search edited by
+    /// hand) and a renamed reset keyword, upgraded `times` times.
+    fn upgraded_install(t: &Tmp, times: usize) -> (Value, String, String) {
+        let path = t.0.join(PLIST);
+        std::fs::write(&path, BEFORE).unwrap();
+        let mut g = crate::graph::Graph::load(&path).unwrap();
+        let plain = g
+            .new_script_filter("search A", &generated_search("book-a"), "A")
+            .unwrap();
+        let edited = format!("echo mine\n{}", generated_search("book-b"));
+        let custom = g.new_script_filter("search B", &edited, "B").unwrap();
+        g.save().unwrap();
+        let mut wf = Value::from_file(&path).unwrap();
+        for o in wf.as_dictionary_mut().unwrap()["objects"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if uid_of(o).as_deref() == Some(crate::graph::RESET_KEYWORD) {
+                o.as_dictionary_mut().unwrap()["config"]
+                    .as_dictionary_mut()
+                    .unwrap()
+                    .insert("keyword".into(), ".wipe".into());
+            }
+        }
+        wf.to_file_xml(&path).unwrap();
+        for _ in 0..times {
+            patch_plist(&path, &read(LATEST)).unwrap();
+        }
+        (Value::from_file(&path).unwrap(), plain, custom)
+    }
+
+    #[test]
+    fn upgrading_makes_every_stock_object_call_bd_without_applescript() {
+        let t = Tmp::new();
+        let (wf, plain, custom) = upgraded_install(&t, 1);
+        let all = scripts(&wf);
+        for gone in ["osascript", "./lookup.sh"] {
+            assert!(all.iter().all(|s| !s.contains(gone)), "{gone}: {all:?}");
+        }
+        let lookup = crate::graph::LOOKUP_INPUT;
+        assert_eq!(
+            config(&wf, lookup)["script"],
+            config(&read(LATEST), lookup)["script"]
+        );
+        assert_eq!(
+            config(&wf, &plain)["script"].as_string(),
+            Some(crate::graph::search_script("book-a").as_str())
+        );
+        // a search the user edited is theirs; `search.sh` still ships for it
+        assert!(config(&wf, &custom)["script"]
+            .as_string()
+            .unwrap()
+            .starts_with("echo mine"));
+        let g = crate::graph::Graph::load(t.0.join(PLIST)).unwrap();
+        assert!(g.has_search_for("book-a") && g.has_search_for("book-b"));
+    }
+
+    #[test]
+    fn upgrading_replaces_the_reset_dialog_and_adds_the_result_notifications_once() {
+        use crate::graph::{IMPORT_NOTIFICATION, RESET_ACTION, RESET_KEYWORD, RESET_NOTIFICATION};
+        let t = Tmp::new();
+        let (wf, ..) = upgraded_install(&t, 2);
+        let root = wf.as_dictionary().unwrap();
+        let reset = super::find_object(root, RESET_KEYWORD).unwrap();
+        assert_eq!(
+            super::object_type(reset),
+            Some("alfred.workflow.input.scriptfilter")
+        );
+        assert_eq!(
+            config(&wf, RESET_KEYWORD)["keyword"].as_string(),
+            Some(".wipe")
+        );
+        assert!(config(&wf, RESET_KEYWORD)["script"]
+            .as_string()
+            .unwrap()
+            .contains("\"arg\": \"delete\""));
+        assert_eq!(edges(&wf, RESET_KEYWORD, RESET_ACTION), 1);
+        assert_eq!(edges(&wf, RESET_ACTION, RESET_NOTIFICATION), 1);
+        let added = root["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| uid_of(o).as_deref() == Some(RESET_NOTIFICATION))
+            .count();
+        assert_eq!(added, 1);
+        assert!(root["uidata"]
+            .as_dictionary()
+            .unwrap()
+            .contains_key(RESET_NOTIFICATION));
+        for uid in [IMPORT_NOTIFICATION, RESET_NOTIFICATION] {
+            assert_eq!(config(&wf, uid)["text"].as_string(), Some("{query}"));
+            assert_eq!(
+                config(&wf, uid)["onlyshowifquerypopulated"].as_boolean(),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn a_factory_reset_accepts_the_upgraded_and_the_previous_backup() {
+        for patched in [true, false] {
+            let t = Tmp::new();
+            let backup = t.0.join("info.plist.orig");
+            std::fs::write(&backup, BEFORE).unwrap();
+            if patched {
+                patch_plist(&backup, &read(LATEST)).unwrap();
+            }
+            std::fs::write(t.0.join(PLIST), LATEST).unwrap();
+            let data =
+                crate::store::DataDir::create(t.0.join("Workflow Data").join(BUNDLE_ID)).unwrap();
+            crate::reset::run(&data, &t.0).unwrap();
+        }
+    }
+
+    /// Run the script of object `uid` of the shipped plist, as Alfred would, in a folder whose
+    /// `bd` is `bd`; returns what it printed and the arguments `bd` was given.
+    fn run_script(uid: &str, arg: &str, bd: &str) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tmp::new();
+        for (name, body) in [
+            ("setup.sh", "echo setup output".to_string()),
+            ("bd", format!("echo \"$*\" >> calls\n{bd}")),
+        ] {
+            let p = t.0.join(name);
+            std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let wf = read(LATEST);
+        let script = config(&wf, uid)["script"].as_string().unwrap().to_string();
+        // `bash` reads the freshly written stubs; retry if another test's fork still holds one open
+        let out = (0..100)
+            .find_map(|_| {
+                let out = std::process::Command::new("/bin/bash")
+                    .args(["-c", &script, "bash", arg])
+                    .current_dir(&t.0)
+                    .env("alfred_workflow_data", t.0.join("data"))
+                    .output()
+                    .unwrap();
+                if String::from_utf8_lossy(&out.stderr).contains("Text file busy") {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let _ = std::fs::remove_file(t.0.join("calls"));
+                    return None;
+                }
+                Some(out)
+            })
+            .unwrap();
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            std::fs::read_to_string(t.0.join("calls")).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn the_import_and_reset_scripts_print_only_the_result_line() {
+        let ok = "echo 'it worked'";
+        let failed = "echo 'Import failed: why'; exit 1";
+        let crashed = "exit 134";
+        let import = "29F7F338-2B96-43C0-A429-19810757504C";
+        assert_eq!(run_script(import, "/d", ok).0, "it worked");
+        assert_eq!(run_script(import, "/d", failed).0, "Import failed: why");
+        assert!(run_script(import, "/d", crashed)
+            .0
+            .starts_with("Import failed"));
+        let reset = crate::graph::RESET_ACTION;
+        let (shown, calls) = run_script(reset, "delete", ok);
+        assert_eq!(shown, "it worked");
+        assert!(calls.starts_with("factory-reset "), "{calls}");
+        assert!(run_script(reset, "delete", crashed)
+            .0
+            .starts_with("Factory reset failed"));
+        for other in ["cancel", ""] {
+            assert_eq!(run_script(reset, other, ok), (String::new(), String::new()));
+        }
+    }
+
+    #[test]
+    fn the_lookup_script_runs_setup_once_and_hands_the_query_to_bd() {
+        let (out, calls) = run_script(crate::graph::LOOKUP_INPUT, "run away", "echo '{}'");
+        assert_eq!(out, "{}\n");
+        assert_eq!(calls, "lookup run away\n");
+    }
+
+    #[test]
+    fn the_shipped_workflow_holds_no_applescript() {
+        assert!(!std::str::from_utf8(LATEST).unwrap().contains("osascript"));
     }
 
     #[test]

@@ -12,9 +12,10 @@ pub enum Objects {
     Skip,
 }
 
-/// Import the dictionary at `dict_path`; the same source is rebuilt in place.
+/// Import the dictionary at `dict_path`; the same source is rebuilt in place. Returns the
+/// line that says what was imported.
 /// Holds the data folder shared throughout, so a factory reset never runs halfway through.
-pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects) -> Result<()> {
+pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects) -> Result<String> {
     import_with_paths(data, wf_dir, dict_path, objects, dict::all_paths)
 }
 
@@ -24,7 +25,7 @@ fn import_with_paths(
     dict_path: &Path,
     objects: Objects,
     installed: impl FnOnce() -> Vec<std::path::PathBuf>,
-) -> Result<()> {
+) -> Result<String> {
     let _writing = share_data(data)?;
     let info = dict::read_info(dict_path)?;
     let id = dict::id_of(&info);
@@ -71,7 +72,7 @@ fn import_with_paths(
         )
     };
     ui::notify(data, &title, &detail);
-    Ok(())
+    Ok(format!("{title}: {detail}"))
 }
 
 /// Add the keyword, hotkey, fallback and wiring for one dictionary to the workflow at `plist`.
@@ -80,13 +81,7 @@ pub fn create_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<()>
     let junction = wf.new_junction()?;
     let hotkey = wf.new_hotkey(name)?;
     let fallback = wf.new_fallback(name, &format!("search {name}"))?;
-    let sf = wf.new_script_filter(
-        &format!("search {name}"),
-        &format!(
-            "open -g ./AlfredExtraPane.app\n\nquery=\"$1\"\n\n./search.sh \"$query\" \"{id}\""
-        ),
-        name,
-    )?;
+    let sf = wf.new_script_filter(&format!("search {name}"), &graph::search_script(id), name)?;
     let label = |wf: &Graph, l: &str| {
         wf.uid_with_label(l)
             .with_context(|| format!("workflow object '{l}' not found"))

@@ -34,7 +34,7 @@ fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<
     if let Err(e) = &r {
         let _ = std::fs::write(Job::Setup.failed_path(data), format!("{e}"));
         ui::log_line(data, &format!("SETUP ERROR: {e:?}"));
-        // a user who already has dictionaries gets no repeated pop-up on each retry
+        // a user who already has dictionaries keeps the status file as it was
         if imported_ids(data).map_or(true, |ids| ids.is_empty()) {
             ui::notify(data, "Setup failed", &format!("{e}"));
         }
