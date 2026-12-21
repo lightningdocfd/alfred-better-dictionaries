@@ -71,7 +71,7 @@ matches to prefixes and gives rare words more weight than common or function wor
 
 **Dependencies.** `bd` builds from a handful of well-known crates, and CI runs
 `cargo deny` (advisories, licenses, sources) on every push, and a release is
-published only when formatting, clippy (warnings denied), the tests on Linux and
+published only when formatting, clippy (warnings denied) and the tests on Linux and
 macOS, the audit and shellcheck all pass, so an unmaintained or vulnerable
 dependency blocks the release. Search results and the generated
 HTML were verified byte-identical across the last dependency upgrade.

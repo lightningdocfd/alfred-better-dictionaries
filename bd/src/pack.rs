@@ -156,6 +156,21 @@ pub fn index_ok(data: &DataDir, id: &str) -> bool {
     open_paired(data, id).is_some()
 }
 
+/// True if lookup's automatic repair cannot bring the dictionary back, so only a re-import can:
+/// its index does not open and there is no readable pack or legacy HTML folder to rebuild from,
+/// or a migration failed recently.
+pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
+    if index_ok(data, id) {
+        return false;
+    }
+    let rebuildable = File::open(data.pack(id)).is_ok() || data.legacy_html(id).is_dir();
+    !rebuildable
+        || crate::store::modified_within(
+            &crate::store::Job::Migrate.failed_path(data),
+            crate::retry::MIGRATE_RETRY_SECS,
+        )
+}
+
 /// Delete temp files a crashed build left in the dictionary's folder. Callers hold the
 /// dictionary's lock, so no live writer owns them.
 fn remove_stale_temps(data: &DataDir, id: &str) {
@@ -216,15 +231,16 @@ impl Publish {
     }
 }
 
-/// Build the pack and index under the dictionary lock, reserve the registry entry and publish.
+/// Build the pack and index under the dictionary lock, then call `register` with the publish
+/// step: it checks the registry, runs the step, and records the entry only once that succeeds.
 pub fn pack_import<T>(
     data: &DataDir,
     id: &str,
     words: Vec<(String, Vec<String>)>,
-    reserve: impl FnOnce() -> Result<T>,
+    register: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<(usize, T)> {
     let _lock = lock_dict(data, id)?;
-    build_and_publish(data, id, words, reserve)
+    build_and_publish(data, id, words, register)
 }
 
 /// Build and publish fixture data without a registry entry.
@@ -234,7 +250,7 @@ pub fn pack_and_index(
     id: &str,
     words: Vec<(String, Vec<String>)>,
 ) -> Result<usize> {
-    pack_import(data, id, words, || Ok(())).map(|(n, ())| n)
+    pack_import(data, id, words, |publish| publish()).map(|(n, ())| n)
 }
 
 /// Pack the definitions from `read` only if the dictionary still has
@@ -249,7 +265,7 @@ pub fn pack_and_index_if_unpacked(
     if data.pack(id).exists() {
         return Ok(None);
     }
-    build_and_publish(data, id, read()?, || Ok(())).map(|(n, ())| Some(n))
+    build_and_publish(data, id, read()?, |publish| publish()).map(|(n, ())| Some(n))
 }
 
 /// Create the dictionary's folder, take its writer lock and clear what a crashed writer left.
@@ -265,7 +281,7 @@ fn build_and_publish<T>(
     data: &DataDir,
     id: &str,
     words: Vec<(String, Vec<String>)>,
-    reserve: impl FnOnce() -> Result<T>,
+    register: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<(usize, T)> {
     let publish = Publish {
         pack_tmp: temp_path(&data.pack(id)),
@@ -330,10 +346,9 @@ fn build_and_publish<T>(
     ui::notify(data, "Writing the search index", "almost done…");
     builder.set_pack_len(offset);
     builder.finish(&publish.index_new)?;
-    let reserved = reserve()?;
-    publish.run(&PUBLISH)?;
+    let registered = register(&|| publish.run(&PUBLISH))?;
     prog.done();
-    Ok((total, reserved))
+    Ok((total, registered))
 }
 
 /// Rebuild only the search index of a dictionary from its existing pack

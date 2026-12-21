@@ -255,7 +255,9 @@ fn execute(command: Command) -> Result<()> {
             if !no_orig {
                 reset::save_original(&wf_dir)?;
             }
-            migrate::stop_old_server(&data_dir(None, &wf_dir)?, &wf_dir);
+            if let Ok(data) = data_dir(None, &wf_dir) {
+                migrate::stop_old_server(&data, &wf_dir);
+            }
             Ok(())
         }
         Command::Search { id, query, data } => {
@@ -397,7 +399,7 @@ fn list_unimported(
                 );
                 if !imported.contains(&id) {
                     items.push(json!({"title": name, "arg": arg}));
-                } else if !crate::pack::index_ok(data, &id) {
+                } else if crate::pack::needs_reimport(data, &id) {
                     let sub = "Imported, but its search data is unavailable: select to re-import";
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
                 } else if unwired(&id) {
@@ -670,6 +672,42 @@ mod tests {
         import::import(&data, &root, Path::new(arg), Objects::Create).unwrap();
         assert!(crate::pack::index_ok(&data, id));
         assert_eq!(pick()["items"], json!([]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_picker_flags_only_dictionaries_that_lookup_cannot_repair() {
+        let root = std::env::temp_dir().join(format!("bd-picker-flag-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(root.join("data")).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../info.plist"),
+            root.join("info.plist"),
+        )
+        .unwrap();
+        let bundle = root.join("book.dictionary");
+        let id = "example-book";
+        crate::appledict::test_bundle(&bundle, "example.book", "Book", "book");
+        import::import(&data, &root, &bundle, Objects::Create).unwrap();
+        let offered = |data: &DataDir| {
+            list_unimported(data, &root, vec![bundle.clone()]).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(offered(&data), 0);
+        // a missing or stale index next to a readable pack is rebuilt by lookup
+        std::fs::remove_file(data.index(id)).unwrap();
+        assert_eq!(offered(&data), 0, "missing index");
+        std::fs::write(data.index(id), b"OLDMAGIC").unwrap();
+        assert_eq!(offered(&data), 0, "older index format");
+        // a recently failed migration means the repair does not work
+        std::fs::write(Job::Migrate.failed_path(&data), "boom").unwrap();
+        assert_eq!(offered(&data), 1, "failed repair");
+        std::fs::remove_file(Job::Migrate.failed_path(&data)).unwrap();
+        // no pack and no legacy pages: nothing to rebuild from
+        std::fs::remove_file(data.index(id)).unwrap();
+        std::fs::remove_file(data.pack(id)).unwrap();
+        assert_eq!(offered(&data), 1, "nothing to rebuild from");
         std::fs::remove_dir_all(root).unwrap();
     }
 

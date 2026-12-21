@@ -13,6 +13,6 @@ function deQuarantine {
 deQuarantine ./AlfredExtraPane.app
 deQuarantine ./bd
 
-./bd prepare-workflow "$@" || exit 1
+./bd prepare-workflow "$@" || echo "setup.sh: bd prepare-workflow failed; continuing" >&2
 defaults write com.runningwithcrayons.Alfred experimental.presssecretary -bool YES
 open ./AlfredExtraPane.app

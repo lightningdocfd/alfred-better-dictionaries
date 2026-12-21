@@ -38,17 +38,20 @@ fn import_with_paths(
     if words.is_empty() {
         bail!("{name} has no definitions; nothing was imported");
     }
-    let unique_legacy_source = || {
-        !installed().iter().any(|path| {
-            dict::read_info(path).is_ok_and(|info| {
-                dict::id_of(&info) == id
-                    && dict::name_of(&info) == name
-                    && dict::source_of(&info, path).is_ok_and(|other| other != source)
-            })
-        })
+    // Another installed source with the same id: any (not unique), or the same name too (still ambiguous).
+    let may_claim_legacy = |title_matches: bool| {
+        let mut others = installed().into_iter().filter_map(|path| {
+            let info = dict::read_info(&path).ok()?;
+            let other = dict::source_of(&info, &path).ok()?;
+            (dict::id_of(&info) == id && other != source).then(|| dict::name_of(&info))
+        });
+        match others.next() {
+            None => true,
+            Some(first) => title_matches && first != name && others.all(|n| n != name),
+        }
     };
-    let (n, added) = pack::pack_import(data, &id, words, || {
-        register_import(data, &name, &id, &source, unique_legacy_source)
+    let (n, added) = pack::pack_import(data, &id, words, |publish| {
+        register_import(data, &name, &id, &source, may_claim_legacy, publish)
     })?;
 
     if objects == Objects::Create {
@@ -197,6 +200,20 @@ mod tests {
         assert!(!std::fs::read_to_string(data.file("imported.json"))
             .unwrap()
             .contains("source"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_publish_that_fails_registers_nothing() {
+        let root = template_in_tmp("publish-fails");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let bundle = root.join("book.dictionary");
+        appledict::test_bundle(&bundle, "example.book", "Book", "book");
+        let id = "example-book";
+        // a non-empty folder where index.bin belongs cannot be removed
+        std::fs::create_dir_all(data.index(id).join("blocker")).unwrap();
+        assert!(import(&data, &root, &bundle, Objects::Skip).is_err());
+        assert!(crate::store::imported_ids(&data).unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

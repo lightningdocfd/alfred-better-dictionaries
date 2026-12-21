@@ -17,8 +17,12 @@ env:
 
 jobs:
   lint:
-    name: Lint (fmt, clippy)
-    runs-on: ubuntu-latest
+    name: Lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     timeout-minutes: 15
     env:
       RUSTFLAGS: -D warnings

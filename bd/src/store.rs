@@ -367,21 +367,24 @@ pub fn update_registry<T>(
     Ok(out)
 }
 
-/// Reserve an import's storage id for its source before publishing its files.
+/// Check an import's storage id against the registry under its lock, run `publish`, and only
+/// then record the entry, so a failed publish leaves no entry. `may_claim_legacy` is told
+/// whether a legacy entry's title equals `title` and says whether this source may take it over.
 pub fn register_import(
     data: &DataDir,
     title: &str,
     id: &str,
     source: &str,
-    unique_legacy_source: impl FnOnce() -> bool,
+    may_claim_legacy: impl FnOnce(bool) -> bool,
+    publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
-    register(data, title, id, Some(source), unique_legacy_source)
+    register(data, title, id, Some(source), may_claim_legacy, publish)
 }
 
 /// Register fixture data in the legacy registry format.
 #[cfg(test)]
 pub fn register_dict(data: &DataDir, title: &str, id: &str) -> Result<bool> {
-    register(data, title, id, None, || true)
+    register(data, title, id, None, |_| true, || Ok(()))
 }
 
 fn register(
@@ -389,43 +392,48 @@ fn register(
     title: &str,
     id: &str,
     source: Option<&str>,
-    unique_legacy_source: impl FnOnce() -> bool,
+    may_claim_legacy: impl FnOnce(bool) -> bool,
+    publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     if !is_safe_id(id) {
         bail!("'{id}' cannot name a dictionary folder");
     }
     update_registry(data, |items| {
-        if let Some(item) = items.iter_mut().find(|i| {
+        let existing = items.iter_mut().find(|i| {
             i["arg"]
                 .as_str()
                 .is_some_and(|arg| arg.eq_ignore_ascii_case(id))
-        }) {
-            let Some(source) = source else {
-                return Ok((false, false));
-            };
-            if item["arg"] == id && item["source"] == source {
-                return Ok((false, false));
-            }
-            // A legacy entry can be claimed by one installed source matching its id and label.
-            if item["arg"] == id
-                && item.get("source").is_none()
-                && item["title"] == title
-                && unique_legacy_source()
-            {
+        });
+        let Some(item) = existing else {
+            publish()?;
+            let mut item = json!({"title": title, "arg": id});
+            if let Some(source) = source {
                 item["source"] = json!(source);
-                return Ok((false, true));
             }
-            bail!(
-                "'{title}' maps to storage id '{id}', already used by {}",
-                item["title"]
-            );
+            items.push(item);
+            return Ok((true, true));
+        };
+        let Some(source) = source else {
+            return Ok((false, false));
+        };
+        if item["arg"] == id && item["source"] == source {
+            publish()?;
+            return Ok((false, false));
         }
-        let mut item = json!({"title": title, "arg": id});
-        if let Some(source) = source {
+        // A legacy entry (no recorded source) is claimed by the one installed source that maps to its id.
+        if item["arg"] == id
+            && item.get("source").is_none()
+            && may_claim_legacy(item["title"] == title)
+        {
+            publish()?;
             item["source"] = json!(source);
+            item["title"] = json!(title);
+            return Ok((false, true));
         }
-        items.push(item);
-        Ok((true, true))
+        bail!(
+            "'{title}' maps to storage id '{id}', already used by {}",
+            item["title"]
+        );
     })
 }
 
@@ -485,6 +493,37 @@ mod tests {
                 id: "oxford".into()
             }]
         );
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_entry_is_claimed_on_reimport_whatever_its_title() {
+        let data = tmp("legacy-claim");
+        std::fs::write(
+            registry_path(&data),
+            r#"{"items": [{"title": "Oxford X", "arg": "com-foo-x"}]}"#,
+        )
+        .unwrap();
+        let register = |title: &str, claim: bool| {
+            register_import(&data, title, "com-foo-x", "src", |_| claim, || Ok(()))
+        };
+        assert!(
+            register("Oxford X 2", false).is_err(),
+            "ambiguous, new title"
+        );
+        assert!(register("Oxford X 2", true).is_ok());
+        let items = read_registry(&data).unwrap()["items"].clone();
+        assert_eq!(items[0]["title"], "Oxford X 2");
+        assert_eq!(items[0]["source"], "src");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_publish_leaves_no_registry_entry() {
+        let data = tmp("publish-fails");
+        let err = register_import(&data, "New", "new", "src", |_| true, || bail!("disk"));
+        assert!(err.is_err());
+        assert!(imported_ids(&data).unwrap().is_empty());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
