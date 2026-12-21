@@ -554,6 +554,7 @@ mod tests {
                     name: format!("n{i}"),
                     off: i as u64 * 10,
                     len: 10,
+                    ..Default::default()
                 },
                 full_terms: ft,
                 shown: Default::default(),

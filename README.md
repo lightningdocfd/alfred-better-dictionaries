@@ -36,7 +36,10 @@ memory-mapped index (`index.bin`, 37 MB, which includes each entry's
 precomputed result line so a lookup parses no HTML). The HTML shown in Alfred's preview
 is generated on demand for the handful of results on screen and cached. That
 is 929 MB down to 116 MB, and the 480 MB of HTML becomes the 79 MB pack, about
-6× smaller, with nothing pre-rendered.
+6× smaller, with nothing pre-rendered. (These figures predate block
+compression: definitions are now compressed together in blocks of about 64 KB
+rather than one by one, which makes the pack less than half that size on test
+data; it has not been re-measured on the New Oxford American Dictionary.)
 
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),

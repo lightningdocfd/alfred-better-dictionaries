@@ -68,9 +68,12 @@ pub struct DocRec {
     pub forms: String,
     /// file name of the cached html (`<hex>.html`)
     pub name: String,
-    /// position of this definition's gzip member in `defs.pack`
+    /// position in `defs.pack` of the gzip block holding the definition
     pub off: u64,
     pub len: u64,
+    /// the definition within the inflated block
+    pub start: u64,
+    pub size: u64,
 }
 
 /// An entry's result line and pronunciation as [`display`] derives them, computed at index time
@@ -145,6 +148,8 @@ pub fn prepare(sel: &Sel, word: &str, name: &str, definition: &str) -> Prepared 
             name: name.to_string(),
             off: 0,
             len: 0,
+            start: 0,
+            size: 0,
         },
         full_terms,
         shown: Shown {

@@ -1,12 +1,11 @@
 //! The rendered-page cache: definitions are read from the pack and written once as the real
 //! `.html` files Alfred (quicklook, the extra pane, "open") needs.
 use crate::index::DocView;
-use crate::pack::gunzip_member;
+use crate::pack::read_from_pack;
 use crate::store::{modified_within, write_atomic_with, DataDir, Durability};
 use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -39,15 +38,9 @@ pub fn pack_rev(pack: &File) -> Result<String> {
     ))
 }
 
-/// The definition's HTML, from its gzip member in the open pack.
+/// The definition's HTML, from its block in the open pack.
 pub fn read_definition(pack: &File, d: &DocView<'_>) -> Result<Vec<u8>> {
-    if d.off.saturating_add(d.len) > pack.metadata().context("defs.pack")?.len() {
-        bail!("definition lies outside defs.pack");
-    }
-    let mut buf = vec![0u8; usize::try_from(d.len)?];
-    pack.read_exact_at(&mut buf, d.off)
-        .context("reading defs.pack")?;
-    let (html, _) = gunzip_member(&buf)?;
+    let html = read_from_pack(pack, d.off, d.len, d.start, d.size)?;
     if !names_title(&html, d.title) {
         bail!("defs.pack does not match the index (rebuilt during this lookup?)");
     }
@@ -299,6 +292,8 @@ mod tests {
                 name,
                 off: 0,
                 len: 0,
+                start: 0,
+                size: 0,
             };
             assert!(materialize(&data, "d", "r1", &d, b"x").is_err(), "{name}");
         }
