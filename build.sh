@@ -15,6 +15,14 @@ PANE_SHA256=093be1cda8b2092c125d89f278f2379559b51e0224ff8375d3726a27f0c0cd83
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Replace the local pane only once the new one is wholly beside it, on the same volume.
+install_pane() {
+  rm -rf AlfredExtraPane.app.new
+  cp -R "$1" AlfredExtraPane.app.new
+  rm -rf AlfredExtraPane.app
+  mv AlfredExtraPane.app.new AlfredExtraPane.app
+}
+
 if [ ! -d AlfredExtraPane.app ]; then
   curl -fsSL "$PANE_URL" -o "$tmp/aep.zip"
   actual=$(shasum -a 256 "$tmp/aep.zip" | cut -d' ' -f1)
@@ -23,7 +31,7 @@ if [ ! -d AlfredExtraPane.app ]; then
     exit 1
   fi
   unzip -q "$tmp/aep.zip" -d "$tmp/x"
-  mv "$tmp/x/AlfredExtraPane.app" .
+  install_pane "$tmp/x/AlfredExtraPane.app"
 fi
 
 # Repair and slim the pane. Every step is safe to repeat, so a local copy that an earlier build
@@ -83,8 +91,7 @@ for code in \
   codesign --force --sign - "$code"
 done
 codesign --verify --deep --strict "$app"
-rm -rf AlfredExtraPane.app
-mv "$app" .
+install_pane "$app"
 
 rm -f ./*.alfredworkflow
 # bd package only empties a folder it built (marked .bd-package) and refuses any other

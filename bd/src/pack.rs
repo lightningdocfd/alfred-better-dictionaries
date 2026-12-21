@@ -18,6 +18,12 @@ use std::path::PathBuf;
 
 /// Definitions prepared and indexed per parallel batch.
 const CHUNK: usize = 2000;
+/// A reindex batch also ends here, so a pack of very large definitions is not held 2000 at a time.
+const CHUNK_BYTES: usize = 64 << 20;
+
+fn batch_full(definitions: usize, bytes: usize) -> bool {
+    definitions >= CHUNK || bytes >= CHUNK_BYTES
+}
 
 /// Largest definition accepted when decompressing, a guard against corrupt or hostile packs.
 pub const MAX_DEFINITION_BYTES: u64 = 64 << 20;
@@ -582,7 +588,8 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     while pos < buf.len() {
         // decode members up to about CHUNK definitions, remembering where each one sits
         let mut chunk: Vec<Stored> = vec![];
-        while pos < buf.len() && chunk.len() < CHUNK {
+        let mut bytes = 0;
+        while pos < buf.len() && !batch_full(chunk.len(), bytes) {
             let damaged = || format!("corrupt member at byte {pos} of {}", pack_path.display());
             let (member, consumed) = gunzip_member(&buf[pos..]).with_context(damaged)?;
             let definitions = if old {
@@ -594,6 +601,7 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
                 split_block(&member).with_context(damaged)?
             };
             for (start, raw) in definitions {
+                bytes += raw.len();
                 let defn = String::from_utf8_lossy(raw).into_owned();
                 let word = title_of(&defn).unwrap_or_default();
                 let name = namer.next(&word);
@@ -1354,5 +1362,12 @@ mod tests {
             "and vouched for at once"
         );
         std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_reindex_batch_ends_at_a_count_or_a_size() {
+        assert!(!batch_full(CHUNK - 1, CHUNK_BYTES - 1));
+        assert!(batch_full(CHUNK, 0));
+        assert!(batch_full(1, CHUNK_BYTES));
     }
 }
