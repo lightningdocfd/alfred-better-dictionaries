@@ -400,6 +400,30 @@ fn update_reset_keyword(root: &mut Dictionary, new_root: &Dictionary) {
     *old = replacement;
 }
 
+/// The reset row's subtext names the keyword in use; the release's text names the stock one.
+fn name_reset_keyword(root: &mut Dictionary) {
+    let Some(config) = root
+        .get_mut("objects")
+        .and_then(Value::as_array_mut)
+        .and_then(|objs| {
+            objs.iter_mut()
+                .find(|o| uid_of(o).as_deref() == Some(graph::RESET_KEYWORD))
+        })
+        .and_then(|o| {
+            o.as_dictionary_mut()?
+                .get_mut("config")?
+                .as_dictionary_mut()
+        })
+    else {
+        return;
+    };
+    let keyword = config.get("keyword").and_then(Value::as_string);
+    if let Some(keyword) = keyword.filter(|k| !k.trim().is_empty()) {
+        let subtext = format!("keyword: '{keyword}'");
+        config.insert("subtext".into(), Value::String(subtext));
+    }
+}
+
 /// Make the import notification show the line `bd import` prints, so it depends on the result.
 fn update_import_notification(root: &mut Dictionary, new_root: &Dictionary) {
     let Some(new) = find_object(new_root, graph::IMPORT_NOTIFICATION)
@@ -556,6 +580,7 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
     if let Some(new_root) = new.as_dictionary() {
         let root = dict(&mut wf)?;
         update_reset_keyword(root, new_root);
+        name_reset_keyword(root);
         update_import_notification(root, new_root);
         add_reset_notification(root, new_root);
     }
@@ -924,6 +949,10 @@ mod tests {
         assert_eq!(
             config(&wf, RESET_KEYWORD)["keyword"].as_string(),
             Some(".wipe")
+        );
+        assert_eq!(
+            config(&wf, RESET_KEYWORD)["subtext"].as_string(),
+            Some("keyword: '.wipe'")
         );
         assert!(config(&wf, RESET_KEYWORD)["script"]
             .as_string()

@@ -21,7 +21,7 @@ pub const LOOKUP_INPUT: &str = "18D17FBB-4E03-4E94-9802-19E31E8C516C";
 /// The browser opener’s stable Alfred object ID.
 pub const LOOKUP_OPENER: &str = "07542750-62D5-4658-B992-090595513ACF";
 
-/// The `.dict-factory-reset` script filter (a plain keyword before `bd` 0.11).
+/// The `.dict-factory-reset` script filter (a plain keyword in `bd` 0.9.0 and earlier).
 pub const RESET_KEYWORD: &str = "B1C33335-D970-4488-8953-913D6C7E3D6F";
 /// The script that runs the factory reset.
 pub const RESET_ACTION: &str = "402C89C1-C3F3-4786-9683-19ACD884E06E";
