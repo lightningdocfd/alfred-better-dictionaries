@@ -21,11 +21,11 @@ Python 3.14 + Meilisearch 1.6.1) on the New Oxford American Dictionary
 
 | | Original | Rust `bd` | |
 |---|---|---|---|
-| Import time | 47.3 s | 3.3–3.4 s | ~14× faster |
-| Disk per dictionary | 929 MB | 102 MB | ~9× smaller |
-| Peak memory during import | 1.13 GB | 0.45 GB | ~2.5× less |
-| Warm lookup (whole command, process start included) | 40–46 ms | 10–15 ms | ~3–4× faster |
-| First lookup after a fresh import | 56–198 ms (first call could return nothing) | 15–19 ms | |
+| Import time | 47.3 s | 3.5–3.7 s | ~13× faster |
+| Disk per dictionary | 929 MB | 116 MB | ~8× smaller |
+| Peak memory during import | 1.13 GB | 0.46 GB | ~2.5× less |
+| Warm lookup (whole command, process start included) | 40–46 ms | 5.7–6.5 ms | ~6–8× faster |
+| First lookup after a fresh import | 56–198 ms (first call could return nothing) | 9 ms | |
 | Background processes | permanent Meilisearch server | none | |
 | Runtime dependencies | Python, venv, `uv`, Meilisearch, first-run download | none | |
 
@@ -55,8 +55,10 @@ dependency blocks the release. Search results and the generated
 HTML were verified byte-identical across the last dependency upgrade.
 
 **Caveats.** Timings are from one machine. The Rust figures were re-measured
-on v0.10.0 (import: three runs; lookups: 100 runs each of six queries, timed as
-whole `bd lookup` commands, where an empty process already costs 2–4 ms). The
+on the current v0.10.0 build (import: four runs; lookups: 100 runs each of six
+queries, timed as whole `bd lookup` commands, where an empty process already
+costs 2.6 ms). The Rust lookups search the dictionary and the thesaurus together,
+as the workflow does by default; the original was measured on the dictionary alone. The
 original's figures are from the earlier head-to-head and were not re-run: its
 import time is a single run (it hung twice on Python 3.14 until a fork-safety
 workaround was set). The "first lookup" figures had a warm OS page cache. Natural-language
