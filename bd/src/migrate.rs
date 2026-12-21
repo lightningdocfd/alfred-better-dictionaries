@@ -26,7 +26,7 @@ fn keep_marker(data: &DataDir) -> std::path::PathBuf {
     data.file("migrate.keep-backup")
 }
 
-/// Remember `backup` for every later migration until one succeeds.
+/// Remember `backup` for every later migration: a later pack conversion must not delete what was kept.
 pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
     if backup == Backup::Keep {
         std::fs::write(keep_marker(data), "")?;
@@ -54,7 +54,6 @@ pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     let r = migrate_all(data, wf_dir, backup);
     match &r {
         Ok(()) => {
-            let _ = std::fs::remove_file(keep_marker(data));
             ui::notify(data, "Dictionaries upgraded", "search is ready");
         }
         Err(e) => {
@@ -350,10 +349,11 @@ mod tests {
         run(&data, &dir, Backup::Discard).unwrap();
         assert!(index_ok(&data, "old"));
         assert!(html.join("a.html").exists(), "the old pages were kept");
-        assert!(
-            !keep_marker(&data).exists(),
-            "forgotten once a migration succeeds"
-        );
+        // a later run, such as a pack format conversion, leaves the kept database alone
+        let db = data.file("db.premigrate");
+        std::fs::create_dir_all(&db).unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(db.exists(), "the backup outlives later migrations");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

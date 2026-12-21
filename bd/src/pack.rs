@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 /// Definitions prepared and indexed per parallel batch.
 const CHUNK: usize = 2000;
-/// A reindex batch also ends here, so a pack of very large definitions is not held 2000 at a time.
+/// A batch also ends here, so very large definitions are not held 2000 at a time.
 const CHUNK_BYTES: usize = 64 << 20;
 
 fn batch_full(definitions: usize, bytes: usize) -> bool {
@@ -503,7 +503,13 @@ fn build_and_publish<T>(
     let mut pack = publish.create_pack()?;
     let mut done = 0;
     loop {
-        let group: Vec<Doc> = docs.by_ref().take(CHUNK).collect();
+        let mut group: Vec<Doc> = vec![];
+        let mut bytes = 0;
+        while !batch_full(group.len(), bytes) {
+            let Some(doc) = docs.next() else { break };
+            bytes += doc.defn.len();
+            group.push(doc);
+        }
         if group.is_empty() {
             break;
         }
@@ -1365,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reindex_batch_ends_at_a_count_or_a_size() {
+    fn a_batch_ends_at_a_count_or_a_size() {
         assert!(!batch_full(CHUNK - 1, CHUNK_BYTES - 1));
         assert!(batch_full(CHUNK, 0));
         assert!(batch_full(1, CHUNK_BYTES));

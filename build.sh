@@ -17,10 +17,12 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Replace the local pane only once the new one is wholly beside it, on the same volume.
 install_pane() {
-  rm -rf AlfredExtraPane.app.new
+  rm -rf AlfredExtraPane.app.new AlfredExtraPane.app.old
   cp -R "$1" AlfredExtraPane.app.new
-  rm -rf AlfredExtraPane.app
+  # renames only, so the pane is never left half deleted
+  [ ! -d AlfredExtraPane.app ] || mv AlfredExtraPane.app AlfredExtraPane.app.old
   mv AlfredExtraPane.app.new AlfredExtraPane.app
+  rm -rf AlfredExtraPane.app.old
 }
 
 if [ ! -d AlfredExtraPane.app ]; then
