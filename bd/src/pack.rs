@@ -4,12 +4,10 @@ use crate::text::content_hash;
 use crate::{index, item, ui};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::LazyLock;
 
 /// Definitions prepared and indexed per parallel batch.
 const CHUNK: usize = 2000;
@@ -17,18 +15,19 @@ const CHUNK: usize = 2000;
 /// Largest definition accepted when decompressing, a guard against corrupt or hostile packs.
 pub const MAX_DEFINITION_BYTES: u64 = 64 << 20;
 
-static TITLE_RE: LazyLock<Result<Regex, regex::Error>> =
-    LazyLock::new(|| Regex::new(r#"d:title="(.*?)""#));
-
 /// The `d:title` of a definition's opening tag; an empty title counts as none, so migration
 /// and the pack builder accept exactly the same definitions.
 pub fn title_of(defn: &str) -> Option<String> {
-    TITLE_RE
-        .as_ref()
-        .ok()?
-        .captures(defn)
-        .map(|c| c[1].to_string())
-        .filter(|t| !t.is_empty())
+    const OPEN: &str = "d:title=\"";
+    let mut rest = defn;
+    loop {
+        rest = &rest[rest.find(OPEN)? + OPEN.len()..];
+        // a value does not run across lines: then this was not the attribute
+        let end = rest.find(['"', '\n'])?;
+        if rest[end..].starts_with('"') {
+            return (end > 0).then(|| rest[..end].to_string());
+        }
+    }
 }
 
 /// Definitions grouped by title, titles in first-seen order; definitions without a title are dropped.
@@ -731,6 +730,24 @@ mod tests {
             }
             std::fs::remove_dir_all(data.path()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_title_is_the_first_quoted_value_on_one_line() {
+        let title = |d: &str| title_of(d);
+        assert_eq!(title(r#"<d:entry d:title="a b">"#).as_deref(), Some("a b"));
+        assert_eq!(title(r#"d:title="x" d:title="y""#).as_deref(), Some("x"));
+        assert_eq!(
+            title("d:title=\"cut\noff d:title=\"next\"").as_deref(),
+            Some("next")
+        );
+        assert_eq!(
+            title(r#"d:title="" d:title="y""#),
+            None,
+            "empty counts as none"
+        );
+        assert_eq!(title(r#"d:title="unterminated"#), None);
+        assert_eq!(title("no title"), None);
     }
 
     #[test]

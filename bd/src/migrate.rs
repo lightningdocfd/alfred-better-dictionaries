@@ -5,9 +5,7 @@ use crate::pack::{
 use crate::store::{imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
-use regex::Regex;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 /// Whether migration keeps the old Meilisearch-era data (HTML folders, database) afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,8 +14,11 @@ pub enum Backup {
     Discard,
 }
 
-static BODY_RE: LazyLock<Result<Regex, regex::Error>> =
-    LazyLock::new(|| Regex::new(r"(?s)<body>(.*)</body>"));
+/// What lies between the first `<body>` and the last `</body>` of a legacy page.
+fn body_of(page: &str) -> Option<&str> {
+    let (_, rest) = page.split_once("<body>")?;
+    rest.rsplit_once("</body>").map(|(body, _)| body)
+}
 
 /// Marker recording that the old data must be kept, for a migration that runs later in the
 /// background (`bd upgrade --no-migrate --keep-backup`, or a retry after a failed run).
@@ -192,18 +193,15 @@ fn read_legacy_pages(
             .is_some_and(|name| name.as_encoded_bytes().ends_with(b".html"))
     });
     paths.sort();
-    let body = BODY_RE.as_ref().context("compiling legacy HTML pattern")?;
     let mut defs = vec![];
     let mut skipped = vec![];
     for path in paths {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                if let Some(m) = body.captures(&text) {
-                    if title_of(&m[1]).is_some() {
-                        defs.push(m[1].to_string());
-                        continue;
-                    }
+                if let Some(body) = body_of(&text).filter(|b| title_of(b).is_some()) {
+                    defs.push(body.to_string());
+                    continue;
                 }
             }
             Err(e) => ui::log_line(data, &format!("Could not read {}: {e}", path.display())),
@@ -217,6 +215,16 @@ fn read_legacy_pages(
 mod tests {
     use super::*;
     use crate::pack::pack_and_index;
+
+    #[test]
+    fn a_page_body_runs_from_the_first_opening_to_the_last_closing_tag() {
+        assert_eq!(body_of("<body>a</body>b</body>c"), Some("a</body>b"));
+        assert_eq!(body_of("x<body>\n<body>y\n</body>"), Some("\n<body>y\n"));
+        assert_eq!(body_of("<body></body>"), Some(""));
+        assert_eq!(body_of("</body><body>late"), None);
+        assert_eq!(body_of("<body>unclosed"), None);
+        assert_eq!(body_of("no body"), None);
+    }
 
     #[test]
     fn legacy_html_dir_preserves_body_whitespace() {
