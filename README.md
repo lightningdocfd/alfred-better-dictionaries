@@ -21,25 +21,24 @@ Python 3.14 + Meilisearch 1.6.1) on the New Oxford American Dictionary
 
 | | Original | Rust `bd` | |
 |---|---|---|---|
-| Import time | 47.3 s | 3.5–3.7 s | ~13× faster |
-| Disk per dictionary | 929 MB | 116 MB | ~8× smaller |
-| Peak memory during import | 1.13 GB | 0.46 GB | ~2.5× less |
-| Warm lookup (whole command, process start included) | 40–46 ms | 5.7–6.5 ms | ~6–8× faster |
-| First lookup after a fresh import | 56–198 ms (first call could return nothing) | 9 ms | |
+| Import time | 47.3 s | 2.9–3.1 s | ~16× faster |
+| Disk per dictionary | 929 MB | 71 MB | ~13× smaller |
+| Peak memory during import | 1.13 GB | 0.45 GB | ~2.5× less |
+| Warm lookup (whole command, process start included) | 40–46 ms | 6.9–7.9 ms | ~5–7× faster |
+| First lookup after a fresh import | 56–198 ms (first call could return nothing) | 10 ms | |
 | Background processes | permanent Meilisearch server | none | |
 | Runtime dependencies | Python, venv, `uv`, Meilisearch, first-run download | none | |
 
 **Storage.** The original stored every entry twice: a 449 MB search database
-plus 111,606 pre-rendered HTML files (480 MB). `bd` keeps only the compressed
-source definitions in one pack file (`defs.pack`, 79 MB) and a compact
-memory-mapped index (`index.bin`, 37 MB, which includes each entry's
-precomputed result line so a lookup parses no HTML). The HTML shown in Alfred's preview
-is generated on demand for the handful of results on screen and cached. That
-is 929 MB down to 116 MB, and the 480 MB of HTML becomes the 79 MB pack, about
-6× smaller, with nothing pre-rendered. (These figures predate block
-compression: definitions are now compressed together in blocks of about 32 KB
-rather than one by one, which shrinks the New Oxford American Dictionary pack
-from 79 MB to 33 MB.)
+plus 111,606 pre-rendered HTML files (480 MB). `bd` keeps only the source
+definitions, compressed together in blocks of about 32 KB in one pack file
+(`defs.pack`, 33 MB), and a compact memory-mapped index (`index.bin`, 38 MB,
+which includes each entry's precomputed result line so a lookup parses no HTML).
+The HTML shown in Alfred's preview is generated on demand for the handful of
+results on screen and cached. That is 929 MB down to 71 MB, and the 480 MB of
+HTML becomes the 33 MB pack, about 15× smaller, with nothing pre-rendered. With
+the thesaurus as well, the data folder is about 83 MB. The workflow itself is a
+3.2 MB download, and `bd` is 2.0 MB.
 
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
@@ -57,12 +56,15 @@ macOS, the audit and shellcheck all pass, so an unmaintained or vulnerable
 dependency blocks the release. Search results and the generated
 HTML were verified byte-identical across the last dependency upgrade.
 
-**Caveats.** Timings are from one machine. The Rust figures were re-measured
-on the current v0.10.0 build (import: four runs; lookups: 100 runs each of six
-queries, timed as whole `bd lookup` commands, where an empty process already
-costs 2.6 ms). The Rust lookups search the dictionary and the thesaurus together,
-as the workflow does by default; the original was measured on the dictionary alone. The
-original's figures are from the earlier head-to-head and were not re-run: its
+**Caveats.** Timings are from one Apple Silicon Mac in everyday use. The Rust
+figures were re-measured on the current v0.10.0 build (import: five runs;
+first lookup: median of five fresh setups; warm lookups: 100 runs each of
+`run`, `set`, `law`, `run away`, `kick the bucket` and `beleive`, timed as
+whole `bd lookup` commands, where an empty process already costs 3.4 ms). Small
+differences in lookup time between releases are mostly the state of the machine.
+The Rust lookups search the dictionary and the thesaurus together, as the
+workflow does by default; the original was measured on the dictionary alone.
+The original's figures are from the earlier head-to-head and were not re-run: its
 import time is a single run (it hung twice on Python 3.14 until a fork-safety
 workaround was set). The "first lookup" figures had a warm OS page cache. Natural-language
 questions ("where do babies come from") still return only loose matches.
