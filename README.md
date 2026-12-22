@@ -11,8 +11,19 @@ Better search and live previews for built-in macOS dictionaries.
 
 ### Rebuilt in Rust
 This fork replaces the original Python + Meilisearch backend with `bd`, a
-single native Rust binary (v0.10.2, source in `bd/`). The workflow's look and
-features are unchanged; what changed is everything underneath.
+single native Rust binary (v0.10.2, source in `bd/`). The workflow looks the
+same; what changed is underneath, plus a few additions such as `⌥↩` to view a
+definition as selectable text and the `d:`/`t:` search prefixes.
+
+**How it is built.** Alfred calls `bd` directly: the one binary does the import,
+the search, the first-run setup, upgrades and factory reset. There is no server
+and no AppleScript. The workflow also ships a few small shell scripts (first-run
+setup and pronunciation), `info.plist`, and the preview pane,
+[AlfredExtraPane](https://github.com/mr-pennyworth/alfred-extra-pane), a
+separate app that is not part of `bd`; `build.sh` patches it for Alfred 6 and
+slims it. `bd` is compiled for size with link-time optimisation and stripped.
+CI builds the Apple silicon package on an Intel Mac runner, because Apple
+silicon runners are often unavailable.
 
 Measured head-to-head against the original
 ([6829ce8](https://github.com/mr-pennyworth/alfred-better-dictionaries),
@@ -38,7 +49,7 @@ The HTML shown in Alfred's preview is generated on demand for the handful of
 results on screen and cached. That is 929 MB down to 71 MB, and the 480 MB of
 HTML becomes the 33 MB pack, about 15× smaller, with nothing pre-rendered. With
 the thesaurus as well, the data folder is about 83 MB. The workflow itself is a
-3.2 MB download, and `bd` is 2.0 MB.
+3.3 MB download, and `bd` is 2.0 MB.
 
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
@@ -62,6 +73,9 @@ first lookup: median of five fresh setups; warm lookups: 100 runs each of
 `run`, `set`, `law`, `run away`, `kick the bucket` and `beleive`, timed as
 whole `bd lookup` commands, where an empty process already costs 3.4 ms). Small
 differences in lookup time between releases are mostly the state of the machine.
+A spot check of the published v0.10.2 binary on a heavily loaded Mac gave warm
+lookups of 7.6–8.8 ms with an empty process at 4.0 ms, and imports of
+3.5–4.8 s.
 The Rust lookups search the dictionary and the thesaurus together, as the
 workflow does by default; the original was measured on the dictionary alone.
 The original's figures are from the earlier head-to-head and were not re-run: its
