@@ -102,10 +102,10 @@ pub fn create_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<()>
 
     let off = 180 * (i64::try_from(rows)? - 1);
     for (obj, dummy) in [
-        (&junction, "dummy junction"),
-        (&hotkey, "dummy hotkey"),
-        (&fallback, "dummy fallback search"),
-        (&sf, "dummy script filter"),
+        (&junction, "layout template: junction"),
+        (&hotkey, "layout template: hotkey"),
+        (&fallback, "layout template: fallback search"),
+        (&sf, "layout template: script filter"),
     ] {
         let d = label(&wf, dummy)?;
         let (x, y) = (wf.x(&d), wf.y(&d));

@@ -521,6 +521,74 @@ fn update_dictionary_search(config: &mut Dictionary) {
     }
 }
 
+/// Give the layout templates (the router output and the objects whose positions `bd import`
+/// copies, found by note) the release's names.
+fn update_templates(root: &mut Dictionary, new: &Dictionary) {
+    const PREFIX: &str = "layout template";
+    let text = |d: &Dictionary, k: &str| d.get(k).and_then(Value::as_string).map(str::to_owned);
+    let Some(new_ui) = new.get("uidata").and_then(Value::as_dictionary) else {
+        return;
+    };
+    let notes: Vec<(&String, String)> = new_ui
+        .iter()
+        .filter_map(|(uid, d)| Some((uid, text(d.as_dictionary()?, "note")?)))
+        .filter(|(_, note)| note.starts_with(PREFIX))
+        .collect();
+    if let Some(Value::Dictionary(ui)) = root.get_mut("uidata") {
+        for (uid, note) in &notes {
+            if let Some(Value::Dictionary(d)) = ui.get_mut(uid) {
+                d.insert("note".into(), Value::String(note.clone()));
+            }
+        }
+    }
+    let new_objs = new.get("objects").and_then(Value::as_array);
+    let Some(Value::Array(objs)) = root.get_mut("objects") else {
+        return;
+    };
+    for o in objs.iter_mut() {
+        let Some(uid) = uid_of(o) else { continue };
+        let Some(nc) = new_objs
+            .and_then(|l| l.iter().find(|n| uid_of(n).as_deref() == Some(&uid)))
+            .and_then(|n| n.as_dictionary()?.get("config")?.as_dictionary())
+        else {
+            continue;
+        };
+        let Some(Value::Dictionary(oc)) = o.as_dictionary_mut().and_then(|d| d.get_mut("config"))
+        else {
+            continue;
+        };
+        if notes.iter().any(|(u, _)| **u == uid) {
+            for k in ["text", "title"] {
+                if let Some(v) = text(nc, k).filter(|_| oc.contains_key(k)) {
+                    oc.insert(k.into(), Value::String(v));
+                }
+            }
+        }
+        // the router's template output, matched by the output's own uid
+        let (Some(Value::Array(old)), Some(latest)) = (
+            oc.get_mut("conditions"),
+            nc.get("conditions").and_then(Value::as_array),
+        ) else {
+            continue;
+        };
+        for c in old.iter_mut().filter_map(Value::as_dictionary_mut) {
+            let Some(n) = latest
+                .iter()
+                .filter_map(Value::as_dictionary)
+                .find(|n| text(n, "uid") == text(c, "uid"))
+                .filter(|n| text(n, "outputlabel").is_some_and(|l| l.starts_with(PREFIX)))
+            else {
+                continue;
+            };
+            for k in ["matchstring", "outputlabel"] {
+                if let Some(v) = n.get(k) {
+                    c.insert(k.into(), v.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Make an installed workflow's own plist use the new scripts and objects, keeping every
 /// dictionary, keyword and hotkey it holds. Callers hold [`graph::lock_workflow`].
 fn patch_plist(path: &Path, new: &Value) -> Result<()> {
@@ -583,6 +651,7 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
         name_reset_keyword(root);
         update_import_notification(root, new_root);
         add_reset_notification(root, new_root);
+        update_templates(root, new_root);
     }
     add_text_view(&mut wf, new)?;
     for k in ["version", "createdby", "webaddress"] {
@@ -858,6 +927,15 @@ mod tests {
     /// The released workflow before Alfred called `bd` directly and before AppleScript went.
     const BEFORE: &[u8] = include_bytes!("../testdata/info-before-direct-bd.plist");
     const LATEST: &[u8] = include_bytes!("../../info.plist");
+
+    #[test]
+    fn an_upgraded_install_takes_the_new_template_names_and_can_still_import() {
+        let t = Tmp::new();
+        let (wf, ..) = upgraded_install(&t, 2);
+        let text = format!("{wf:?}");
+        assert!(!text.to_lowercase().contains("dummy"), "{text}");
+        crate::import::create_workflow_objects(&t.0.join(PLIST), "New Book", "new-book").unwrap();
+    }
 
     /// The search script earlier versions generated for an imported dictionary.
     fn generated_search(id: &str) -> String {

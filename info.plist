@@ -251,7 +251,7 @@
 			<key>config</key>
 			<dict>
 				<key>text</key>
-				<string>dummy</string>
+				<string>layout template</string>
 			</dict>
 			<key>type</key>
 			<string>alfred.workflow.trigger.fallback</string>
@@ -327,9 +327,9 @@
 						<key>matchmode</key>
 						<integer>0</integer>
 						<key>matchstring</key>
-						<string>dummy</string>
+						<string>layout-template</string>
 						<key>outputlabel</key>
-						<string>dummy-dummy-dummy-dummy</string>
+						<string>layout template</string>
 						<key>uid</key>
 						<string>92307DED-E117-458E-BCD0-06C64248AB1F</string>
 					</dict>
@@ -430,7 +430,7 @@ exec ./bd lookup "$1"</string>
 				<key>subtext</key>
 				<string></string>
 				<key>title</key>
-				<string>dummy</string>
+				<string>layout template</string>
 				<key>type</key>
 				<integer>0</integer>
 				<key>withspace</key>
@@ -905,7 +905,7 @@ Subsequent searches should be snappy
 			<key>colorindex</key>
 			<integer>9</integer>
 			<key>note</key>
-			<string>dummy fallback search</string>
+			<string>layout template: fallback search</string>
 			<key>xpos</key>
 			<real>810.0</real>
 			<key>ypos</key>
@@ -983,7 +983,7 @@ Subsequent searches should be snappy
 			<key>colorindex</key>
 			<integer>9</integer>
 			<key>note</key>
-			<string>dummy hotkey</string>
+			<string>layout template: hotkey</string>
 			<key>xpos</key>
 			<real>650.0</real>
 			<key>ypos</key>
@@ -1038,7 +1038,7 @@ Subsequent searches should be snappy
 			<key>colorindex</key>
 			<integer>9</integer>
 			<key>note</key>
-			<string>dummy script filter</string>
+			<string>layout template: script filter</string>
 			<key>xpos</key>
 			<real>970.0</real>
 			<key>ypos</key>
@@ -1056,7 +1056,7 @@ Subsequent searches should be snappy
 			<key>colorindex</key>
 			<integer>9</integer>
 			<key>note</key>
-			<string>dummy junction</string>
+			<string>layout template: junction</string>
 			<key>xpos</key>
 			<real>550.0</real>
 			<key>ypos</key>
@@ -1077,7 +1077,7 @@ Subsequent searches should be snappy
 	<key>variablesdontexport</key>
 	<array/>
 	<key>version</key>
-	<string>0.10.1</string>
+	<string>0.10.2</string>
 	<key>webaddress</key>
 	<string>https://github.com/lightningdocfd/alfred-better-dictionaries</string>
 </dict>
