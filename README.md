@@ -169,7 +169,8 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    a cached page is rewritten whenever the definition behind it has changed).
 
 ### Building and upgrading without re-importing
-You need only Rust (`rustup`) and the Xcode Command Line Tools. `./build.sh`
+You need only Rust (`rustup`) and the Xcode Command Line Tools (on an Intel Mac,
+also `rustup target add aarch64-apple-darwin`). `./build.sh`
 makes `Better Dictionaries.arm64.alfredworkflow`. It also repairs and slims the
 preview pane: restores the Sparkle framework's symlinks, keeps only the arm64
 code, strips local symbols, turns off automatic update checks (an update would

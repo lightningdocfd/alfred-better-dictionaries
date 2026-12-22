@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the Apple-silicon workflow: ./build.sh  ->  <name>.arm64.alfredworkflow
 # Needs only Rust (rustup) and, for the extra pane, AlfredExtraPane.app in this folder
-# (downloaded from a pinned release and verified against a SHA-256 when missing). The pane is
+# (downloaded from a pinned release and verified against a SHA-256 when missing). An Intel Mac
+# also needs `rustup target add aarch64-apple-darwin`. The pane is
 # repaired and slimmed in place with Apple's lipo, strip, plutil and codesign, so build on macOS.
 set -euo pipefail
 cd "$(dirname "$0")"

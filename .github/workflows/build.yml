@@ -122,7 +122,7 @@ jobs:
           path: "*.alfredworkflow"
           if-no-files-found: error
 
-  # Runs the shipped arm64 package itself when a runner is free. Nothing waits for it.
+  # Runs the shipped arm64 package itself when a runner is free. Releases do not wait for it.
   arm64:
     name: Run on Apple silicon (best effort)
     needs: build

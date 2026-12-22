@@ -7,7 +7,8 @@ WF=$1
 RUN=${2:-}
 T=$(mktemp -d)
 unzip -q "$WF" -d "$T/wf"
-[[ "$(file "$T/wf/bd")" == *arm64* ]]
+# `[ ]`, not `[[ ]]`: macOS's bash 3.2 carries on past a failing `[[ ]]` under set -e
+[ "$(lipo -archs "$T/wf/bd" | xargs)" = arm64 ]
 # every program in the package is arm64 only and validly signed
 while IFS= read -r -d '' bin; do
   case "$(file -b "$bin")" in *Mach-O*) [ "$(lipo -archs "$bin" | xargs)" = arm64 ] ;; esac
