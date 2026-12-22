@@ -10,7 +10,20 @@ PANE_VERSION=0.2.14
 PANE_URL="https://github.com/mr-pennyworth/alfred-extra-pane/releases/download/${PANE_VERSION}/AlfredExtraPane.app.zip"
 PANE_SHA256=093be1cda8b2092c125d89f278f2379559b51e0224ff8375d3726a27f0c0cd83
 
-(cd bd && cargo build --release --locked --target-dir target)
+# The package is arm64 whatever builds it. `bd package` runs on this machine and copies itself,
+# so a host that is not Apple silicon (the Intel CI runner) also builds a bd it can run.
+TARGET=aarch64-apple-darwin
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+if [ "$HOST" = "$TARGET" ]; then
+  (cd bd && cargo build --release --locked --target-dir target)
+  packager=bd/target/release/bd
+  shipped=$packager
+else
+  (cd bd && cargo build --release --locked --target-dir target)
+  (cd bd && cargo build --release --locked --target-dir target --target "$TARGET")
+  packager=bd/target/release/bd
+  shipped=bd/target/$TARGET/release/bd
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -97,6 +110,7 @@ install_pane "$app"
 
 rm -f ./*.alfredworkflow
 # bd package only empties a folder it built (marked .bd-package) and refuses any other
-NAME=$(bd/target/release/bd package . wfbuild)
+NAME=$("$packager" package . wfbuild)
+cp "$shipped" wfbuild/bd
 (cd wfbuild && zip -qry "../$NAME.arm64.alfredworkflow" . -x .bd-package)
 echo "Built: $NAME.arm64.alfredworkflow"

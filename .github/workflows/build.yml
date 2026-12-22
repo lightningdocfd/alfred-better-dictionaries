@@ -82,13 +82,14 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck *.sh
-        run: shellcheck ./*.sh
+        run: shellcheck ./*.sh .github/smoke.sh
 
-  # The only macOS job: lint and test the macOS-only code, then build and smoke-test.
+  # Lint and test the macOS-only code, then build and smoke-test. Intel, because hosted
+  # Apple silicon runners are often never assigned; the package is cross-built for arm64.
   build:
     name: Build workflow (Apple silicon)
     needs: [lint, test, deny, shellcheck]
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 45
     env:
       RUSTFLAGS: -D warnings
@@ -98,7 +99,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup component add clippy
+      - run: rustup component add clippy && rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
@@ -111,48 +112,7 @@ jobs:
       - name: Build
         run: ./build.sh
       - name: Smoke test the packaged workflow
-        run: |
-          set -euo pipefail
-          WF=$(ls ./*.alfredworkflow)
-          T=$(mktemp -d)
-          unzip -q "$WF" -d "$T/wf"
-          [[ "$(file "$T/wf/bd")" == *arm64* ]]
-          "$T/wf/bd" version
-          plutil -lint "$T/wf/info.plist"
-          test -d "$T/wf/AlfredExtraPane.app"
-          test ! -e "$T/wf/.bd-package"
-          for f in lookup.sh search.sh sayipa.sh setup.sh; do bash -n "$T/wf/$f"; done
-          # no Python/uv left in the package
-          if [ -n "$(find "$T/wf" -maxdepth 1 \( -name '*uv*' -o -name '*pyapp*' -o -name '*.py' \) -print -quit)" ]; then
-            echo "Python/uv leftovers in package"; exit 1
-          fi
-          # empty-data lookup prints valid Alfred JSON
-          mkdir -p "$T/wfdata"
-          alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" lookup "" | plutil -extract items.0 json -o - -
-          # import a made-up dictionary (which also adds its keyword to info.plist) and search it
-          export alfred_workflow_data="$T/fixture-data" BD_WORKFLOW_DIR="$T/wf"
-          python3 .github/fixtures/make_dictionary.py "$T"
-          "$T/wf/bd" import "$T/MadeUp.dictionary"
-          plutil -lint "$T/wf/info.plist"
-          # no first-run setup of the runner's own dictionaries, and no preview pane
-          touch "$alfred_workflow_data/setup.done" "$alfred_workflow_data/pane.opened"
-          "$T/wf/bd" lookup glimmerwick > "$T/exact.json"
-          "$T/wf/bd" lookup snorbitted > "$T/inflected.json"
-          "$T/wf/bd" search com-example-betterdict-madeup plonkery > "$T/keyword.json"
-          python3 - "$T" <<'PY'
-          import json, pathlib, sys
-
-          def first(name, title, text):
-              row = json.loads(pathlib.Path(sys.argv[1], name).read_text())["items"][0]
-              assert row["title"] == title and text in row["subtitle"], row
-              assert title in pathlib.Path(row["arg"]).read_text(), row
-              return row
-
-          row = first("exact.json", "glimmerwick", "only shines on Tuesdays")
-          assert "[Made Up Dictionary]" in row["subtitle"], row
-          first("inflected.json", "snorbit", "fold a map")
-          first("keyword.json", "plonkery", "left-handed teaspoons")
-          PY
+        run: .github/smoke.sh ./*.alfredworkflow bd/target/release/bd
       - name: Read version
         id: version
         run: echo "version=$(plutil -extract version raw -o - info.plist)" >> "$GITHUB_OUTPUT"
@@ -161,6 +121,24 @@ jobs:
           name: workflow
           path: "*.alfredworkflow"
           if-no-files-found: error
+
+  # Runs the shipped arm64 package itself when a runner is free. Nothing waits for it.
+  arm64:
+    name: Run on Apple silicon (best effort)
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workflow
+          path: dist
+      - name: Smoke test the packaged workflow
+        run: .github/smoke.sh "$PWD"/dist/*.alfredworkflow
 
   release:
     name: Release
