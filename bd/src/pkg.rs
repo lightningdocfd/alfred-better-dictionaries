@@ -585,8 +585,10 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
         add_reset_notification(root, new_root);
     }
     add_text_view(&mut wf, new)?;
-    if let Some(v) = new.as_dictionary().and_then(|d| d.get("version")) {
-        dict(&mut wf)?.insert("version".into(), v.clone());
+    for k in ["version", "createdby", "webaddress"] {
+        if let Some(v) = new.as_dictionary().and_then(|d| d.get(k)) {
+            dict(&mut wf)?.insert(k.into(), v.clone());
+        }
     }
     graph::write_plist(path, &wf)
 }
@@ -833,6 +835,24 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn patching_an_installed_plist_takes_the_release_version_and_author() {
+        let fields = |v: &str| {
+            plist(&format!(
+                "<dict><key>objects</key><array/><key>uidata</key><dict/><key>connections</key><dict/><key>version</key><string>{v}</string><key>createdby</key><string>{v}-author</string><key>webaddress</key><string>{v}-site</string></dict>"
+            ))
+        };
+        let path = std::env::temp_dir().join(format!("bd-patch-{}.plist", uuid::Uuid::new_v4()));
+        fields("old").to_file_xml(&path).unwrap();
+        patch_plist(&path, &fields("new")).unwrap();
+        let got = Value::from_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let got = got.as_dictionary().unwrap();
+        assert_eq!(got["version"].as_string(), Some("new"));
+        assert_eq!(got["createdby"].as_string(), Some("new-author"));
+        assert_eq!(got["webaddress"].as_string(), Some("new-site"));
     }
 
     /// The released workflow before Alfred called `bd` directly and before AppleScript went.

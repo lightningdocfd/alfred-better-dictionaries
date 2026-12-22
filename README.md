@@ -1,9 +1,9 @@
 <h1 align="center">
   
-<a href="https://github.com/mr-pennyworth/alfred-better-dictionaries/releases/latest/">
+<a href="https://github.com/lightningdocfd/alfred-better-dictionaries/releases/latest/">
   <img src="icon.png" width="16%"><br/>
   <img alt="Download"
-       src="https://img.shields.io/github/downloads/mr-pennyworth/alfred-better-dictionaries/total?color=purple&label=Download"><br/>
+       src="https://img.shields.io/github/downloads/lightningdocfd/alfred-better-dictionaries/total?color=purple&label=Download"><br/>
 </a>
   Better Dictionaries
 </h1>
@@ -11,7 +11,7 @@ Better search and live previews for built-in macOS dictionaries.
 
 ### Rebuilt in Rust
 This fork replaces the original Python + Meilisearch backend with `bd`, a
-single native Rust binary (v0.10.0, source in `bd/`). The workflow's look and
+single native Rust binary (v0.10.1, source in `bd/`). The workflow's look and
 features are unchanged; what changed is everything underneath.
 
 Measured head-to-head against the original
@@ -57,7 +57,7 @@ dependency blocks the release. Search results and the generated
 HTML were verified byte-identical across the last dependency upgrade.
 
 **Caveats.** Timings are from one Apple Silicon Mac in everyday use. The Rust
-figures were re-measured on the current v0.10.0 build (import: five runs;
+figures were re-measured on the v0.10.0 build (import: five runs;
 first lookup: median of five fresh setups; warm lookups: 100 runs each of
 `run`, `set`, `law`, `run away`, `kick the bucket` and `beleive`, timed as
 whole `bd lookup` commands, where an empty process already costs 3.4 ms). Small

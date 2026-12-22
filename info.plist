@@ -238,7 +238,7 @@
 		</array>
 	</dict>
 	<key>createdby</key>
-	<string>Mr. Pennyworth</string>
+	<string>lightningdocfd</string>
 	<key>description</key>
 	<string>with live preview and IPA pronunciation</string>
 	<key>disabled</key>
@@ -1077,8 +1077,8 @@ Subsequent searches should be snappy
 	<key>variablesdontexport</key>
 	<array/>
 	<key>version</key>
-	<string>0.10.0</string>
+	<string>0.10.1</string>
 	<key>webaddress</key>
-	<string>https://github.com/mr-pennyworth/alfred-better-dictionaries</string>
+	<string>https://github.com/lightningdocfd/alfred-better-dictionaries</string>
 </dict>
 </plist>
