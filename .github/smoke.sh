@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 WF=$1
 RUN=${2:-}
 T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
 unzip -q "$WF" -d "$T/wf"
 # `[ ]`, not `[[ ]]`: macOS's bash 3.2 carries on past a failing `[[ ]]` under set -e
 [ "$(lipo -archs "$T/wf/bd" | xargs)" = arm64 ]
@@ -26,14 +27,16 @@ if [ -n "$(find "$T/wf" -maxdepth 1 \( -name '*uv*' -o -name '*pyapp*' -o -name 
   echo "Python/uv leftovers in package"; exit 1
 fi
 # empty-data lookup prints valid Alfred JSON
+# (the markers stop both lookups from setting up the runner's own dictionaries or opening the pane)
 mkdir -p "$T/wfdata"
+touch "$T/wfdata/setup.done" "$T/wfdata/pane.opened"
 alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" lookup "" | plutil -extract items.0 json -o - -
+test ! -e "$T/wfdata/setup.tried"
 # import a made-up dictionary (which also adds its keyword to info.plist) and search it
 export alfred_workflow_data="$T/fixture-data" BD_WORKFLOW_DIR="$T/wf"
 python3 .github/fixtures/make_dictionary.py "$T"
 "$T/wf/bd" import "$T/MadeUp.dictionary"
 plutil -lint "$T/wf/info.plist"
-# no first-run setup of the runner's own dictionaries, and no preview pane
 touch "$alfred_workflow_data/setup.done" "$alfred_workflow_data/pane.opened"
 "$T/wf/bd" lookup glimmerwick > "$T/exact.json"
 "$T/wf/bd" lookup snorbitted > "$T/inflected.json"
