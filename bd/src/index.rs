@@ -1,6 +1,6 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
-//! Layout (version 5; all integers little-endian):
+//! Layout (version 6; all integers little-endian):
 //!   header  : magic[8] | n_docs u32 | reserved u32 | pack_len u64 | 7 x (offset u64, len u64)
 //!             (`pack_len` is the byte length of the paired `defs.pack`; 0 = unknown)
 //!   section 0: doc offsets   u64 x (n+1)       into section 1
@@ -9,7 +9,7 @@
 //!              inflated block)
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
 //!   section 3: head terms    words of titles + inflected forms (every `.infg .inf`)
-//!   section 4: full terms    words of the definition text (common words dropped)
+//!   section 4: full terms    words of the whole definition text (common words dropped)
 //!   section 5: shown offsets u64 x (n+1)       into section 6
 //!   section 6: shown records hash u64 | subtitle | pronunciation (varint-prefixed strings):
 //!              the result line `item::display` derives, precomputed, and the hash of the
@@ -23,7 +23,7 @@
 //! `index.bin.ok` does not vouch for this exact file; see [`Index::open`].
 use crate::item::Prepared;
 use crate::store::{sibling, write_atomic, write_atomic_with, Durability};
-use crate::text::tokens;
+use crate::text::{indexable, tokens};
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use std::collections::{BTreeMap, HashMap};
@@ -32,7 +32,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
-const MAGIC: &[u8; 8] = b"BDIDX005";
+pub(crate) const MAGIC: &[u8; 8] = b"BDIDX006";
 /// Bumped whenever `Index::open`'s full checks change, so older validation markers stop counting.
 const CHECKS: u32 = 2;
 /// Number of sections.
@@ -165,12 +165,12 @@ impl Builder {
 
         let mut per_doc: BTreeMap<String, bool> = BTreeMap::new();
         for t in tokens(&r.forms) {
-            if t.len() <= 40 {
+            if indexable(&t) {
                 per_doc.entry(t).or_insert(false);
             }
         }
         for t in title_toks {
-            if t.len() <= 40 {
+            if indexable(&t) {
                 per_doc.insert(t, true);
             }
         }

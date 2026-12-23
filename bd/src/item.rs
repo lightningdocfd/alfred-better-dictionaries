@@ -1,11 +1,10 @@
 //! Turn one definition into the fields we index and display.
-use crate::text;
+use crate::{markup, text};
 use anyhow::{anyhow, Result};
 use scraper::node::Element;
-use scraper::{Html, Node, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 
 const SUBTITLE_MAX_CHARS: usize = 300;
-const FULLTEXT_MAX_CHARS: usize = 4000;
 /// Only the start of an entry is parsed for the result line (entries reach 450 KB).
 const DISPLAY_PARSE_MAX_BYTES: usize = 32 * 1024;
 /// The Text View shows the whole entry, up to this much source.
@@ -101,9 +100,80 @@ pub fn seal(def_hash: u64, subtitle: &str, pron: &str) -> u64 {
 #[derive(Debug, Default)]
 pub struct Prepared {
     pub rec: DocRec,
-    /// unique, sorted search terms of the (truncated) full text
+    /// unique, sorted search terms of the full text
     pub full_terms: Vec<String>,
     pub shown: Shown,
+}
+
+/// The DOM of `source`, or `None` when it nests too deep to parse in reasonable time.
+fn parse(source: &str) -> Option<Html> {
+    let source = markup::expand_self_closed(source);
+    (!markup::too_deep(&source)).then(|| Html::parse_fragment(&source))
+}
+
+/// Length of the tag at the start of `rest`, up to its first unquoted `>`.
+fn tag_len(rest: &str) -> usize {
+    let mut quote = None;
+    for (i, b) in rest.bytes().enumerate() {
+        match (quote, b) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'>') => return i + 1,
+            (None, _) => {}
+        }
+    }
+    rest.len()
+}
+
+/// The text of markup too deep for a DOM: tags, comments, scripts and styles removed, a line
+/// break at each block tag, entities decoded.
+fn tag_stripped(source: &str) -> String {
+    let mut out = String::new();
+    let mut rest = source;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("<!--") {
+            rest = rest.find("-->").map_or("", |n| &rest[n + 3..]);
+            continue;
+        }
+        if !rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) {
+            out.push('<');
+            rest = &rest[1..];
+            continue;
+        }
+        let (tag, after) = rest.split_at(tag_len(rest));
+        rest = after;
+        let name = tag[1..].trim_start_matches('/');
+        let name = name
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        if BLOCK_TAGS.contains(&name) {
+            out.push('\n');
+        }
+        if matches!(name, "script" | "style") && !tag.starts_with("</") && !tag.ends_with("/>") {
+            let close = format!("</{name}");
+            rest = rest.find(&close).map_or("", |n| &rest[n..]);
+        }
+    }
+    out.push_str(rest);
+    text::unescape_entities(&out).into_owned()
+}
+
+/// Whether text under `parent` is a script or style sheet.
+fn is_code(parent: Option<&Node>) -> bool {
+    parent.and_then(Node::as_element).is_some_and(is_script)
+}
+
+/// The text inside `e`, without scripts and styles.
+fn visible_text(e: ElementRef<'_>) -> String {
+    let texts = e.descendants().filter_map(|n| match n.value() {
+        Node::Text(t) if !is_code(n.parent().map(|p| p.value())) => Some(&**t),
+        _ => None,
+    });
+    text_of(texts)
 }
 
 /// Every inflected form of the entry: each `.inf` inside its `.infg` groups (the dictionary puts
@@ -112,7 +182,7 @@ pub struct Prepared {
 fn inflections(sel: &Sel, doc: &Html) -> String {
     let forms: Vec<String> = doc
         .select(&sel.inflections)
-        .map(|e| text_of(e.text()).trim().to_string())
+        .map(|e| visible_text(e).trim().to_string())
         .filter(|f| !f.is_empty())
         .collect();
     if !forms.is_empty() {
@@ -120,24 +190,25 @@ fn inflections(sel: &Sel, doc: &Html) -> String {
     }
     doc.select(&sel.forms)
         .next()
-        .map(|e| text_of(e.text()))
+        .map(visible_text)
         .unwrap_or_default()
 }
 
 /// The index record, search terms and result line of one definition.
 pub fn prepare(sel: &Sel, word: &str, name: &str, definition: &str) -> Prepared {
-    let doc = Html::parse_fragment(definition);
+    let doc = parse(definition);
     // the result line parses at most a prefix; when that is the whole definition, reuse the tree
-    let (subtitle, pron) = if definition.len() <= DISPLAY_PARSE_MAX_BYTES {
-        display_of(sel, &doc)
-    } else {
-        display(sel, definition)
+    let (subtitle, pron) = match &doc {
+        Some(doc) if definition.len() <= DISPLAY_PARSE_MAX_BYTES => display_of(sel, doc),
+        _ => display(sel, definition),
     };
-    let fulltext = trunc(&text_of(doc.root_element().text()), FULLTEXT_MAX_CHARS);
-    let forms = inflections(sel, &doc);
+    let (fulltext, forms) = match &doc {
+        Some(doc) => (visible_text(doc.root_element()), inflections(sel, doc)),
+        None => (tag_stripped(definition), String::new()),
+    };
     let mut full_terms: Vec<String> = text::tokens(&fulltext)
         .into_iter()
-        .filter(|t| t.len() <= 40)
+        .filter(|t| text::indexable(t))
         .collect();
     full_terms.sort_unstable();
     full_terms.dedup();
@@ -163,20 +234,43 @@ pub fn prepare(sel: &Sel, word: &str, name: &str, definition: &str) -> Prepared 
 /// The result line shown under the title, plus the IPA pronunciation (if any).
 pub fn display(sel: &Sel, definition: &str) -> (String, String) {
     let definition = text::prefix_bytes(definition, DISPLAY_PARSE_MAX_BYTES);
-    display_of(sel, &Html::parse_fragment(definition))
+    match parse(definition) {
+        Some(doc) => display_of(sel, &doc),
+        None => {
+            let line = tag_stripped(definition);
+            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            (trunc(&line, SUBTITLE_MAX_CHARS), String::new())
+        }
+    }
+}
+
+/// A thesaurus marks only its first synonym as the definition: that synonym's whole group.
+fn synonym_group(e: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    let has = |e: &Element, class: &str| e.classes().any(|c| c == class);
+    if !has(e.value(), "syn") {
+        return None;
+    }
+    e.ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|a| has(a.value(), "synGroup"))
 }
 
 /// [`display`] of an already parsed definition (prefix).
 fn display_of(sel: &Sel, doc: &Html) -> (String, String) {
-    let mut snippet = text_of(doc.root_element().text());
+    let mut snippet = visible_text(doc.root_element());
     if let Some(e) = doc.select(&sel.def).next() {
-        snippet = text_of(e.text());
+        snippet = match synonym_group(e) {
+            Some(group) => visible_text(group)
+                .trim_end_matches(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                .to_string(),
+            None => visible_text(e),
+        };
     }
     let snippet = trunc(&snippet, SUBTITLE_MAX_CHARS);
     let forms = doc
         .select(&sel.forms)
         .next()
-        .map(|e| text_of(e.text()))
+        .map(visible_text)
         .unwrap_or_default();
     let mut subtitle = trunc(&format!("{forms}{snippet}"), SUBTITLE_MAX_CHARS);
     let mut pron = String::new();
@@ -185,11 +279,14 @@ fn display_of(sel: &Sel, doc: &Html) -> (String, String) {
         .next()
         .or_else(|| doc.select(&sel.ipa).next());
     if let Some(e) = ipa {
-        pron = text_of(e.text())
+        pron = visible_text(e)
             .split(',')
             .next()
             .unwrap_or("")
+            .trim()
             .to_string();
+    }
+    if !pron.is_empty() {
         subtitle = format!("[⌘: 🗣] {subtitle}");
     }
     (subtitle, pron)
@@ -197,30 +294,8 @@ fn display_of(sel: &Sel, doc: &Html) -> (String, String) {
 
 /// Plain text of a definition page for Alfred's Text View, one sense per line.
 pub fn plain_text(page: &str) -> String {
-    let doc = Html::parse_fragment(text::prefix_bytes(page, TEXT_PARSE_MAX_BYTES));
-    let mut raw = String::new();
-    for node in doc.root_element().descendants() {
-        match node.value() {
-            Node::Text(t)
-                if !node
-                    .parent()
-                    .and_then(|p| p.value().as_element())
-                    .is_some_and(is_script) =>
-            {
-                // a whitespace-only node is source formatting; a newline inside text separates words
-                let blank = t.trim().is_empty();
-                raw.extend(t.chars().filter(|&c| !(blank && c == '\n')).map(|c| {
-                    if c == '\n' {
-                        ' '
-                    } else {
-                        c
-                    }
-                }));
-            }
-            Node::Element(e) => raw.push_str(break_before(e)),
-            _ => {}
-        }
-    }
+    let page = text::prefix_bytes(page, TEXT_PARSE_MAX_BYTES);
+    let raw = parse(page).map_or_else(|| tag_stripped(page), |doc| lines_of(&doc));
     let mut out = String::new();
     let mut gap = false;
     for line in raw.split('\n') {
@@ -237,6 +312,29 @@ pub fn plain_text(page: &str) -> String {
         }
     }
     out
+}
+
+/// The page's text with the line breaks its markup implies.
+fn lines_of(doc: &Html) -> String {
+    let mut raw = String::new();
+    for node in doc.root_element().descendants() {
+        match node.value() {
+            Node::Text(t) if !is_code(node.parent().map(|p| p.value())) => {
+                // a whitespace-only node is source formatting; a newline inside text separates words
+                let blank = t.trim().is_empty();
+                raw.extend(t.chars().filter(|&c| !(blank && c == '\n')).map(|c| {
+                    if c == '\n' {
+                        ' '
+                    } else {
+                        c
+                    }
+                }));
+            }
+            Node::Element(e) => raw.push_str(break_before(e)),
+            _ => {}
+        }
+    }
+    raw
 }
 
 fn is_script(e: &Element) -> bool {
@@ -265,9 +363,10 @@ fn break_before(e: &Element) -> &'static str {
 mod tests {
     use super::*;
 
-    /// The run entry's inflection groups as the New Oxford American Dictionary writes them.
-    const GOLDEN: u64 = 0x5d54_01c0_9ebe_0bb4;
+    /// Hash of the fixtures' result lines.
+    const GOLDEN: u64 = 0xefc1_93bf_59ba_4710;
 
+    /// The run entry's inflection groups as the New Oxford American Dictionary writes them.
     const RUN: &str = r#"<d:entry d:title="run"><span class="hg"><span class="hw">run</span><span class="infg"><span class="gp tg_infg">(</span><span class="inf">runs</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span>, <span class="inf">running </span><span class="pr"> | <span d:prn="IPA" class="ph t_IPA">ˈrənɪŋ</span> |</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span><span class="sy">past</span>; <span class="inf">ran </span><span class="pr"> | <span d:prn="IPA" class="ph t_IPA">ræn</span> |</span><span class="gp tg_infg">) </span></span><span class="infg"><span class="gp tg_infg">(</span><span class="sy">past participle</span>; <span class="inf">run </span></span></span><span class="se2">move fast</span></d:entry>"#;
 
     #[test]
@@ -349,6 +448,76 @@ mod tests {
         assert!(!sub.contains("late"));
     }
 
+    /// A thesaurus sense as Apple's writes it.
+    const SYNONYMS: &str = r#"<d:entry d:title="happy"><span class="synList"><span class="synGroup"><span d:def="1" class="syn">contented<d:def></d:def><span class="gp">, </span></span><span class="syn">cheerful</span><span class="gp">; </span></span><span class="synGroup"><span class="syn">glad</span></span></span></d:entry>"#;
+
+    #[test]
+    fn a_thesaurus_line_shows_the_whole_first_synonym_group() {
+        assert_eq!(
+            display(&Sel::new().unwrap(), SYNONYMS).0,
+            "contented, cheerful"
+        );
+    }
+
+    #[test]
+    fn an_empty_pronunciation_offers_no_speech() {
+        let sel = Sel::new().unwrap();
+        for ipa in ["", "  ", ", later"] {
+            let d = format!(r#"<span d:prn="IPA">{ipa}</span><span d:def="1">x</span>"#);
+            assert_eq!(
+                display(&sel, &d),
+                ("x".to_string(), String::new()),
+                "{ipa:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn words_past_the_start_of_a_long_entry_are_indexed() {
+        let d = format!("<p>{} runnable</p>", "word ".repeat(20_000));
+        let p = prepare(&Sel::new().unwrap(), "run", "n", &d);
+        assert!(p.full_terms.iter().any(|t| t == "runnable"));
+    }
+
+    #[test]
+    fn long_non_latin_words_are_indexed() {
+        let p = prepare(
+            &Sel::new().unwrap(),
+            "x",
+            "n",
+            "<p>достопримечательность</p>",
+        );
+        assert_eq!(p.full_terms, ["достопримечательность"]);
+    }
+
+    #[test]
+    fn self_closed_tags_scripts_and_styles_leave_only_the_text() {
+        let d = r#"<d:entry d:title="x"><script src="x.js"/><title/><style>.a{color:red}</style><p>body </p><script>var v;</script><span d:def="1">real<style>.b{}</style> def</span></d:entry>"#;
+        let sel = Sel::new().unwrap();
+        let p = prepare(&sel, "x", "n", d);
+        assert_eq!(p.full_terms, ["body", "def", "real"]);
+        assert_eq!(p.shown.subtitle, "real def");
+        assert_eq!(display(&sel, d).0, "real def");
+        assert_eq!(plain_text(d), "body real def\n");
+    }
+
+    #[test]
+    fn an_entry_nested_too_deep_is_read_without_a_dom() {
+        let n = markup::MAX_DEPTH + 1;
+        // the DOM path would take the line from d:def alone
+        let d = format!(
+            r#"<d:entry d:title="x"><style>.a{{}}</style><script>var v;</script><!-- no -->{}<p title="a>b">deep &amp; 1 < 2</p><span d:def="1">sense</span>{}</d:entry>"#,
+            "<div>".repeat(n),
+            "</div>".repeat(n)
+        );
+        let sel = Sel::new().unwrap();
+        let p = prepare(&sel, "x", "n", &d);
+        assert_eq!(p.full_terms, ["1", "2", "deep", "sense"]);
+        assert_eq!(p.shown.subtitle, "deep & 1 < 2 sense");
+        assert_eq!((p.shown.subtitle, p.shown.pron), display(&sel, &d));
+        assert_eq!(plain_text(&d), "deep & 1 < 2\nsense\n");
+    }
+
     /// Result-line fixtures: entities, a long definition, an empty one, a pronunciation.
     fn display_fixtures() -> Vec<String> {
         vec![
@@ -357,6 +526,9 @@ mod tests {
             String::new(),
             r#"<d:entry d:title="c"><span class="infg">(pl. cs) </span><span d:prn="IPA solitary">siː, sɪ</span><span d:def="1">a letter</span></d:entry>"#.to_string(),
             RUN.to_string(),
+            SYNONYMS.to_string(),
+            r#"<d:entry d:title="d"><span d:prn="IPA"> </span><span d:def="1">mute</span></d:entry>"#.to_string(),
+            r#"<d:entry d:title="e"><script src="x.js"/><style>.a{}</style>shown</d:entry>"#.to_string(),
         ]
     }
 
@@ -371,6 +543,8 @@ mod tests {
         // Stored result lines are trusted while their seal matches, and the seal does not cover
         // this logic: changing the selectors, limits or output means `index::MAGIC` must be
         // bumped in the same change, then this golden value updated.
+        // the two change together
+        assert_eq!(crate::index::MAGIC, b"BDIDX006");
         assert_eq!(
             hash, GOLDEN,
             "item::display output changed: bump index::MAGIC together with this golden value ({hash:#x}); {shown:?}"

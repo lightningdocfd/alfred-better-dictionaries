@@ -1,5 +1,5 @@
 //! Text normalisation shared by the indexer and the query engine.
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// `s` with XML character references decoded (`Q &amp; A` -> `Q & A`, `&#233;` -> `é`);
 /// anything that is not a well-formed reference is kept as written.
@@ -46,19 +46,79 @@ pub fn unescape_entities(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Lower-cased alphanumeric words with diacritics removed ("Café-au-lait" ->
-/// ["cafe", "au", "lait"]). Indexing and querying must use the same function.
+/// Longest term, in characters, that the term tables hold.
+pub const MAX_TERM_CHARS: usize = 64;
+
+/// Whether a token is short enough to index.
+pub fn indexable(term: &str) -> bool {
+    term.chars().count() <= MAX_TERM_CHARS
+}
+
+/// Whether the mark `c` on the letter `base` is an accent to drop. The Cyrillic breve and
+/// diaeresis of й, ў and ї make different letters, and other scripts' marks are spelling.
+fn is_accent(c: char, base: char) -> bool {
+    ('\u{0300}'..='\u{036F}').contains(&c)
+        && !(c == '\u{0306}' && matches!(base, 'И' | 'и' | 'У' | 'у'))
+        && !(c == '\u{0308}' && matches!(base, 'І' | 'і'))
+}
+
+/// The plain spelling of a lower-case letter that Unicode does not decompose (and of final sigma).
+fn plain_letter(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ø' => "o",
+        'ł' => "l",
+        'æ' => "ae",
+        'œ' => "oe",
+        'ß' => "ss",
+        'đ' | 'ð' => "d",
+        'þ' => "th",
+        'ħ' => "h",
+        'ı' => "i",
+        'ŧ' => "t",
+        'ſ' => "s",
+        'ς' => "σ",
+        _ => return None,
+    })
+}
+
+/// Characters inside a word that are not part of its spelling: soft hyphen, joiners, variation
+/// selectors.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Lower-cased alphanumeric words with accents removed ("Café-au-lait" -> ["cafe", "au",
+/// "lait"]), in composed form (NFC). Indexing and querying must use the same function.
 pub fn tokens(s: &str) -> Vec<String> {
     // titles are stored as in the dictionary's XML: &amp; must not index as "amp"
     let s = unescape_entities(s);
     let mut out = vec![];
     let mut cur = String::new();
-    for c in s.as_ref().nfd() {
-        if ('\u{0300}'..='\u{036F}').contains(&c) {
-            continue; // combining mark
+    let mut base = ' ';
+    let kept = s.as_ref().nfd().filter(|&c| {
+        if is_combining_mark(c) {
+            !is_accent(c, base)
+        } else {
+            base = c;
+            true
+        }
+    });
+    for c in kept.nfc() {
+        if is_invisible(c) {
+            continue;
         }
         if c.is_alphanumeric() {
-            cur.extend(c.to_lowercase());
+            for l in c.to_lowercase() {
+                match plain_letter(l) {
+                    Some(plain) => cur.push_str(plain),
+                    None => cur.push(l),
+                }
+            }
+        } else if is_combining_mark(c) {
+            // vowel signs, viramas and points belong to the word they sit in
+            if !cur.is_empty() {
+                cur.push(c);
+            }
         } else if !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
         }
@@ -144,6 +204,36 @@ mod tests {
         );
         assert_eq!(tokens("  "), Vec::<String>::new());
         assert_eq!(tokens("Zoë &amp; co"), vec!["zoe", "co"]);
+    }
+
+    #[test]
+    fn other_scripts_keep_their_letters_and_words() {
+        // kana voiced marks, Cyrillic short i and yi, Hangul syllables
+        for word in ["かぎ", "プリン", "パス", "йод", "їжак", "한국어"] {
+            assert_eq!(tokens(word), [word]);
+        }
+        assert_eq!(tokens("か\u{3099}き"), ["がき"]);
+        // marks of Indic, Hebrew, Arabic and Thai words do not split them
+        for word in ["हिन्दी", "שָׁלוֹם", "مُحَمَّد", "ที่นี่"]
+        {
+            assert_eq!(tokens(word).len(), 1, "{word}: {:?}", tokens(word));
+        }
+        assert_eq!(tokens("co\u{ad}operate 1\u{fe0f}"), ["cooperate", "1"]);
+    }
+
+    #[test]
+    fn undecomposable_latin_letters_fold_to_plain_spellings() {
+        assert_eq!(
+            tokens("Øresund Łódź Æsir œuvre Straße STRASSE đ Þór"),
+            ["oresund", "lodz", "aesir", "oeuvre", "strasse", "strasse", "d", "thor"]
+        );
+        assert_eq!(tokens("ὁδός"), tokens("ΟΔΟΣ"));
+    }
+
+    #[test]
+    fn terms_are_limited_by_characters_not_bytes() {
+        assert!(indexable(&"д".repeat(MAX_TERM_CHARS)));
+        assert!(!indexable(&"a".repeat(MAX_TERM_CHARS + 1)));
     }
 
     #[test]
