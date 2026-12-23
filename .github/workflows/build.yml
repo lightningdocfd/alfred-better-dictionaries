@@ -26,7 +26,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup component add rustfmt clippy
+      - name: Install the pinned toolchain (bd/rust-toolchain.toml)
+        working-directory: bd
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
@@ -53,6 +55,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the pinned toolchain (bd/rust-toolchain.toml)
+        working-directory: bd
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
@@ -99,7 +104,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup component add clippy && rustup target add aarch64-apple-darwin
+      - name: Install the pinned toolchain (bd/rust-toolchain.toml)
+        working-directory: bd
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bd
@@ -113,13 +120,22 @@ jobs:
         run: ./build.sh
       - name: Smoke test the packaged workflow
         run: .github/smoke.sh ./*.alfredworkflow bd/target/release/bd
+      # the name is the one GitHub gives the release asset: spaces become dots
+      - name: Checksum
+        run: |
+          set -euo pipefail
+          for f in *.alfredworkflow; do
+            printf '%s  %s\n' "$(shasum -a 256 "$f" | cut -d' ' -f1)" "${f// /.}" > "$f.sha256"
+          done
       - name: Read version
         id: version
         run: echo "version=$(plutil -extract version raw -o - info.plist)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: workflow
-          path: "*.alfredworkflow"
+          path: |
+            *.alfredworkflow
+            *.alfredworkflow.sha256
           if-no-files-found: error
 
   # Runs the shipped arm64 package itself when a runner is free. Releases do not wait for it.
@@ -166,4 +182,4 @@ jobs:
             echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
             exit 0
           fi
-          gh release create "$VERSION" dist/*.alfredworkflow --title "$VERSION" --target "$GITHUB_SHA"
+          gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
