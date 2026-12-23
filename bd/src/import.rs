@@ -57,19 +57,32 @@ fn import_with_paths(
         bail!("{name} has no definitions; nothing was imported");
     }
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
-    // bundle has the same id: then only a unique, unchanged name takes it.
+    // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder keeps
+    // its entry while the name is unchanged and the recorded bundle is no longer installed.
     let may_claim = |recorded: Option<&str>, title_matches: bool| {
-        if recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r)) {
+        let renamed = recorded.filter(|r| title_matches && dict::is_renamed_source(&info, r));
+        if renamed.is_none()
+            && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
+        {
             return false;
         }
-        let mut others = installed().into_iter().filter_map(|path| {
-            let info = dict::read_info(&path).ok()?;
-            let other = dict::source_of(&info, &path).ok()?;
-            (dict::id_of(&info, &path) == id && other != source).then(|| dict::name_of(&info))
-        });
-        match others.next() {
+        let others: Vec<(String, String)> = installed()
+            .into_iter()
+            .filter_map(|path| {
+                let info = dict::read_info(&path).ok()?;
+                let other = dict::source_of(&info, &path).ok()?;
+                (dict::id_of(&info, &path) == id && other != source)
+                    .then(|| (other, dict::name_of(&info)))
+            })
+            .collect();
+        if let Some(recorded) = renamed {
+            return others.iter().all(|(other, _)| other != recorded);
+        }
+        match others.split_first() {
             None => true,
-            Some(first) => title_matches && first != name && others.all(|n| n != name),
+            Some(((_, first), rest)) => {
+                title_matches && *first != name && rest.iter().all(|(_, n)| *n != name)
+            }
         }
     };
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
@@ -426,6 +439,23 @@ mod tests {
         std::fs::rename(&a, &moved).unwrap();
         import(&data, &root, &moved, Objects::Skip).unwrap();
         assert_eq!(titles(&data).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_bundle_folder_reimports_under_the_same_title_only() {
+        let root = template_in_tmp("renamed-folder");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let v1 = book(&root, "v1.dictionary", Some("x.a"), "Book");
+        import(&data, &root, &v1, Objects::Skip).unwrap();
+        let other = book(&root, "other.dictionary", Some("x.a"), "Other");
+        import(&data, &root, &other, Objects::Skip).unwrap_err();
+        let v2 = book(&root, "v2.dictionary", Some("x.a"), "Book");
+        let installed = || vec![v1.clone(), v2.clone()];
+        import_with_paths(&data, &root, &v2, Objects::Skip, installed).unwrap_err();
+        std::fs::remove_dir_all(&v1).unwrap();
+        import(&data, &root, &v2, Objects::Skip).unwrap();
+        assert_eq!(titles(&data), [("x-a".into(), "Book".into())]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

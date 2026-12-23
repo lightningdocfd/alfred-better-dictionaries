@@ -143,6 +143,16 @@ pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) 
     }
 }
 
+/// True if `recorded` is this identifier under some folder name, as before a bundle was renamed.
+pub fn is_renamed_source(info: &plist::Dictionary, recorded: &str) -> bool {
+    identifier(info).is_some_and(|id| {
+        recorded
+            .strip_prefix("bundle:")
+            .and_then(|r| r.strip_prefix(id))
+            .is_some_and(|folder| folder.starts_with('/'))
+    })
+}
+
 /// True if the bundle has no identifier.
 pub fn is_unidentified(info: &plist::Dictionary) -> bool {
     identifier(info).is_none()
