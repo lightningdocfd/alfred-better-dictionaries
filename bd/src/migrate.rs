@@ -2,7 +2,8 @@
 use crate::pack::{
     group_by_title, index_ok, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
-use crate::store::{imported_ids, share_data, DataDir, Job};
+use crate::retry::{end_migration, start_migration};
+use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -50,8 +51,20 @@ pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     } else {
         Backup::Discard
     };
+    run_recorded(data, || migrate_all(data, wf_dir, backup))
+}
+
+/// Run `work` between the markers that make a crash or a failure back off. Callers hold the
+/// migrate lock.
+fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    if let Err(e) = start_migration(data) {
+        ui::log_line(
+            data,
+            &format!("Could not record the upgrade attempt: {e:#}"),
+        );
+    }
     let _ = std::fs::remove_file(Job::Migrate.failed_path(data));
-    let r = migrate_all(data, wf_dir, backup);
+    let r = work();
     match &r {
         Ok(()) => {
             ui::notify(data, "Dictionaries upgraded", "search is ready");
@@ -62,6 +75,7 @@ pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
             ui::notify(data, "Upgrade failed", &format!("{e}"));
         }
     }
+    end_migration(data);
     r
 }
 
@@ -136,7 +150,12 @@ fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     if !done_any {
         println!("Nothing to migrate.");
     }
-    drop_old_server(data, wf_dir, backup);
+    // the old data goes only once every listed dictionary is known to be converted
+    let converted = has_registry(data) && imported_ids(data)?.iter().all(|id| index_ok(data, id));
+    if !converted {
+        println!("Some dictionaries could not be verified; the old database is kept.");
+    }
+    drop_old_server(data, wf_dir, if converted { backup } else { Backup::Keep });
     println!("Migration complete.");
     Ok(())
 }
@@ -423,6 +442,73 @@ mod tests {
         run(&data, &dir, Backup::Discard).unwrap();
         assert!(index_ok(&data, "old"));
         assert!(html.join("b.html").exists(), "the page left out was kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn old_database(tag: &str) -> (PathBuf, DataDir) {
+        let dir = std::env::temp_dir().join(format!("bd-{tag}-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        std::fs::create_dir_all(data.file("db")).unwrap();
+        (dir, data)
+    }
+
+    #[test]
+    fn the_old_database_is_kept_when_the_registry_is_missing() {
+        let (dir, data) = old_database("noreg");
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(data.file("db").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_old_database_is_kept_when_a_listed_dictionary_has_no_data() {
+        let (dir, data) = old_database("nodata");
+        crate::store::register_dict(&data, "Gone", "gone").unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(data.file("db").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_migration_keeps_the_old_database() {
+        let (dir, data) = old_database("faildb");
+        std::fs::create_dir_all(data.dict_dir("bad")).unwrap();
+        std::fs::write(data.pack("bad"), b"not a gzip member").unwrap();
+        crate::store::register_dict(&data, "Bad", "bad").unwrap();
+        assert!(run(&data, &dir, Backup::Discard).is_err());
+        assert!(data.file("db").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_migration_that_crashes_leaves_a_marker_and_one_that_ends_does_not() {
+        let (dir, data) = old_database("crash");
+        let crashed = std::panic::catch_unwind(|| run_recorded(&data, || panic!("killed")));
+        assert!(crashed.is_err());
+        assert!(crate::retry::migrate_crashed(&data));
+        let running = Job::Migrate.acquire(&data).unwrap().unwrap();
+        assert!(
+            !crate::retry::migrate_crashed(&data),
+            "it is running, not dead"
+        );
+        drop(running);
+        assert!(run_recorded(&data, || bail!("failed")).is_err());
+        assert!(!data.file("migrate.tried").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_migration_waits_for_a_factory_reset_to_release_the_data() {
+        let (dir, data) = old_database("miglock");
+        crate::store::register_dict(&data, "Old", "old").unwrap();
+        let held = crate::store::try_own_data(&data).unwrap().unwrap();
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| run(&data, &dir, Backup::Keep).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let early = worker.is_finished();
+            drop(held);
+            assert!(!early, "migrated while the data folder was held");
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,6 +1,8 @@
 //! Finding and describing the dictionaries installed on this Mac.
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Apple's own English dictionaries and thesauri (US and UK), imported automatically.
@@ -14,14 +16,16 @@ const THESAURUS_SUFFIXES: [&str; 2] = ["OAWT", "OTE"];
 /// take them.
 const RESERVED_IDS: [&str; 6] = ["cache", "data", "db", "imported", "migrate", "setup"];
 
-/// Safe-for-filenames id of a dictionary, from its bundle identifier; never empty and never one
-/// of the workflow's own names (those get a `dict-` prefix).
-pub fn id_of(info: &plist::Dictionary) -> String {
-    let id: String = info
-        .get("CFBundleIdentifier")
-        .and_then(|v| v.as_string())
-        .unwrap_or_default()
-        .chars()
+/// The bundle identifier, if it has a non-empty one.
+fn identifier(info: &plist::Dictionary) -> Option<&str> {
+    info.get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .filter(|s| !s.is_empty())
+}
+
+/// `s` with every character that is unsafe in a file name replaced by `-`.
+fn filename_safe(s: &str) -> String {
+    s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                 c
@@ -29,30 +33,119 @@ pub fn id_of(info: &plist::Dictionary) -> String {
                 '-'
             }
         })
-        .collect();
-    if id.is_empty() {
-        "dict".into()
-    } else if RESERVED_IDS.contains(&id.to_ascii_lowercase().as_str()) {
+        .collect()
+}
+
+/// The bundle folder's own name (`Book.dictionary`).
+fn bundle_name(path: &Path) -> Result<String> {
+    let name = match path.file_name() {
+        Some(name) => name.to_os_string(),
+        None => path
+            .canonicalize()?
+            .file_name()
+            .context("dictionary path has no name")?
+            .to_os_string(),
+    };
+    name.into_string()
+        .ok()
+        .context("dictionary path is not UTF-8")
+}
+
+/// The id all bundles without an identifier once shared.
+pub const UNIDENTIFIED_ID: &str = "dict";
+
+/// Longest part of a bundle's folder name kept in the id of a bundle without an identifier.
+const ID_STEM_MAX: usize = 40;
+
+/// Safe-for-filenames id of the bundle at `path`: from its identifier (never one of the workflow's
+/// own names, which get a `dict-` prefix), or else from its folder name plus a hash of it.
+pub fn id_of(info: &plist::Dictionary, path: &Path) -> String {
+    let Some(identifier) = identifier(info) else {
+        let name = bundle_name(path).unwrap_or_default();
+        let stem: String = filename_safe(name.strip_suffix(".dictionary").unwrap_or(&name))
+            .chars()
+            .take(ID_STEM_MAX)
+            .collect();
+        // FNV-1a, stable across builds
+        let hash = name.bytes().fold(0x811c_9dc5_u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        return format!("{UNIDENTIFIED_ID}-{stem}-{hash:08x}");
+    };
+    let id = filename_safe(identifier);
+    if RESERVED_IDS.contains(&id.to_ascii_lowercase().as_str()) {
         format!("dict-{id}")
     } else {
         id
     }
 }
 
-/// The original bundle identifier, or the canonical path for a bundle without an identifier.
+/// Folders only macOS or an administrator installs into.
+const TRUSTED_ROOTS: [&str; 4] = [
+    "/System/Library",
+    "/Library/Dictionaries",
+    "/System/Volumes/Data/System/Library",
+    "/System/Volumes/Data/Library/Dictionaries",
+];
+
+/// True if `path` lies in one of `roots`, either as written or once links are resolved.
+fn is_within(path: &Path, roots: &[&str]) -> bool {
+    let inside = |p: &Path| {
+        p.components().all(|c| c != std::path::Component::ParentDir)
+            && roots.iter().any(|root| p.starts_with(root))
+    };
+    inside(path) || path.canonicalize().is_ok_and(|p| inside(&p))
+}
+
+/// True if the bundle uses the identifier of one of Apple's built-in books (in any case, since the
+/// volume may ignore it) but was not installed where macOS installs them.
+pub fn is_impostor(info: &plist::Dictionary, path: &Path) -> bool {
+    claims_builtin(info) && !is_within(path, &TRUSTED_ROOTS)
+}
+
+fn claims_builtin(info: &plist::Dictionary) -> bool {
+    identifier(info).is_some_and(|i| {
+        let id = filename_safe(i).to_ascii_lowercase();
+        BUILTIN_SUFFIXES
+            .iter()
+            .any(|s| id == format!("{APPLE_PREFIX}{s}").to_ascii_lowercase())
+    })
+}
+
+/// What identifies the bundle's source in the registry: its identifier and folder name; the
+/// identifier alone for Apple's own, whose folders move with macOS updates; or the canonical path
+/// for a bundle without an identifier.
 pub fn source_of(info: &plist::Dictionary, path: &Path) -> Result<String> {
-    if let Some(id) = info
-        .get("CFBundleIdentifier")
-        .and_then(plist::Value::as_string)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(format!("bundle:{id}"));
+    if let Some(id) = identifier(info) {
+        let apples = claims_builtin(info) || is_within(path, &[TRUSTED_ROOTS[0], TRUSTED_ROOTS[2]]);
+        return Ok(if apples {
+            format!("bundle:{id}")
+        } else {
+            format!("bundle:{id}/{}", bundle_name(path)?)
+        });
     }
     let path = path.canonicalize()?;
     Ok(format!(
         "path:{}",
         path.to_str().context("dictionary path is not UTF-8")?
     ))
+}
+
+/// True if the recorded source of an earlier import may stand for this bundle although it differs:
+/// the identifier alone (as earlier versions recorded it), or the path a moved bundle has left.
+pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
+    match identifier(info) {
+        Some(id) => recorded == format!("bundle:{id}"),
+        None => recorded.strip_prefix("path:").is_some_and(|old| {
+            let old = Path::new(old);
+            !old.exists() && bundle_name(old).ok() == bundle_name(path).ok()
+        }),
+    }
+}
+
+/// True if the bundle has no identifier.
+pub fn is_unidentified(info: &plist::Dictionary) -> bool {
+    identifier(info).is_none()
 }
 
 /// Display name of a dictionary.
@@ -64,9 +157,107 @@ pub fn name_of(info: &plist::Dictionary) -> String {
         .to_string()
 }
 
-/// The `Info.plist` of the `.dictionary` bundle at `dict_path`.
+/// Largest `Info.plist` read.
+const INFO_MAX_BYTES: u64 = 1 << 20;
+/// Deepest nesting and most values accepted in an `Info.plist`.
+const INFO_MAX_DEPTH: usize = 64;
+const INFO_MAX_VALUES: usize = 100_000;
+
+/// Walks a plist without building it, failing once it is nested too deeply or holds too many values.
+struct Bounded<'a> {
+    depth: usize,
+    values: &'a mut usize,
+}
+
+impl Bounded<'_> {
+    fn child<E: serde::de::Error>(&mut self) -> Result<Bounded<'_>, E> {
+        *self.values += 1;
+        if self.depth >= INFO_MAX_DEPTH || *self.values > INFO_MAX_VALUES {
+            return Err(E::custom("too deeply nested or too large"));
+        }
+        Ok(Bounded {
+            depth: self.depth + 1,
+            values: self.values,
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Bounded<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Bounded<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a property list")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_bytes<E>(self, _: &[u8]) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_newtype_struct<D: Deserializer<'de>>(mut self, d: D) -> Result<(), D::Error> {
+        self.child()?.deserialize(d)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(self.child()?)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key_seed(self.child()?)?.is_some() {
+            map.next_value_seed(self.child()?)?;
+        }
+        Ok(())
+    }
+}
+
+/// A plist that passed [`Bounded`].
+struct Checked;
+
+impl<'de> serde::Deserialize<'de> for Checked {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut values = 0;
+        let root = Bounded {
+            depth: 0,
+            values: &mut values,
+        };
+        root.deserialize(d).map(|()| Checked)
+    }
+}
+
+/// The `Info.plist` of the `.dictionary` bundle at `dict_path`: a regular file of modest size
+/// and nesting, so a hostile bundle is an error rather than a hang or a crash.
 pub fn read_info(dict_path: &Path) -> Result<plist::Dictionary> {
-    plist::Value::from_file(dict_path.join("Contents/Info.plist"))?
+    let path = dict_path.join("Contents/Info.plist");
+    // checked before opening, since opening a named pipe blocks
+    if !std::fs::metadata(&path)?.is_file() {
+        bail!("Info.plist is not a regular file");
+    }
+    let mut bytes = vec![];
+    std::fs::File::open(&path)?
+        .take(INFO_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > INFO_MAX_BYTES {
+        bail!("Info.plist is larger than {INFO_MAX_BYTES} bytes");
+    }
+    plist::from_reader::<_, Checked>(std::io::Cursor::new(&bytes))?;
+    plist::Value::from_reader(std::io::Cursor::new(&bytes))?
         .into_dictionary()
         .context("Info.plist is not a dictionary")
 }
@@ -76,7 +267,7 @@ pub fn body_path(dict_path: &Path) -> Option<PathBuf> {
     ["Contents/Resources/Body.data", "Contents/Body.data"]
         .into_iter()
         .map(|rel| dict_path.join(rel))
-        .find(|p| p.exists())
+        .find(|p| p.is_file())
 }
 
 /// Every `.dictionary` bundle with a body under the macOS dictionary folders.
@@ -87,13 +278,20 @@ pub fn all_paths() -> Vec<PathBuf> {
         PathBuf::from("/Library/Dictionaries"),
         Path::new(&home).join("Library/Dictionaries"),
     ];
+    bundles_under(&roots)
+}
+
+fn bundles_under(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = vec![];
     for root in roots {
-        let mut it = walkdir::WalkDir::new(&root).sort_by_file_name().into_iter();
+        let mut it = walkdir::WalkDir::new(root).sort_by_file_name().into_iter();
         while let Some(entry) = it.next() {
             let Ok(e) = entry else { continue };
-            if e.file_type().is_dir() && e.file_name().to_string_lossy().ends_with(".dictionary") {
-                it.skip_current_dir();
+            // `Path::is_dir` follows a symlinked bundle; only a real folder is being walked into
+            if e.file_name().to_string_lossy().ends_with(".dictionary") && e.path().is_dir() {
+                if e.file_type().is_dir() {
+                    it.skip_current_dir();
+                }
                 if body_path(e.path()).is_some() {
                     out.push(e.path().to_path_buf());
                 }
@@ -123,11 +321,19 @@ pub fn is_thesaurus(id: &str) -> bool {
 
 /// Paths of the built-in dictionaries found on this Mac, one per dictionary, with their ids.
 pub fn builtin_paths() -> Vec<(PathBuf, String)> {
+    builtins_among(all_paths())
+}
+
+fn builtins_among(paths: Vec<PathBuf>) -> Vec<(PathBuf, String)> {
     let mut seen = HashSet::new();
-    all_paths()
+    paths
         .into_iter()
         .filter_map(|p| {
-            let id = id_of(&read_info(&p).ok()?);
+            let info = read_info(&p).ok()?;
+            if is_impostor(&info, &p) {
+                return None;
+            }
+            let id = id_of(&info, &p);
             (is_builtin(&id) && seen.insert(id.clone())).then_some((p, id))
         })
         .collect()
@@ -163,17 +369,147 @@ mod tests {
             "CFBundleIdentifier".into(),
             plist::Value::String("com.apple/dictionary NOAD".into()),
         );
-        assert_eq!(id_of(&d), "com-apple-dictionary-NOAD");
-        assert_eq!(id_of(&plist::Dictionary::new()), "dict");
+        assert_eq!(id_of(&d, Path::new("x")), "com-apple-dictionary-NOAD");
+    }
+
+    fn named(id: &str) -> plist::Dictionary {
+        let mut d = plist::Dictionary::new();
+        d.insert("CFBundleIdentifier".into(), plist::Value::String(id.into()));
+        d
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bd-dict-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn bundles_without_an_identifier_get_distinct_ids_that_follow_the_folder_name() {
+        let none = plist::Dictionary::new();
+        let a = id_of(&none, Path::new("/x/First.dictionary"));
+        let b = id_of(&none, Path::new("/x/Second.dictionary"));
+        assert_ne!(a, b);
+        assert!(a.starts_with("dict-First-"), "{a}");
+        assert_eq!(a, id_of(&none, Path::new("/elsewhere/First.dictionary")));
+        let c = id_of(&none, Path::new("/x/\u{e9}.dictionary"));
+        let d = id_of(&none, Path::new("/x/\u{e8}.dictionary"));
+        assert_ne!(c, d, "the hash tells apart names that sanitize alike");
+    }
+
+    #[test]
+    fn a_third_party_source_is_the_identifier_and_the_folder_name() {
+        let d = named("com.example.book");
+        let source = |p: &str| source_of(&d, Path::new(p)).unwrap();
+        assert_eq!(
+            source("/a/One.dictionary"),
+            "bundle:com.example.book/One.dictionary"
+        );
+        assert_eq!(source("/a/One.dictionary"), source("/b/One.dictionary"));
+        assert_ne!(source("/a/One.dictionary"), source("/a/Two.dictionary"));
+        // Apple's asset paths change with macOS updates
+        let apple = named("com.apple.dictionary.fr");
+        assert_eq!(
+            source_of(&apple, Path::new("/System/Library/AssetsV2/h/F.dictionary")).unwrap(),
+            "bundle:com.apple.dictionary.fr"
+        );
+    }
+
+    #[test]
+    fn apples_identifiers_are_trusted_only_where_macos_installs_them() {
+        let noad = named("com.apple.dictionary.NOAD");
+        for ok in [
+            "/System/Library/AssetsV2/x/N.dictionary",
+            "/Library/Dictionaries/N.dictionary",
+        ] {
+            assert!(!is_impostor(&noad, Path::new(ok)), "{ok}");
+        }
+        for bad in [
+            "/Users/x/Library/Dictionaries/N.dictionary",
+            "/Library/Dictionaries/../../Users/x/N.dictionary",
+        ] {
+            assert!(is_impostor(&noad, Path::new(bad)), "{bad}");
+            assert!(is_impostor(
+                &named("com.apple.dictionary.noad"),
+                Path::new(bad)
+            ));
+        }
+        assert!(!is_impostor(
+            &named("com.example.x"),
+            Path::new("/Users/x/N.dictionary")
+        ));
+    }
+
+    fn bundle(dir: &Path, id: &str) {
+        std::fs::create_dir_all(dir.join("Contents")).unwrap();
+        plist::Value::Dictionary(named(id))
+            .to_file_xml(dir.join("Contents/Info.plist"))
+            .unwrap();
+        std::fs::write(dir.join("Contents/Body.data"), "").unwrap();
+    }
+
+    #[test]
+    fn setup_never_picks_up_a_user_bundle_claiming_to_be_apples() {
+        let root = temp("impostor");
+        let fake = root.join("N.dictionary");
+        bundle(&fake, "com.apple.dictionary.NOAD");
+        assert!(builtins_among(vec![fake]).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_bundle_is_found_without_hiding_its_neighbours() {
+        let root = temp("symlink");
+        let target = root.join("store/Real.dictionary");
+        bundle(&target, "x.real");
+        let dicts = root.join("dicts");
+        std::fs::create_dir_all(&dicts).unwrap();
+        std::os::unix::fs::symlink(&target, dicts.join("A.dictionary")).unwrap();
+        bundle(&dicts.join("B.dictionary"), "x.b");
+        assert_eq!(
+            bundles_under(std::slice::from_ref(&dicts)),
+            [dicts.join("A.dictionary"), dicts.join("B.dictionary")]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hostile_info_plist_is_an_error() {
+        let root = temp("hostile");
+        let contents = root.join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let info = contents.join("Info.plist");
+        let xml = |body: String| {
+            format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>a</key>{body}</dict></plist>")
+        };
+        let nested = |n: usize| format!("{}{}", "<array>".repeat(n), "</array>".repeat(n));
+        std::fs::write(&info, xml(nested(10))).unwrap();
+        assert!(read_info(&root).is_ok());
+        std::fs::write(&info, xml("<date>2020-01-01T00:00:00Z</date><key>d</key><data>AA==</data><key>r</key><real>1.5</real>".into())).unwrap();
+        assert!(read_info(&root).is_ok(), "every value type is walked");
+        std::fs::write(&info, xml(nested(60_000))).unwrap();
+        assert!(read_info(&root).is_err(), "deep");
+        std::fs::write(
+            &info,
+            xml(format!("<string>{}</string>", "x".repeat(2 << 20))),
+        )
+        .unwrap();
+        let err = read_info(&root).unwrap_err().to_string();
+        assert!(err.contains("larger"), "{err}");
+        std::fs::remove_file(&info).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&info)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let err = read_info(&root).unwrap_err().to_string();
+        assert!(err.contains("regular file"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn ids_never_take_the_workflows_own_names() {
-        let id = |b: &str| {
-            let mut d = plist::Dictionary::new();
-            d.insert("CFBundleIdentifier".into(), plist::Value::String(b.into()));
-            id_of(&d)
-        };
+        let id = |b: &str| id_of(&named(b), Path::new("x"));
         assert_eq!(
             id("data"),
             "dict-data",
@@ -183,7 +519,6 @@ mod tests {
         for b in ["db", "imported", "migrate", "setup"] {
             assert_eq!(id(b), format!("dict-{b}"));
         }
-        assert_eq!(id(""), "dict");
         assert_eq!(id("database"), "database");
     }
 
