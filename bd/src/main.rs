@@ -12,7 +12,6 @@ mod jobs;
 #[cfg(target_os = "macos")]
 mod legacy_server;
 mod lookup;
-#[cfg_attr(not(test), expect(dead_code, reason = "callers not merged yet"))]
 mod markup;
 mod migrate;
 mod pack;

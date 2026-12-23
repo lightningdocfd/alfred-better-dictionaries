@@ -10,8 +10,9 @@
 //!    50 same as 60, allowing typos (fewer edits first)
 //!    40-48 every query word occurs in the definition text (+2 per query word that is a title word)
 //!    20-39 some of the query words occur (only when nothing better exists)
+//! A query without letters or digits (`€`) finds only the entries titled exactly that.
 use crate::index::{fold_key, Index, Terms};
-use crate::text::tokens;
+use crate::text::{tokens, unescape_entities};
 use std::collections::HashMap;
 
 pub const T_EXACT: u64 = 100;
@@ -314,10 +315,31 @@ fn query_tokens(q: &str) -> Vec<String> {
     qt
 }
 
-pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
-    let qt = query_tokens(q);
-    if qt.is_empty() || ix.n == 0 {
+/// Entries titled exactly `symbol`. A title without letters or digits has an empty sort key, so
+/// all of them come first in title order.
+fn symbol_hits(ix: &Index, symbol: &str, limit: usize) -> Vec<Hit> {
+    if symbol.is_empty() {
         return vec![];
+    }
+    (0..ix.n.min(PREFIX_SCAN_CAP))
+        .map(|i| (ix.sorted_doc(i), ix.doc(ix.sorted_doc(i)).title))
+        .take_while(|(_, title)| fold_key(title).is_empty())
+        .filter(|(_, title)| unescape_entities(title).trim() == symbol)
+        .map(|(doc, _)| Hit {
+            doc,
+            key: mk_key(T_EXACT, symbol.chars().count(), doc),
+        })
+        .take(limit)
+        .collect()
+}
+
+pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
+    if ix.n == 0 {
+        return vec![];
+    }
+    let qt = query_tokens(q);
+    if qt.is_empty() {
+        return symbol_hits(ix, q.trim(), limit);
     }
     let qn = qt.join(" ");
     let last = qt.len() - 1;
@@ -709,6 +731,40 @@ mod tests {
         let (_d, ix) = sample();
         assert!(titles(&ix, "qqqqq").is_empty());
         assert!(titles(&ix, "   ").is_empty());
+    }
+
+    #[test]
+    fn a_symbol_finds_the_entry_titled_exactly_that() {
+        let (_d, ix) = build(&[
+            ("", "", "preface"),
+            ("€", "", "x"),
+            ("%", "", "x"),
+            ("&amp;", "", "x"),
+            ("euro", "", "€"),
+        ]);
+        assert_eq!(titles(&ix, "€"), ["€"]);
+        assert_eq!(titles(&ix, " % "), ["%"]);
+        assert_eq!(titles(&ix, "&"), ["&amp;"]);
+        assert!(titles(&ix, "#").is_empty());
+        assert!(titles(&ix, "€€").is_empty());
+    }
+
+    #[test]
+    fn folded_and_long_words_are_found() {
+        let (_d, ix) = build(&[
+            ("Øresund", "", "a strait"),
+            ("Straße", "", "x"),
+            ("главная достопримечательность", "", "x"),
+            ("かき", "", "x"),
+            ("かぎ", "", "x"),
+        ]);
+        assert_eq!(titles(&ix, "oresund"), ["Øresund"]);
+        assert_eq!(titles(&ix, "STRASSE"), ["Straße"]);
+        assert_eq!(
+            titles(&ix, "достопримечательность"),
+            ["главная достопримечательность"]
+        );
+        assert_eq!(titles(&ix, "かぎ"), ["かぎ"]);
     }
 
     #[test]
