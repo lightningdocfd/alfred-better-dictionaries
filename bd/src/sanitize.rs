@@ -208,8 +208,12 @@ fn allowed<'a>(tag: &str, name: &str, value: &'a str) -> Option<Cow<'a, str>> {
     match name {
         "href" if tag == "a" => {
             let v = value.trim_matches(|c: char| c <= ' ');
-            (v.starts_with('#') || starts(v, "http://") || starts(v, "https://"))
-                .then_some(Cow::Borrowed(v))
+            // `x-dictionary:` only opens Dictionary.app, on a deliberate click
+            (v.starts_with('#')
+                || ["http://", "https://", "x-dictionary:"]
+                    .iter()
+                    .any(|p| starts(v, p)))
+            .then_some(Cow::Borrowed(v))
         }
         "src" if tag == "img" => starts(value, "data:").then_some(Cow::Borrowed(value)),
         _ => (is_plain_name(name)
@@ -304,7 +308,12 @@ mod tests {
             for (k, v) in e.attrs() {
                 assert!(!k.starts_with("on"), "{k} in {page}");
                 if k == "href" {
-                    assert!(v.starts_with('#') || v.starts_with("http"), "{v} in {page}");
+                    assert!(
+                        v.starts_with('#')
+                            || v.starts_with("http")
+                            || v.starts_with("x-dictionary:"),
+                        "{v} in {page}"
+                    );
                 }
                 if k == "src" {
                     assert!(v.starts_with("data:"), "{v} in {page}");
@@ -364,7 +373,6 @@ mod tests {
             "alfred://runtrigger/x",
             "smb://evil/share",
             "file:///Applications/Calculator.app",
-            "x-dictionary:r:abc",
             "javascript:a()",
             "&#106;avascript:a()",
             "java\tscript:a()",
@@ -379,7 +387,12 @@ mod tests {
             );
             assert_eq!(clean(&format!("<img src=\"{bad}\">")), "<img>", "{bad}");
         }
-        for good in ["#s1", "http://a.example/", "HTTPS://a.example/?q=1"] {
+        for good in [
+            "#s1",
+            "http://a.example/",
+            "HTTPS://a.example/?q=1",
+            "x-dictionary:r:abc",
+        ] {
             assert!(clean(&format!("<a href=\"{good}\">l</a>")).contains(good));
         }
         assert_eq!(

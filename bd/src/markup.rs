@@ -4,6 +4,14 @@ use std::borrow::Cow;
 /// Deepest nesting handed to the parser, whose time grows with the square of the depth.
 pub const MAX_DEPTH: usize = 256;
 
+/// Most formatting elements open at once; the parser reopens each in every later block.
+pub const MAX_FORMATTING: usize = 16;
+
+/// Elements the parser reopens after a block that interrupts them.
+const FORMATTING: [&str; 14] = [
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+
 /// Elements HTML never closes.
 const VOID: [&str; 13] = [
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
@@ -63,9 +71,12 @@ fn tag_end(b: &[u8], mut j: usize) -> Option<(usize, bool)> {
 /// The length of the comment or declaration opening `rest`, or `None` if it opens neither.
 fn skipped(rest: &str) -> Option<usize> {
     if rest.starts_with("<!--") {
-        let close = |end: &str| rest[2..].find(end).map(|n| 2 + n + end.len());
-        let first = [close("-->"), close("--!>")].into_iter().flatten().min();
-        Some(first.unwrap_or(rest.len()))
+        // the first `>` after `--` or `--!`; `<!-->` closes itself, `<!--!>` does not
+        let end = rest.match_indices('>').map(|(n, _)| n).find(|&n| {
+            let head = &rest[..n];
+            head.ends_with("--") || (n >= 7 && head.ends_with("--!"))
+        });
+        Some(end.map_or(rest.len(), |n| n + 1))
     } else if rest.starts_with("<!") || rest.starts_with("<?") {
         Some(rest.find('>').map_or(rest.len(), |n| n + 1))
     } else {
@@ -140,6 +151,10 @@ fn is_void(name: &str) -> bool {
     VOID.iter().any(|v| v.eq_ignore_ascii_case(name))
 }
 
+fn is_formatting(name: &str) -> bool {
+    FORMATTING.iter().any(|f| f.eq_ignore_ascii_case(name))
+}
+
 /// `s` with each self-closed non-void element written as an open and close pair, as HTML needs.
 pub fn expand_self_closed(s: &str) -> Cow<'_, str> {
     let mut out = String::new();
@@ -160,8 +175,8 @@ pub fn expand_self_closed(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Whether `s` is unsafe to parse: nested deeper than [`MAX_DEPTH`], or with end tags that
-/// match no innermost element (which lets the parser nest deeper than the tags show).
+/// Whether `s` is unsafe to parse: nested deeper than [`MAX_DEPTH`], with more than
+/// [`MAX_FORMATTING`] formatting elements open, or with end tags that match no innermost element.
 pub fn too_deep(s: &str) -> bool {
     let expanded = expand_self_closed(s);
     let mut open: Vec<&str> = Vec::new();
@@ -172,7 +187,9 @@ pub fn too_deep(s: &str) -> bool {
             unsafe_to_parse = !open.pop().is_some_and(|o| o.eq_ignore_ascii_case(t.name));
         } else if !t.self_closed {
             open.push(t.name);
-            unsafe_to_parse = open.len() > MAX_DEPTH;
+            unsafe_to_parse = open.len() > MAX_DEPTH
+                || (is_formatting(t.name)
+                    && open.iter().filter(|o| is_formatting(o)).count() > MAX_FORMATTING);
         }
     });
     unsafe_to_parse
@@ -199,6 +216,37 @@ mod tests {
         assert!(!too_deep(&"<div></div><br><a/>".repeat(1000)));
         assert!(!too_deep(&"<div>".repeat(MAX_DEPTH)));
         assert!(too_deep(&"<div>".repeat(MAX_DEPTH + 1)));
+    }
+
+    #[test]
+    fn many_comments_are_scanned_in_linear_time() {
+        let s = "<!---->".repeat(40_000);
+        let start = std::time::Instant::now();
+        assert!(!too_deep(&s));
+        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn comments_end_where_the_parser_ends_them() {
+        let divs = "<div>".repeat(MAX_DEPTH + 1);
+        for open in ["<!-->", "<!--->", "<!---->", "<!-- a --!>", "<!-- > -->"] {
+            assert!(too_deep(&format!("{open}{divs}")), "{open}");
+        }
+        for open in ["<!--!>", "<!--->x<!--"] {
+            let _ = too_deep(&format!("{open}{divs}"));
+        }
+        assert!(!too_deep(&format!("<!--!>{divs}-->")));
+    }
+
+    #[test]
+    fn stacked_formatting_elements_are_unsafe() {
+        let nest = |n: usize| {
+            let open: String = (0..n).map(|i| format!("<B id={i}>")).collect();
+            format!("<p>{open}{}</p>", "</b>".repeat(n))
+        };
+        assert!(!too_deep(&nest(MAX_FORMATTING)));
+        assert!(too_deep(&nest(MAX_FORMATTING + 1)));
+        assert!(!too_deep(&"<a><i></i></a>".repeat(100)));
     }
 
     #[test]

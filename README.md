@@ -145,7 +145,7 @@ display name when no other installed bundle also matches.
 Definitions larger than 64 MiB, or more than 2 GiB in all, are rejected before
 an import is published. Definition pages are rebuilt from an allowlist, so a
 dictionary's scripts, forms, frames and remote content never reach the preview
-or the browser; only web and in-page links work.
+or the browser; only web, in-page and Dictionary.app cross-reference links work.
 
 `.dict-factory-reset` shows two rows, "Cancel" and "Delete all imported
 dictionaries"; the second removes everything imported, and the next `lookup`
