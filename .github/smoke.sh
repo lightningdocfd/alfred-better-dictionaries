@@ -27,11 +27,11 @@ if [ -n "$(find "$T/wf" -maxdepth 1 \( -name '*uv*' -o -name '*pyapp*' -o -name 
   echo "Python/uv leftovers in package"; exit 1
 fi
 # empty-data lookup prints valid Alfred JSON
-# (the markers stop both lookups from setting up the runner's own dictionaries or opening the pane)
+# (the fresh markers stop it setting up the runner's own dictionaries or opening the pane)
 mkdir -p "$T/wfdata"
-touch "$T/wfdata/setup.done" "$T/wfdata/pane.opened"
+touch "$T/wfdata/setup.tried" "$T/wfdata/pane.opened"
 alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" lookup "" | plutil -extract items.0 json -o - -
-test ! -e "$T/wfdata/setup.tried"
+test ! -e "$T/wfdata/setup.lock"
 # import a made-up dictionary (which also adds its keyword to info.plist) and search it
 export alfred_workflow_data="$T/fixture-data" BD_WORKFLOW_DIR="$T/wf"
 python3 .github/fixtures/make_dictionary.py "$T"
