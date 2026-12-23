@@ -1077,7 +1077,7 @@ Subsequent searches should be snappy
 	<key>variablesdontexport</key>
 	<array/>
 	<key>version</key>
-	<string>0.10.2</string>
+	<string>0.11.0</string>
 	<key>webaddress</key>
 	<string>https://github.com/lightningdocfd/alfred-better-dictionaries</string>
 </dict>

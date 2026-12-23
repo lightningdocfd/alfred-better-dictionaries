@@ -11,7 +11,7 @@ Better search and live previews for built-in macOS dictionaries.
 
 ### Rebuilt in Rust
 This fork replaces the original Python + Meilisearch backend with `bd`, a
-single native Rust binary (v0.10.2, source in `bd/`). The workflow looks the
+single native Rust binary (v0.11.0, source in `bd/`). The workflow looks the
 same; what changed is underneath, plus a few additions such as `⌥↩` to view a
 definition as selectable text and the `d:`/`t:` search prefixes.
 
@@ -37,8 +37,8 @@ Python 3.14 + Meilisearch 1.6.1) on the New Oxford American Dictionary
 | Peak memory during import | 1.13 GB | 0.45 GB | ~2.5× less |
 | Warm lookup (whole command, process start included) | 40–46 ms | 6.9–7.9 ms | ~5–7× faster |
 | First lookup after a fresh import | 56–198 ms (first call could return nothing) | 10 ms | |
-| Background processes | permanent Meilisearch server | none | |
-| Runtime dependencies | Python, venv, `uv`, Meilisearch, first-run download | none | |
+| Background processes | permanent Meilisearch server | only the preview pane | |
+| Runtime dependencies | Python, venv, `uv`, Meilisearch, first-run download | none (pronunciation needs the internet) | |
 
 **Storage.** The original stored every entry twice: a 449 MB search database
 plus 111,606 pre-rendered HTML files (480 MB). `bd` keeps only the source
@@ -55,7 +55,7 @@ the thesaurus as well, the data folder is about 83 MB. The workflow itself is a
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
 typo-tolerant match (fewer edits first; swapped neighbouring letters count as
 one typo, so `beleive` finds *believe*; the first letter must be right), then the words of the
-definition. For multi-word queries, entries whose title is the query or part
+definition (the whole entry, so an idiom at the end of *go* is found). For multi-word queries, entries whose title is the query or part
 of it come first. The fallback counts each query term once, prefers exact
 matches to prefixes and gives rare words more weight than common or function words (`run away` returns *run*, `kick the bucket` returns
 *croak* and *expire*). Output is deterministic.
@@ -102,7 +102,7 @@ Credit: the workflow design, UI and idea are
    ![](images/built-in-vs-workflow.png)
 
  - If one word has multiple, unrelated meanings with different
-   origin, they are showed as diffrent entries
+   origin, they are shown as different entries
    (in the above example, see "arm" has two entries at the top) 
 
  - Dictionary and thesaurus set up automatically; add any compatible
@@ -137,10 +137,15 @@ search, and also gets its own keyword and hotkey, which you can assign in
 the workflow editor to search only that dictionary. If lookup suggests
 re-importing a dictionary, the picker offers the installed bundle again
 when its search files are missing or fail the pack and index checks.
-Imports record each bundle's identity and reject conflicting storage IDs.
+Imports record each bundle's identity (its identifier and folder name) and
+refuse a different bundle that claims the same one. Apple's built-in
+identifiers are trusted only from `/System/Library` and `/Library/Dictionaries`.
 Older entries can be re-imported by a bundle matching the stored ID and
 display name when no other installed bundle also matches.
-Definitions larger than 64 MiB are rejected before an import is published.
+Definitions larger than 64 MiB, or more than 2 GiB in all, are rejected before
+an import is published. Definition pages are rebuilt from an allowlist, so a
+dictionary's scripts, forms, frames and remote content never reach the preview
+or the browser; only web and in-page links work.
 
 `.dict-factory-reset` shows two rows, "Cancel" and "Delete all imported
 dictionaries"; the second removes everything imported, and the next `lookup`
@@ -155,7 +160,7 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
 ### Notes and Warnings
  - Everything is done by `bd`, a single native Rust binary (source in
    `bd/`): importing, the search index and the lookups themselves. No
-   Python, no virtual environment, no search server, no download.
+   Python, no virtual environment, no search server.
    The workflow is just `bd`, a few tiny shell scripts and the extra pane.
    Apple Silicon only.
 
@@ -170,6 +175,22 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    title, then inflected forms ("ran" finds *run*), then title prefixes
    and words, then sub-phrases and typos, then the words of the definition itself.
 
+ - `⌘↩` pronunciation uses the internet: the pronunciation text is sent to
+   Amazon Polly, using the public credentials and `Referer` of
+   [ipa-reader.com](https://ipa-reader.com/). Nothing else leaves your Mac, and
+   it stops working if that site changes its setup.
+
+ - First-run setup removes the Gatekeeper quarantine flag from the workflow
+   folder (the programs are not signed by a registered developer) and turns on
+   Alfred's hidden `experimental.presssecretary` preference, which the preview
+   pane needs. It applies to all of Alfred and factory reset leaves it on; to
+   turn it off, run
+   `defaults delete com.runningwithcrayons.Alfred experimental.presssecretary`.
+
+ - In search, accents on Latin and Greek letters are ignored, and ø ł æ œ ß
+   match o l ae oe ss. Search inside Chinese and Japanese definitions is
+   limited, as unspaced text counts as one word.
+
  - Works with Alfred 5 and 6.
 
  - The first-run setup needs the dictionaries to be downloaded in
@@ -179,16 +200,23 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    (`<dict>/defs.pack`) next to its search index (`<dict>/index.bin`); the
    HTML that Alfred previews is generated on demand for the few results
    shown and cached under `cache/`, in a folder per version of the pack, so a
-   re-import never changes a page already shown (pruned after a week of disuse;
+   re-import never changes a page already shown (pruned after two days
+   unused and capped at 50 MB;
    a cached page is rewritten whenever the definition behind it has changed).
 
 ### Building and upgrading without re-importing
-You need only Rust (`rustup`) and the Xcode Command Line Tools (on an Intel Mac,
+You need only Rust (`rustup`, version pinned in `bd/rust-toolchain.toml`) and the Xcode Command Line Tools (on an Intel Mac,
 also `rustup target add aarch64-apple-darwin`). `./build.sh`
-makes `Better Dictionaries.arm64.alfredworkflow`. It also repairs and slims the
-preview pane: restores the Sparkle framework's symlinks, keeps only the arm64
-code, strips local symbols, turns off automatic update checks (an update would
-undo the Alfred 6 patch) and re-signs the whole app.
+makes `Better Dictionaries.arm64.alfredworkflow`. It rebuilds the preview pane
+from a pinned download whose SHA-256 it checks every time: restores the Sparkle
+framework's symlinks, keeps only the arm64 code, strips local symbols, gives the
+updater a dead feed and an unused key so it cannot install anything (an update
+would undo the Alfred 6 patch) and re-signs the whole app. Each release also
+publishes the workflow's `.sha256`.
+
+To upgrade an installed workflow without a checkout, unzip the new
+`.alfredworkflow` and run its `bd`: `bd upgrade <unzipped folder> <installed
+workflow folder>` (quit Alfred Preferences first).
 
 Re-importing a newer `.alfredworkflow` over an installed one loses the
 per-dictionary keywords/hotkeys. To upgrade in place instead, quit Alfred
