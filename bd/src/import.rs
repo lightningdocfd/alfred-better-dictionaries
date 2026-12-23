@@ -329,6 +329,59 @@ mod tests {
     }
 
     #[test]
+    fn a_new_dictionary_search_is_wired_to_everything_it_needs() {
+        let dir = template_in_tmp("all-wiring");
+        let plist = dir.join("info.plist");
+        create_workflow_objects(&plist, "Extra", "extra-dict").unwrap();
+        let root = plist::Value::from_file(&plist).unwrap();
+        let root = root.as_dictionary().unwrap();
+        let conns = root["connections"].as_dictionary().unwrap();
+        let script = graph::search_script("extra-dict");
+        let search = root["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_dictionary)
+            .find(|o| {
+                let config = o.get("config").and_then(plist::Value::as_dictionary);
+                config.and_then(|c| c.get("script")?.as_string()) == Some(&script)
+            })
+            .and_then(|o| o["uid"].as_string())
+            .unwrap();
+        let wires = |from: &str| -> Vec<(String, i64)> {
+            let list = conns.get(from).and_then(plist::Value::as_array);
+            list.into_iter()
+                .flatten()
+                .map(|c| {
+                    let c = c.as_dictionary().unwrap();
+                    let to = c["destinationuid"].as_string().unwrap().to_string();
+                    (to, c["modifiers"].as_signed_integer().unwrap_or(0))
+                })
+                .collect()
+        };
+        let mut out = wires(search);
+        out.sort();
+        let mut expected = vec![
+            (graph::PRONOUNCE.to_string(), graph::CMD),
+            (graph::LOOKUP_OPENER.to_string(), 0),
+            (graph::TEXT_VIEW.to_string(), graph::ALT),
+        ];
+        expected.sort();
+        assert_eq!(out, expected);
+        // the hotkey, the fallback and the router's junction each lead to the search
+        let feeders: Vec<&String> = conns
+            .keys()
+            .filter(|from| wires(from).iter().any(|(to, _)| to == search))
+            .collect();
+        assert_eq!(feeders.len(), 3, "{feeders:?}");
+        let routed = wires(graph::ROUTER)
+            .iter()
+            .any(|(to, _)| feeders.iter().any(|f| *f == to));
+        assert!(routed, "the router does not reach the new search");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_new_search_is_found_afterwards_so_a_reimport_does_not_add_it_twice() {
         let dir = template_in_tmp("has-search");
         let plist_path = dir.join("info.plist");
