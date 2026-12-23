@@ -19,6 +19,7 @@ mod pkg;
 mod query;
 mod reset;
 mod retry;
+mod sanitize;
 mod say;
 mod scope;
 mod setup;
