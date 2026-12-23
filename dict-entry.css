@@ -1,14 +1,15 @@
 :root
 {
-    --secondary-label: var(--result-subtext-color, #eee);
-    --text: var(--result-text-color, #eee);
-    --link: var(--result-text-colorSelected, var(--link));
+    color-scheme: light dark;
+    --secondary-label: -apple-system-secondary-label;
+    --text: -apple-system-label;
+    --link: -apple-system-blue;
 }
 
 html
 {
     background-color: transparent;
-    color: var(--result-text-color, #eee);
+    color: var(--text);
 }
 
 body
