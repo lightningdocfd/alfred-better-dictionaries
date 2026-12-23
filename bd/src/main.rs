@@ -12,7 +12,6 @@ mod jobs;
 #[cfg(target_os = "macos")]
 mod legacy_server;
 mod lookup;
-#[allow(dead_code)]
 mod markup;
 mod migrate;
 mod pack;
@@ -20,6 +19,7 @@ mod pkg;
 mod query;
 mod reset;
 mod retry;
+mod sanitize;
 mod say;
 mod scope;
 mod setup;
