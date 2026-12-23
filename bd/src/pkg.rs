@@ -249,7 +249,7 @@ fn synced_folder() -> Option<String> {
     ]
     .iter()
     .find_map(|d| {
-        let o = std::process::Command::new("defaults")
+        let o = std::process::Command::new("/usr/bin/defaults")
             .args(["read", d, "syncfolder"])
             .output()
             .ok()?;
@@ -332,8 +332,37 @@ fn connects_to(c: &Value, destination: &str) -> bool {
         == Some(destination)
 }
 
-/// Give an installed workflow the Text View objects, and wire Option-Return from
-/// every search that already has a Command-Return pronunciation action.
+fn has_modifier(c: &Value, modifiers: i64) -> bool {
+    c.as_dictionary()
+        .and_then(|c| c.get("modifiers"))
+        .and_then(Value::as_signed_integer)
+        == Some(modifiers)
+}
+
+/// Whether `object` searches a dictionary: the combined lookup, a script filter running a
+/// dictionary's search, or the release's script-filter layout template.
+fn is_dictionary_search(object: &Value, new_root: &Dictionary) -> bool {
+    if object_type(object) != Some("alfred.workflow.input.scriptfilter") {
+        return false;
+    }
+    let Some(uid) = uid_of(object) else {
+        return false;
+    };
+    let script = object
+        .as_dictionary()
+        .and_then(|o| o.get("config")?.as_dictionary()?.get("script")?.as_string());
+    let template = new_root
+        .get("uidata")
+        .and_then(Value::as_dictionary)
+        .and_then(|u| u.get(&uid)?.as_dictionary()?.get("note")?.as_string())
+        .is_some_and(|note| note.starts_with("layout template"));
+    uid == graph::LOOKUP_INPUT
+        || template
+        || script.is_some_and(|s| s.contains("bd search ") || s.contains("search.sh "))
+}
+
+/// Give an installed workflow the Text View objects, and wire Option-Return from every
+/// dictionary search whose Command-Return plays the pronunciation and whose Option is free.
 fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
     let [action, _] = TEXT_VIEW_OBJECTS;
     let root = dict(wf)?;
@@ -344,17 +373,39 @@ fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
         return Ok(());
     };
     add_objects(root, new_root, &TEXT_VIEW_OBJECTS);
-    let is_mod = |c: &Value, m: i64| {
-        c.as_dictionary()
-            .and_then(|c| c.get("modifiers"))
-            .and_then(Value::as_signed_integer)
-            == Some(m)
-    };
+    let speakers: Vec<String> = new_root
+        .get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|o| {
+            o.as_dictionary().and_then(|o| {
+                o.get("config")?
+                    .as_dictionary()?
+                    .get("scriptfile")?
+                    .as_string()
+            }) == Some("sayipa.sh")
+        })
+        .filter_map(uid_of)
+        .collect();
+    let searches: Vec<String> = root
+        .get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|o| is_dictionary_search(o, new_root))
+        .filter_map(uid_of)
+        .collect();
     if let Some(Value::Dictionary(conns)) = root.get_mut("connections") {
         for (src, list) in conns.iter_mut() {
             let Value::Array(list) = list else { continue };
-            let wired = list.iter().any(|c| connects_to(c, action));
-            if src != action && !wired && list.iter().any(|c| is_mod(c, graph::CMD)) {
+            let speaks = list
+                .iter()
+                .any(|c| has_modifier(c, graph::CMD) && speakers.iter().any(|s| connects_to(c, s)));
+            let taken = list
+                .iter()
+                .any(|c| connects_to(c, action) || has_modifier(c, graph::ALT));
+            if speaks && !taken && searches.contains(src) {
                 list.push(connection(action, graph::ALT));
             }
         }
@@ -694,6 +745,19 @@ pub fn upgrade<T>(
             found.as_deref().unwrap_or("no bundle id")
         );
     }
+    // every source file is checked first, so an incomplete checkout cannot leave a mixed install
+    let missing: Vec<&str> = FILES
+        .iter()
+        .copied()
+        .filter(|f| *f != APP && !repo.join(f).is_file())
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "{} is missing {}; nothing was changed",
+            repo.display(),
+            missing.join(", ")
+        );
+    }
     let new = Value::from_file(repo.join(PLIST))?;
     let prepared = prepare(&dest)?;
     let ver = new
@@ -796,25 +860,38 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_adds_the_text_view_once_and_wires_every_search() {
+    fn upgrade_adds_the_text_view_once_and_wires_only_dictionary_searches() {
         let [action, view] = TEXT_VIEW_OBJECTS;
         let obj = |uid: &str| format!("<dict><key>uid</key><string>{uid}</string></dict>");
+        let typed = |uid: &str, kind: &str, script: &str| {
+            format!("<dict><key>uid</key><string>{uid}</string><key>type</key><string>alfred.workflow.input.{kind}</string><key>config</key><dict><key>script</key><string>{script}</string></dict></dict>")
+        };
+        let search = crate::graph::search_script("a");
+        let to = |edges: &[(&str, i64)]| edges.iter().map(|(d, m)| conn(d, *m)).collect::<String>();
+        let cmd = crate::graph::CMD;
+        let speaks = to(&[("IPA", cmd), ("OPEN", 0)]);
         let old = plist(&format!(
-            "<dict><key>objects</key><array>{}{}{}</array><key>uidata</key><dict/><key>connections</key><dict><key>S1</key><array>{}{}</array><key>S2</key><array>{}{}</array><key>S3</key><array>{}</array></dict></dict>",
-            obj("S1"), obj("S2"), obj("S3"),
-            conn("IPA", 1048576), conn("OPEN", 0),
-            conn("IPA", 1048576), conn("OPEN", 0),
-            conn("OPEN", 0)
+            "<dict><key>objects</key><array>{}{}{}{}{}{}</array><key>uidata</key><dict/><key>connections</key><dict><key>S1</key><array>{speaks}</array><key>S2</key><array>{speaks}</array><key>S3</key><array>{}</array><key>DATA</key><array>{speaks}</array><key>OTHER</key><array>{speaks}</array><key>TAKEN</key><array>{}</array><key>ELSE</key><array>{}</array></dict></dict>",
+            typed("S1", "scriptfilter", &search),
+            typed("S2", "scriptfilter", "./search.sh q a"),
+            typed("S3", "scriptfilter", &search),
+            typed("DATA", "keyword", &search),
+            typed("OTHER", "scriptfilter", "echo mine"),
+            typed("TAKEN", "scriptfilter", &search),
+            to(&[("OPEN", 0)]),
+            to(&[("IPA", cmd), ("MINE", crate::graph::ALT)]),
+            to(&[("MINE", cmd)]),
         ));
+        let speaker = "<dict><key>uid</key><string>IPA</string><key>config</key><dict><key>scriptfile</key><string>sayipa.sh</string></dict></dict>";
         let new = plist(&format!(
-            "<dict><key>objects</key><array>{}{}</array><key>uidata</key><dict><key>{action}</key><dict><key>note</key><string>Show definition as text</string></dict><key>{view}</key><dict/></dict><key>connections</key><dict><key>{action}</key><array>{}</array><key>{view}</key><array/></dict></dict>",
+            "<dict><key>objects</key><array>{speaker}{}{}</array><key>uidata</key><dict><key>{action}</key><dict><key>note</key><string>Show definition as text</string></dict><key>{view}</key><dict/></dict><key>connections</key><dict><key>{action}</key><array>{}</array><key>{view}</key><array/></dict></dict>",
             obj(action), obj(view), conn(view, 0)
         ));
         let mut wf = old.clone();
         add_text_view(&mut wf, &new).unwrap();
         add_text_view(&mut wf, &new).unwrap();
         let root = wf.as_dictionary().unwrap();
-        assert_eq!(root["objects"].as_array().unwrap().len(), 5);
+        assert_eq!(root["objects"].as_array().unwrap().len(), 8);
         let uidata = root["uidata"].as_dictionary().unwrap();
         assert!(uidata.contains_key(action) && uidata.contains_key(view));
         let conns = root["connections"].as_dictionary().unwrap();
@@ -830,14 +907,17 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(
-            (
-                alt_to_action("S1"),
-                alt_to_action("S2"),
-                alt_to_action("S3")
-            ),
-            (1, 1, 0)
-        );
+        for (src, wired) in [
+            ("S1", 1),
+            ("S2", 1),
+            ("S3", 0),
+            ("DATA", 0),
+            ("OTHER", 0),
+            ("TAKEN", 0),
+            ("ELSE", 0),
+        ] {
+            assert_eq!(alt_to_action(src), wired, "{src}");
+        }
         assert_eq!(conns[action].as_array().unwrap().len(), 1);
         // the Text View alone was deleted: it comes back, the action is not duplicated
         let mut cut = wf.clone();
@@ -850,7 +930,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            5
+            8
         );
         // a plist whose release lacks the objects is left alone
         let mut bare = old.clone();
@@ -934,6 +1014,11 @@ mod tests {
         let (wf, ..) = upgraded_install(&t, 2);
         let text = format!("{wf:?}");
         assert!(!text.to_lowercase().contains("dummy"), "{text}");
+        let [action, _] = TEXT_VIEW_OBJECTS;
+        let template = "CE509E43-D9A7-4B99-AFA6-6FEEB4D26442";
+        for src in [crate::graph::LOOKUP_INPUT, template] {
+            assert_eq!(edges(&wf, src, action), 1, "{src}");
+        }
         crate::import::create_workflow_objects(&t.0.join(PLIST), "New Book", "new-book").unwrap();
     }
 
@@ -1094,42 +1179,60 @@ mod tests {
         }
     }
 
-    /// Run the script of object `uid` of the shipped plist, as Alfred would, in a folder whose
-    /// `bd` is `bd`; returns what it printed and the arguments `bd` was given.
-    fn run_script(uid: &str, arg: &str, bd: &str) -> (String, String) {
+    fn write_program(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
-        let t = Tmp::new();
-        for (name, body) in [
-            ("setup.sh", "echo setup output".to_string()),
-            ("bd", format!("echo \"$*\" >> calls\n{bd}")),
-        ] {
-            let p = t.0.join(name);
-            std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let wf = read(LATEST);
-        let script = config(&wf, uid)["script"].as_string().unwrap().to_string();
-        // `bash` reads the freshly written stubs; retry if another test's fork still holds one open
-        let out = (0..100)
+        std::fs::write(path, format!("#!/bin/bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Run `bash` with `args` in `dir`; retried while another test's fork still holds a freshly
+    /// written program open.
+    fn run_bash(dir: &Path, args: &[&str]) -> std::process::Output {
+        (0..100)
             .find_map(|_| {
+                let path = std::env::var("PATH").unwrap_or_default();
                 let out = std::process::Command::new("/bin/bash")
-                    .args(["-c", &script, "bash", arg])
-                    .current_dir(&t.0)
-                    .env("alfred_workflow_data", t.0.join("data"))
+                    .args(args)
+                    .current_dir(dir)
+                    .env("alfred_workflow_data", dir.join("data"))
+                    .env("PATH", format!("{}:{path}", dir.join("path").display()))
                     .output()
                     .unwrap();
                 if String::from_utf8_lossy(&out.stderr).contains("Text file busy") {
                     std::thread::sleep(std::time::Duration::from_millis(20));
-                    let _ = std::fs::remove_file(t.0.join("calls"));
+                    let _ = std::fs::remove_file(dir.join("calls"));
                     return None;
                 }
                 Some(out)
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Run the script of object `uid` of the shipped plist `times` times, as Alfred would, in a
+    /// folder whose `bd` is `bd`. Returns what the last run printed and the calls made: `setup`,
+    /// or `bd` with its argument count and each argument.
+    fn run_script_times(uid: &str, arg: &str, bd: &str, times: usize) -> (String, String) {
+        let t = Tmp::new();
+        write_program(
+            &t.0.join("setup.sh"),
+            "echo setup >> calls\necho setup output",
+        );
+        let log = "printf 'bd %s' $# >> calls\nprintf ' [%s]' \"$@\" >> calls\necho >> calls";
+        write_program(&t.0.join("bd"), &format!("{log}\n{bd}"));
+        let wf = read(LATEST);
+        let script = config(&wf, uid)["script"].as_string().unwrap().to_string();
+        let mut out = Vec::new();
+        for _ in 0..times {
+            out = run_bash(&t.0, &["-c", &script, "bash", arg]).stdout;
+        }
         (
-            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out).unwrap(),
             std::fs::read_to_string(t.0.join("calls")).unwrap_or_default(),
         )
+    }
+
+    fn run_script(uid: &str, arg: &str, bd: &str) -> (String, String) {
+        run_script_times(uid, arg, bd, 1)
     }
 
     #[test]
@@ -1146,7 +1249,7 @@ mod tests {
         let reset = crate::graph::RESET_ACTION;
         let (shown, calls) = run_script(reset, "delete", ok);
         assert_eq!(shown, "it worked");
-        assert!(calls.starts_with("factory-reset "), "{calls}");
+        assert!(calls.contains("[factory-reset]"), "{calls}");
         assert!(run_script(reset, "delete", crashed)
             .0
             .starts_with("Factory reset failed"));
@@ -1157,9 +1260,54 @@ mod tests {
 
     #[test]
     fn the_lookup_script_runs_setup_once_and_hands_the_query_to_bd() {
-        let (out, calls) = run_script(crate::graph::LOOKUP_INPUT, "run away", "echo '{}'");
+        let (out, calls) = run_script_times(crate::graph::LOOKUP_INPUT, "run away", "echo '{}'", 2);
         assert_eq!(out, "{}\n");
-        assert_eq!(calls, "lookup run away\n");
+        let call = "bd 2 [lookup] [run away]\n";
+        assert_eq!(calls, format!("setup\n{call}{call}"));
+    }
+
+    #[test]
+    fn the_import_list_is_not_polluted_by_setup_output() {
+        assert_eq!(
+            run_script("C6850BD6-BCFE-456F-AF77-59A4F8F5D50A", "", "echo '{}'").0,
+            "{}\n"
+        );
+    }
+
+    #[test]
+    fn setup_succeeds_when_the_pane_and_the_preference_cannot_be_set() {
+        let t = Tmp::new();
+        std::fs::create_dir(t.0.join("path")).unwrap();
+        write_program(&t.0.join("path/open"), "exit 1");
+        write_program(&t.0.join("path/defaults"), "exit 1");
+        write_program(&t.0.join("path/xattr"), "exit 0");
+        write_program(&t.0.join("bd"), "exit 0");
+        std::fs::write(t.0.join("setup.sh"), include_str!("../../setup.sh")).unwrap();
+        let out = run_bash(&t.0, &["setup.sh"]);
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
+    fn upgrade_changes_nothing_when_a_source_file_is_missing() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        std::fs::remove_file(repo.join("setup.sh")).unwrap();
+        let before = std::fs::read(dest.join(PLIST)).unwrap();
+        let err = upgrade(
+            &repo,
+            Some(&dest),
+            |_| -> anyhow::Result<()> { panic!("prepared an incomplete upgrade") },
+            |_, ()| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("setup.sh"), "{err}");
+        for f in ["dict-entry.css", "lookup.sh"] {
+            let kept = std::fs::read_to_string(dest.join(f)).unwrap();
+            assert_eq!(kept, format!("{f} old"));
+        }
+        assert_eq!(std::fs::read(dest.join(PLIST)).unwrap(), before);
+        assert!(!dest.join("bd").exists());
     }
 
     #[test]
