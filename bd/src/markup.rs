@@ -10,7 +10,12 @@ const VOID: [&str; 13] = [
     "wbr",
 ];
 
-/// One start or end tag: byte range, name, and whether it closes itself (`<a/>`).
+/// Elements whose content the HTML parser reads as text, not markup.
+const RAW_TEXT: [&str; 8] = [
+    "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "title",
+];
+
+/// One start or end tag: where it ends, its name, and whether it closes itself (`<a/>`).
 struct Tag<'a> {
     end: usize,
     name: &'a str,
@@ -18,27 +23,80 @@ struct Tag<'a> {
     self_closed: bool,
 }
 
-/// Calls `f` with each tag and its starting offset; comments, CDATA and declarations are skipped.
-fn for_each_tag<'a>(s: &'a str, mut f: impl FnMut(usize, &Tag<'a>)) {
+/// Where the attributes that start at `j` are, as the HTML tokenizer splits them.
+enum Attr {
+    Between,
+    Name,
+    AfterName,
+    BeforeValue,
+    Unquoted,
+}
+
+/// The offset of the `>` ending a tag whose name ends at `j`, and whether it is `/>`.
+fn tag_end(b: &[u8], mut j: usize) -> Option<(usize, bool)> {
+    let mut state = Attr::Between;
+    while let Some(&c) = b.get(j) {
+        if c == b'>' {
+            return Some((j, !matches!(state, Attr::Unquoted) && b[j - 1] == b'/'));
+        }
+        let space = c.is_ascii_whitespace();
+        state = match state {
+            Attr::Between if space || c == b'/' => Attr::Between,
+            Attr::Between => Attr::Name,
+            Attr::Name | Attr::AfterName if c == b'=' => Attr::BeforeValue,
+            Attr::Name | Attr::AfterName if c == b'/' => Attr::Between,
+            Attr::Name | Attr::AfterName if space => Attr::AfterName,
+            Attr::Name | Attr::AfterName => Attr::Name,
+            Attr::BeforeValue if space => Attr::BeforeValue,
+            Attr::BeforeValue if c == b'"' || c == b'\'' => {
+                j += 1 + b.get(j + 1..)?.iter().position(|&q| q == c)?;
+                Attr::Between
+            }
+            Attr::Unquoted if space => Attr::Between,
+            Attr::BeforeValue | Attr::Unquoted => Attr::Unquoted,
+        };
+        j += 1;
+    }
+    None
+}
+
+/// The length of the comment or declaration opening `rest`, or `None` if it opens neither.
+fn skipped(rest: &str) -> Option<usize> {
+    if rest.starts_with("<!--") {
+        let close = |end: &str| rest[2..].find(end).map(|n| 2 + n + end.len());
+        let first = [close("-->"), close("--!>")].into_iter().flatten().min();
+        Some(first.unwrap_or(rest.len()))
+    } else if rest.starts_with("<!") || rest.starts_with("<?") {
+        Some(rest.find('>').map_or(rest.len(), |n| n + 1))
+    } else {
+        None
+    }
+}
+
+/// The offset of the `</name` ending a raw-text element whose content starts at `from`.
+fn raw_end(s: &str, from: usize, name: &str) -> Option<usize> {
+    s[from..]
+        .match_indices("</")
+        .map(|(n, _)| from + n)
+        .find(|&at| {
+            let b = &s.as_bytes()[at + 2..];
+            b.get(..name.len())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+                && b.get(name.len())
+                    .is_some_and(|&c| c.is_ascii_whitespace() || c == b'/' || c == b'>')
+        })
+}
+
+/// Calls `f` with each tag, skipping what the HTML parser would not read as a tag.
+fn for_each_tag<'a>(s: &'a str, mut f: impl FnMut(&Tag<'a>)) {
     let b = s.as_bytes();
     let mut i = 0;
+    // Inside SVG or MathML the raw-text elements hold ordinary markup.
+    let mut foreign = false;
     while let Some(at) = s[i..].find('<') {
         let start = i + at;
-        let rest = &s[start..];
-        let skip = if rest.starts_with("<!--") {
-            Some("-->")
-        } else if rest.starts_with("<![CDATA[") {
-            Some("]]>")
-        } else if rest.starts_with("<!") || rest.starts_with("<?") {
-            Some(">")
-        } else {
-            None
-        };
-        if let Some(until) = skip {
-            match rest.find(until) {
-                Some(n) => i = start + n + until.len(),
-                None => return,
-            }
+        if let Some(n) = skipped(&s[start..]) {
+            i = start + n;
             continue;
         }
         let closing = b.get(start + 1) == Some(&b'/');
@@ -52,31 +110,29 @@ fn for_each_tag<'a>(s: &'a str, mut f: impl FnMut(usize, &Tag<'a>)) {
             j += 1;
         }
         let name = &s[name_at..j];
-        let mut quote = None;
-        while j < b.len() {
-            match (quote, b[j]) {
-                (Some(q), c) if c == q => quote = None,
-                (Some(_), _) => {}
-                (None, c @ (b'"' | b'\'')) => quote = Some(c),
-                (None, b'>') => break,
-                (None, _) => {}
-            }
-            j += 1;
-        }
-        if j >= b.len() {
+        let Some((gt, slash)) = tag_end(b, j) else {
             return;
+        };
+        let self_closed = !closing && slash;
+        f(&Tag {
+            end: gt + 1,
+            name,
+            closing,
+            self_closed,
+        });
+        i = gt + 1;
+        foreign |= name.eq_ignore_ascii_case("svg") || name.eq_ignore_ascii_case("math");
+        if !closing && !self_closed && !foreign {
+            if name.eq_ignore_ascii_case("plaintext") {
+                return;
+            }
+            if RAW_TEXT.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+                match raw_end(s, i, name) {
+                    Some(end) => i = end,
+                    None => return,
+                }
+            }
         }
-        let self_closed = !closing && b[j - 1] == b'/';
-        f(
-            start,
-            &Tag {
-                end: j + 1,
-                name,
-                closing,
-                self_closed,
-            },
-        );
-        i = j + 1;
     }
 }
 
@@ -88,7 +144,7 @@ fn is_void(name: &str) -> bool {
 pub fn expand_self_closed(s: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut copied = 0;
-    for_each_tag(s, |_, t| {
+    for_each_tag(s, |t| {
         if t.self_closed && !is_void(t.name) {
             out.push_str(&s[copied..t.end - 2]);
             out.push_str("></");
@@ -104,18 +160,22 @@ pub fn expand_self_closed(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Whether elements in `s` nest deeper than [`MAX_DEPTH`].
+/// Whether `s` is unsafe to parse: nested deeper than [`MAX_DEPTH`], or with end tags that
+/// match no innermost element (which lets the parser nest deeper than the tags show).
 pub fn too_deep(s: &str) -> bool {
-    let (mut depth, mut deepest) = (0usize, 0usize);
-    for_each_tag(s, |_, t| {
-        if t.closing {
-            depth = depth.saturating_sub(1);
-        } else if !t.self_closed && !is_void(t.name) {
-            depth += 1;
-            deepest = deepest.max(depth);
+    let expanded = expand_self_closed(s);
+    let mut open: Vec<&str> = Vec::new();
+    let mut unsafe_to_parse = false;
+    for_each_tag(&expanded, |t| {
+        if unsafe_to_parse || is_void(t.name) {
+        } else if t.closing {
+            unsafe_to_parse = !open.pop().is_some_and(|o| o.eq_ignore_ascii_case(t.name));
+        } else if !t.self_closed {
+            open.push(t.name);
+            unsafe_to_parse = open.len() > MAX_DEPTH;
         }
     });
-    deepest > MAX_DEPTH
+    unsafe_to_parse
 }
 
 #[cfg(test)]
@@ -143,8 +203,28 @@ mod tests {
 
     #[test]
     fn unfinished_markup_does_not_panic() {
-        for s in ["<", "</", "<a", "<a x='", "<!--", "<![CDATA[", "é<é>é"] {
+        for s in [
+            "<", "</", "<a", "<a x='", "<a x=", "<!--", "<!-->", "<style>", "é<é>é",
+        ] {
             let _ = (expand_self_closed(s), too_deep(s));
         }
+    }
+
+    #[test]
+    fn depth_cannot_be_hidden_from_the_guard() {
+        let divs = "<div>".repeat(MAX_DEPTH + 1);
+        for s in [
+            "<div></x>".repeat(MAX_DEPTH + 1),
+            format!("<p a'>{divs}"),
+            format!("<![CDATA[>{divs}]]>"),
+            format!("<!-- --!>{divs}"),
+            format!("<style><!--</style>{divs}"),
+            format!("<textarea><a b='</textarea>{divs}"),
+            "<p><b></p>".repeat(MAX_DEPTH + 1),
+            format!("<svg><style>{}", "<g>".repeat(MAX_DEPTH + 1)),
+        ] {
+            assert!(too_deep(&s), "{}", &s[..24]);
+        }
+        assert!(!too_deep(&format!("<style>{divs}</style>")));
     }
 }
