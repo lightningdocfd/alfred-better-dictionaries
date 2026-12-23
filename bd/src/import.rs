@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(feeders.len(), 3, "{feeders:?}");
         let routed = wires(graph::ROUTER)
             .iter()
-            .any(|(to, _)| feeders.iter().any(|f| *f == to));
+            .any(|(to, _)| feeders.contains(&to));
         assert!(routed, "the router does not reach the new search");
         std::fs::remove_dir_all(&dir).unwrap();
     }
