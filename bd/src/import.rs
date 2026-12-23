@@ -458,13 +458,15 @@ mod tests {
         let a = book(&root, "A.dictionary", Some("x.a"), "A");
         let plist = root.join("info.plist");
         let text = std::fs::read_to_string(&plist).unwrap();
-        std::fs::write(&plist, text.replace(graph::ROUTER, "GONE")).unwrap();
-        let err = import(&data, &root, &a, Objects::Create)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("router"), "{err}");
-        assert!(!data.pack("x-a").exists());
-        assert!(titles(&data).is_empty());
+        for uid in [graph::ROUTER, graph::LOOKUP_OPENER] {
+            std::fs::write(&plist, text.replace(uid, "GONE")).unwrap();
+            let err = import(&data, &root, &a, Objects::Create)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is missing"), "{err}");
+            assert!(!data.pack("x-a").exists());
+            assert!(titles(&data).is_empty());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
