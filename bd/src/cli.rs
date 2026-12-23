@@ -1,7 +1,7 @@
 //! Command-line parsing and dispatch. Each subcommand does its work in its own module.
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
-use crate::store::{imported_ids, share_data, DataDir, Job};
+use crate::store::{imported_ids, share_data, storage_id, DataDir, Job};
 use crate::{dict, env, graph, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -261,22 +261,15 @@ fn execute(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Search { id, query, data } => {
-            let out = script_filter(data_dir(data, &wf_dir), |data| {
+            show_and_prune(data_dir(data, &wf_dir), |data| {
                 lookup::search_dict(data, &wf_dir, &id, &query)
             });
-            println!("{out}");
             Ok(())
         }
         Command::Lookup { query, data } => {
-            let data = data_dir(data, &wf_dir);
-            let opened = data.as_ref().ok().cloned();
-            println!(
-                "{}",
-                script_filter(data, |data| lookup::lookup(data, &wf_dir, &query))
-            );
-            if let Some(data) = opened {
-                lookup::prune_cache(&data);
-            }
+            show_and_prune(data_dir(data, &wf_dir), |data| {
+                lookup::lookup(data, &wf_dir, &query)
+            });
             Ok(())
         }
         Command::TextView { page, data } => {
@@ -334,6 +327,18 @@ fn execute(command: Command) -> Result<()> {
             println!("bd {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+    }
+}
+
+/// Print a search's script-filter output, then drop old rendered pages.
+fn show_and_prune(
+    data: Result<DataDir>,
+    search: impl FnOnce(&DataDir) -> Result<serde_json::Value>,
+) {
+    let opened = data.as_ref().ok().cloned();
+    println!("{}", script_filter(data, search));
+    if let Some(data) = opened {
+        lookup::prune_cache(&data);
     }
 }
 
@@ -411,7 +416,7 @@ fn list_unimported(
         match dict::read_info(&p) {
             Ok(info) => {
                 let (id, name, arg) = (
-                    dict::id_of(&info),
+                    storage_id(data, &info, &p).unwrap_or_else(|_| dict::id_of(&info, &p)),
                     dict::name_of(&info),
                     p.to_string_lossy(),
                 );
@@ -555,6 +560,25 @@ mod tests {
         assert!(parsed(&["version", "x"]).is_err());
         assert!(parsed(&["text-view", "/p.html", "--bad"]).is_err());
         assert!(parsed(&["search", "id", "--q", "/d"]).is_ok());
+    }
+
+    #[test]
+    fn a_keyword_search_prunes_old_pages_like_lookup() {
+        let root = std::env::temp_dir().join(format!("bd-cli-prune-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&root).unwrap();
+        let page = data.cache_of("x").join("rev").join("a.html");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(&page).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+        file.set_modified(old).unwrap();
+        execute(Command::Search {
+            id: "x".into(),
+            query: String::new(),
+            data: Some(root.clone()),
+        })
+        .unwrap();
+        assert!(!page.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

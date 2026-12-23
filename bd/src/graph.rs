@@ -21,6 +21,13 @@ pub const LOOKUP_INPUT: &str = "18D17FBB-4E03-4E94-9802-19E31E8C516C";
 /// The browser opener’s stable Alfred object ID.
 pub const LOOKUP_OPENER: &str = "07542750-62D5-4658-B992-090595513ACF";
 
+/// The router that opens a dictionary's own search.
+pub const ROUTER: &str = "F7170828-96FA-4241-A50B-974496E7A1FC";
+/// The object that speaks a pronunciation.
+pub const PRONOUNCE: &str = "4304F5B0-5EE4-4190-8C7A-3D3BF945DBD9";
+/// The object that shows a definition as text; installs from before it existed lack it.
+pub const TEXT_VIEW: &str = "5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3";
+
 /// The `.dict-factory-reset` script filter (a plain keyword in `bd` 0.9.0 and earlier).
 pub const RESET_KEYWORD: &str = "B1C33335-D970-4488-8953-913D6C7E3D6F";
 /// The script that runs the factory reset.
@@ -207,14 +214,15 @@ impl Graph {
         self.add_object("alfred.workflow.input.scriptfilter", 3, Some(c), Some(note))
     }
 
-    pub fn uid_with_label(&self, label: &str) -> Option<String> {
+    /// True if some object has the id `uid`.
+    pub fn has_object(&self, uid: &str) -> bool {
         self.root
-            .get("uidata")?
-            .as_dictionary()?
-            .iter()
-            .find_map(|(uid, data)| {
-                (data.as_dictionary()?.get("note")?.as_string()? == label).then(|| uid.clone())
-            })
+            .get("objects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_dictionary)
+            .any(|o| o.get("uid").and_then(Value::as_string) == Some(uid))
     }
 
     fn object_mut(&mut self, uid: &str) -> Result<Option<&mut Dictionary>> {
@@ -276,26 +284,6 @@ impl Graph {
         Ok(())
     }
 
-    fn coord(&self, uid: &str, key: &str) -> i64 {
-        self.root
-            .get("uidata")
-            .and_then(|u| u.as_dictionary())
-            .and_then(|u| u.get(uid))
-            .and_then(|u| u.as_dictionary())
-            .and_then(|u| u.get(key))
-            .map(|v| {
-                v.as_signed_integer()
-                    .or_else(|| v.as_real().map(|r| r as i64))
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0)
-    }
-    pub fn x(&self, uid: &str) -> i64 {
-        self.coord(uid, "xpos")
-    }
-    pub fn y(&self, uid: &str) -> i64 {
-        self.coord(uid, "ypos")
-    }
     pub fn set_pos(&mut self, uid: &str, key: &str, v: i64) -> Result<()> {
         if let Some(u) = self
             .dict("uidata")?
@@ -343,7 +331,11 @@ mod tests {
         let b = g.new_hotkey("hk").unwrap();
         g.connect(&a, &b, 0, None).unwrap();
         g.set_pos(&a, "xpos", 7).unwrap();
-        assert_eq!(g.x(&a), 7);
-        assert_eq!(g.uid_with_label("hk"), Some(b));
+        let x = g.root["uidata"].as_dictionary().unwrap()[&a]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(x["xpos"].as_signed_integer(), Some(7));
+        assert!(g.has_object(&b));
+        assert!(!g.has_object("hk"));
     }
 }

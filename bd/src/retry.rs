@@ -1,9 +1,38 @@
 //! How soon a failed background job may be tried again.
 
-use crate::store::{modified_within, DataDir};
+use crate::store::{modified_within, write_atomic, DataDir, Job};
+use std::path::PathBuf;
 
 /// A failed upgrade is not retried for this long.
 pub const MIGRATE_RETRY_SECS: u64 = 600;
+
+/// Marker a migration leaves while it runs, holding how many runs before it never finished.
+fn migrate_tried(data: &DataDir) -> PathBuf {
+    data.file("migrate.tried")
+}
+
+fn migrate_attempts(data: &DataDir) -> Option<u32> {
+    let text = std::fs::read_to_string(migrate_tried(data)).ok()?;
+    Some(text.trim().parse().unwrap_or(0))
+}
+
+/// Record that a migration is starting; callers hold the migrate lock.
+pub fn start_migration(data: &DataDir) -> anyhow::Result<()> {
+    let attempts = migrate_attempts(data).map_or(0, |n| n.saturating_add(1));
+    write_atomic(&migrate_tried(data), attempts.to_string())
+}
+
+/// Clear the marker of a migration that ran to its end, successfully or not.
+pub fn end_migration(data: &DataDir) {
+    let _ = std::fs::remove_file(migrate_tried(data));
+}
+
+/// True if a migration died before its end and it is too soon to start another.
+pub fn migrate_crashed(data: &DataDir) -> bool {
+    migrate_attempts(data)
+        .is_some_and(|n| modified_within(&migrate_tried(data), retry_window_secs(n)))
+        && !Job::Migrate.is_running(data)
+}
 
 /// Read the setup retry count if another attempt is due.
 pub fn setup_attempt(data: &DataDir, have_dicts: bool) -> Option<u32> {

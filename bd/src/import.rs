@@ -1,6 +1,6 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{register_import, share_data, DataDir};
+use crate::store::{register_import, share_data, storage_id, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -28,23 +28,44 @@ fn import_with_paths(
 ) -> Result<String> {
     let _writing = share_data(data)?;
     let info = dict::read_info(dict_path)?;
-    let id = dict::id_of(&info);
     let name = dict::name_of(&info);
+    if dict::is_impostor(&info, dict_path) {
+        bail!("{name} claims to be one of Apple's built-in dictionaries but macOS did not install it; nothing was imported");
+    }
+    let id = storage_id(data, &info, dict_path)?;
     let source = dict::source_of(&info, dict_path)?;
     let body = dict::body_path(dict_path).context("no Body.data in dictionary")?;
 
+    // found out before publishing, so a workflow that cannot take the keyword changes nothing
+    if objects == Objects::Create {
+        with_workflow_objects(&wf_dir.join("info.plist"), &name, &id)?;
+    }
+
     ui::notify(data, &format!("Importing {name}"), "reading dictionary…");
-    let words = pack::group_by_title(appledict::definitions(&body)?);
+    let definitions = appledict::definitions(&body)?;
+    let total = definitions.len();
+    let words = pack::group_by_title(definitions);
+    let skipped = total - words.iter().map(|(_, defs)| defs.len()).sum::<usize>();
+    if skipped > 0 {
+        ui::log_line(
+            data,
+            &format!("{name}: {skipped} entries without a title were skipped"),
+        );
+    }
     // an import with nothing in it would replace a working dictionary with an empty one
     if words.is_empty() {
         bail!("{name} has no definitions; nothing was imported");
     }
-    // Another installed source with the same id: any (not unique), or the same name too (still ambiguous).
-    let may_claim_legacy = |title_matches: bool| {
+    // An entry recorded in an earlier form (or with no source) is claimed unless another installed
+    // bundle has the same id: then only a unique, unchanged name takes it.
+    let may_claim = |recorded: Option<&str>, title_matches: bool| {
+        if recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r)) {
+            return false;
+        }
         let mut others = installed().into_iter().filter_map(|path| {
             let info = dict::read_info(&path).ok()?;
             let other = dict::source_of(&info, &path).ok()?;
-            (dict::id_of(&info) == id && other != source).then(|| dict::name_of(&info))
+            (dict::id_of(&info, &path) == id && other != source).then(|| dict::name_of(&info))
         });
         match others.next() {
             None => true,
@@ -52,15 +73,14 @@ fn import_with_paths(
         }
     };
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
-        register_import(data, &name, &id, &source, may_claim_legacy, publish)
+        register_import(data, &name, &id, &source, may_claim, publish)
     })?;
 
     if objects == Objects::Create {
         // two imports at once must not both load, edit and save the same plist
         let _wf_lock = graph::lock_workflow(wf_dir)?;
-        let plist = wf_dir.join("info.plist");
-        if !Graph::load(&plist)?.has_search_for(&id) {
-            create_workflow_objects(&plist, &name, &id)?;
+        if let Some(wf) = with_workflow_objects(&wf_dir.join("info.plist"), &name, &id)? {
+            wf.save()?;
         }
     }
     let (title, detail) = if added {
@@ -71,49 +91,79 @@ fn import_with_paths(
             format!("{n} entries (already in the workflow)"),
         )
     };
+    let detail = match skipped {
+        0 => detail,
+        n => format!("{detail}, {n} entries without a readable title skipped"),
+    };
     ui::notify(data, &title, &detail);
     Ok(format!("{title}: {detail}"))
 }
 
-/// Add the keyword, hotkey, fallback and wiring for one dictionary to the workflow at `plist`.
-pub fn create_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<()> {
+/// Where the first imported dictionary's objects sit on the canvas; each further one goes a row down.
+const JUNCTION_AT: (i64, i64) = (550, 40);
+const HOTKEY_AT: (i64, i64) = (650, 15);
+const FALLBACK_AT: (i64, i64) = (810, 15);
+const SEARCH_AT: (i64, i64) = (970, 15);
+const ROW_HEIGHT: i64 = 180;
+
+/// The workflow at `plist` with the dictionary's objects added and not yet saved, or `None` if it
+/// already searches the dictionary.
+fn with_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<Option<Graph>> {
     let mut wf = Graph::load(plist)?;
+    if wf.has_search_for(id) {
+        return Ok(None);
+    }
+    add_workflow_objects(&mut wf, name, id)?;
+    Ok(Some(wf))
+}
+
+/// Add the keyword, hotkey, fallback and wiring for one dictionary.
+fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
+    for (uid, what) in [
+        (graph::ROUTER, "router"),
+        (graph::LOOKUP_OPENER, "object that opens definitions"),
+    ] {
+        if !wf.has_object(uid) {
+            bail!(
+                "the workflow's {what} is missing; reinstall the workflow (imported data is kept)"
+            );
+        }
+    }
     let junction = wf.new_junction()?;
     let hotkey = wf.new_hotkey(name)?;
     let fallback = wf.new_fallback(name, &format!("search {name}"))?;
     let sf = wf.new_script_filter(&format!("search {name}"), &graph::search_script(id), name)?;
-    let label = |wf: &Graph, l: &str| {
-        wf.uid_with_label(l)
-            .with_context(|| format!("workflow object '{l}' not found"))
-    };
-    let router = label(&wf, "router")?;
-    let (router_out, rows) = wf.add_router_output(&router, id)?;
-    let ipa = label(&wf, "Play pronunciation audio")?;
-    let opener = label(&wf, "Open definition in browser")?;
+    let (router_out, rows) = wf.add_router_output(graph::ROUTER, id)?;
     wf.connect(&hotkey, &sf, 0, None)?;
     wf.connect(&fallback, &sf, 0, None)?;
     wf.connect(&junction, &sf, 0, None)?;
-    wf.connect(&sf, &ipa, graph::CMD, None)?;
-    wf.connect(&sf, &opener, 0, None)?;
-    if let Some(text) = wf.uid_with_label("Show definition as text") {
-        wf.connect(&sf, &text, graph::ALT, None)?;
+    if wf.has_object(graph::PRONOUNCE) {
+        wf.connect(&sf, graph::PRONOUNCE, graph::CMD, None)?;
     }
-    wf.connect(&router, &junction, 0, Some(&router_out))?;
+    wf.connect(&sf, graph::LOOKUP_OPENER, 0, None)?;
+    if wf.has_object(graph::TEXT_VIEW) {
+        wf.connect(&sf, graph::TEXT_VIEW, graph::ALT, None)?;
+    }
+    wf.connect(graph::ROUTER, &junction, 0, Some(&router_out))?;
 
-    let off = 180 * (i64::try_from(rows)? - 1);
-    for (obj, dummy) in [
-        (&junction, "layout template: junction"),
-        (&hotkey, "layout template: hotkey"),
-        (&fallback, "layout template: fallback search"),
-        (&sf, "layout template: script filter"),
+    let off = ROW_HEIGHT * (i64::try_from(rows)? - 1);
+    for (obj, (x, y)) in [
+        (&junction, JUNCTION_AT),
+        (&hotkey, HOTKEY_AT),
+        (&fallback, FALLBACK_AT),
+        (&sf, SEARCH_AT),
     ] {
-        let d = label(&wf, dummy)?;
-        let (x, y) = (wf.x(&d), wf.y(&d));
         wf.set_pos(obj, "xpos", x)?;
         wf.set_pos(obj, "ypos", y + off)?;
     }
-    let y = wf.y(&sf);
-    wf.set_pos(&opener, "ypos", y)?;
+    wf.set_pos(graph::LOOKUP_OPENER, "ypos", SEARCH_AT.1 + off)
+}
+
+/// Add one dictionary's objects to the workflow at `plist` and save it.
+#[cfg(test)]
+pub fn create_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<()> {
+    let mut wf = Graph::load(plist)?;
+    add_workflow_objects(&mut wf, name, id)?;
     wf.save()
 }
 
@@ -147,7 +197,7 @@ mod tests {
             appledict::test_bundle(&first, original, "A Book", "first");
             appledict::test_bundle(&second, collision, "A Book", "second");
             import(&data, &root, &first, Objects::Create).unwrap();
-            let id = dict::id_of(&dict::read_info(&first).unwrap());
+            let id = dict::id_of(&dict::read_info(&first).unwrap(), &first);
             let files = [
                 data.pack(&id),
                 data.index(&id),
@@ -168,7 +218,8 @@ mod tests {
             import(&data, &root, &first, Objects::Create).unwrap();
             let after = bytes();
             assert_ne!(after[0], before[0]);
-            assert_eq!(&after[2..], &before[2..]);
+            assert!(String::from_utf8_lossy(&after[2]).contains("Renamed Book"));
+            assert_eq!(after[3], before[3]);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -279,5 +330,238 @@ mod tests {
             "ids match whole, not by suffix"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Rewrite a test bundle's `Info.plist` without its identifier, or with another.
+    fn set_info(bundle: &Path, id: Option<&str>, name: &str) {
+        let mut info = plist::Dictionary::new();
+        if let Some(id) = id {
+            info.insert("CFBundleIdentifier".into(), id.into());
+        }
+        info.insert("CFBundleDisplayName".into(), name.into());
+        plist::Value::Dictionary(info)
+            .to_file_xml(bundle.join("Contents/Info.plist"))
+            .unwrap();
+    }
+
+    fn book(root: &Path, dir: &str, id: Option<&str>, name: &str) -> std::path::PathBuf {
+        let path = root.join(dir);
+        appledict::test_bundle(&path, "x", name, "word");
+        set_info(&path, id, name);
+        path
+    }
+
+    fn titles(data: &DataDir) -> Vec<(String, String)> {
+        crate::store::imported_dicts(data)
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.id, d.title))
+            .collect()
+    }
+
+    #[test]
+    fn two_bundles_sharing_an_identifier_do_not_replace_each_other() {
+        let root = template_in_tmp("same-id");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.same"), "French Slang");
+        let b = book(&root, "B.dictionary", Some("x.same"), "Medical Terms");
+        let skip = Objects::Skip;
+        import(&data, &root, &a, skip).unwrap();
+        let before = std::fs::read(data.pack("x-same")).unwrap();
+        let err = import(&data, &root, &b, skip).unwrap_err().to_string();
+        assert!(
+            err.contains("already used") && err.contains("A.dictionary"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(data.pack("x-same")).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_entry_recorded_by_identifier_alone_still_reimports_and_takes_the_new_title() {
+        let root = template_in_tmp("old-source");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.old"), "New Name");
+        std::fs::write(
+            data.file("imported.json"),
+            r#"{"items":[{"title":"Old Name","arg":"x-old","source":"bundle:x.old"}]}"#,
+        )
+        .unwrap();
+        import_with_paths(&data, &root, &a, Objects::Skip, || vec![a.clone()]).unwrap();
+        assert_eq!(titles(&data), [("x-old".into(), "New Name".into())]);
+        let saved = std::fs::read_to_string(data.file("imported.json")).unwrap();
+        assert!(saved.contains("bundle:x.old/A.dictionary"), "{saved}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_claiming_to_be_apples_is_refused_outside_apples_folders() {
+        let root = template_in_tmp("impostor");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(
+            &root,
+            "N.dictionary",
+            Some("com.apple.dictionary.NOAD"),
+            "Fake",
+        );
+        let err = import(&data, &root, &a, Objects::Skip)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("built-in"), "{err}");
+        assert!(titles(&data).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundles_without_an_identifier_are_told_apart_and_survive_a_move() {
+        let root = template_in_tmp("no-id");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "First.dictionary", None, "First");
+        let b = book(&root, "Second.dictionary", None, "Second");
+        import(&data, &root, &a, Objects::Skip).unwrap();
+        import(&data, &root, &b, Objects::Skip).unwrap();
+        assert_eq!(titles(&data).len(), 2);
+        let moved = root.join("elsewhere/First.dictionary");
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::rename(&a, &moved).unwrap();
+        import(&data, &root, &moved, Objects::Skip).unwrap();
+        assert_eq!(titles(&data).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_existing_shared_dict_entry_keeps_its_id() {
+        let root = template_in_tmp("legacy-dict");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "First.dictionary", None, "First");
+        let b = book(&root, "Second.dictionary", None, "Second");
+        let source = dict::source_of(&dict::read_info(&a).unwrap(), &a).unwrap();
+        for recorded in [Some(source), None] {
+            let mut item = serde_json::json!({"title": "First", "arg": "dict"});
+            if let Some(source) = recorded {
+                item["source"] = source.into();
+            }
+            let registry = serde_json::json!({"items": [item]}).to_string();
+            std::fs::write(data.file("imported.json"), registry).unwrap();
+            import(&data, &root, &a, Objects::Skip).unwrap();
+            assert_eq!(titles(&data), [("dict".into(), "First".into())]);
+            import(&data, &root, &b, Objects::Skip).unwrap();
+            assert_eq!(titles(&data).len(), 2);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_workflow_that_cannot_take_the_keyword_publishes_nothing() {
+        let root = template_in_tmp("unusable-graph");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "A");
+        let plist = root.join("info.plist");
+        let text = std::fs::read_to_string(&plist).unwrap();
+        std::fs::write(&plist, text.replace(graph::ROUTER, "GONE")).unwrap();
+        let err = import(&data, &root, &a, Objects::Create)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("router"), "{err}");
+        assert!(!data.pack("x-a").exists());
+        assert!(titles(&data).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workflow_objects_are_found_without_notes_or_layout_templates() {
+        let root = template_in_tmp("no-notes");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "router");
+        let plist = root.join("info.plist");
+        let mut wf = plist::Value::from_file(&plist)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        wf.insert(
+            "uidata".into(),
+            plist::Value::Dictionary(Default::default()),
+        );
+        let templates = ["144E72F0", "761778DB", "CE509E43", "EAFA3DE4"];
+        wf.get_mut("objects")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| {
+                let uid = o.as_dictionary().unwrap()["uid"].as_string().unwrap();
+                !templates.iter().any(|t| uid.starts_with(t))
+            });
+        graph::write_plist(&plist, &plist::Value::Dictionary(wf)).unwrap();
+        import(&data, &root, &a, Objects::Create).unwrap();
+        assert!(Graph::load(&plist).unwrap().has_search_for("x-a"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skipped_entries_are_counted_in_the_result_line() {
+        let root = template_in_tmp("skipped");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "A");
+        let defs = [
+            r#"<d:entry d:title="ok">x</d:entry>"#,
+            "<d:entry>y</d:entry>",
+        ];
+        appledict::test_body(&a, &defs);
+        let line = import(&data, &root, &a, Objects::Skip).unwrap();
+        assert!(
+            line.contains("1 entries without a readable title skipped"),
+            "{line}"
+        );
+        assert!(std::fs::read_to_string(data.file("import.log"))
+            .unwrap()
+            .contains("skipped"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Run `work` on a thread while `held` is kept: it must not finish until the lock is dropped.
+    fn waits_for(held: std::fs::File, work: impl FnOnce() + Send, meanwhile: impl FnOnce()) {
+        std::thread::scope(|s| {
+            let worker = s.spawn(work);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let early = worker.is_finished();
+            meanwhile();
+            drop(held);
+            assert!(!early, "finished while the lock was held");
+        });
+    }
+
+    #[test]
+    fn an_import_waits_for_a_factory_reset_to_release_the_data() {
+        let root = template_in_tmp("data-lock");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "A");
+        let held = crate::store::try_own_data(&data).unwrap().unwrap();
+        waits_for(
+            held,
+            || {
+                import(&data, &root, &a, Objects::Skip).unwrap();
+            },
+            || assert!(!data.pack("x-a").exists()),
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_import_edits_the_workflow_only_under_its_lock() {
+        let root = template_in_tmp("wf-lock");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "A");
+        let plist = root.join("info.plist");
+        let before = std::fs::read(&plist).unwrap();
+        let held = graph::lock_workflow(&root).unwrap();
+        waits_for(
+            held,
+            || {
+                import(&data, &root, &a, Objects::Create).unwrap();
+            },
+            || assert_eq!(std::fs::read(&plist).unwrap(), before),
+        );
+        assert_ne!(std::fs::read(&plist).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

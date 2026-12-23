@@ -1,5 +1,6 @@
 //! The workflow data folder: typed paths, file locks, atomic writes and the registry of
 //! imported dictionaries (`imported.json`).
+use crate::dict;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -359,32 +360,64 @@ pub fn update_registry<T>(
     };
     let (out, changed) = edit(items)?;
     if changed {
-        write_atomic(
-            &registry_path(data),
-            serde_json::to_string_pretty(&registry)?,
-        )?;
+        // flushed to disk: losing the registry loses track of every import
+        let text = serde_json::to_string_pretty(&registry)?;
+        write_atomic_with(&registry_path(data), Durability::Sync, |w| {
+            Ok(w.write_all(text.as_bytes())?)
+        })?;
     }
     Ok(out)
 }
 
+/// True if the registry file exists, whatever it holds.
+pub fn has_registry(data: &DataDir) -> bool {
+    registry_path(data).is_file()
+}
+
+/// The storage id for the bundle at `path`: [`dict::id_of`], except that a bundle without an
+/// identifier keeps the shared `dict` entry an earlier import of it made.
+pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
+    if dict::is_unidentified(info) {
+        let registry = read_registry(data)?;
+        let legacy = registry["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["arg"] == dict::UNIDENTIFIED_ID);
+        if let Some(item) = legacy {
+            let same = match item["source"].as_str() {
+                None => item["title"] == dict::name_of(info),
+                Some(s) => {
+                    s == dict::source_of(info, path)? || dict::is_earlier_source(info, path, s)
+                }
+            };
+            if same {
+                return Ok(dict::UNIDENTIFIED_ID.to_string());
+            }
+        }
+    }
+    Ok(dict::id_of(info, path))
+}
+
 /// Check an import's storage id against the registry under its lock, run `publish`, and only
-/// then record the entry, so a failed publish leaves no entry. `may_claim_legacy` is told
-/// whether a legacy entry's title equals `title` and says whether this source may take it over.
+/// then record the entry, so a failed publish leaves no entry. `may_claim` is given the source an
+/// entry of the same id records (none for a legacy entry) and whether its title equals `title`,
+/// and says whether this source may take it over.
 pub fn register_import(
     data: &DataDir,
     title: &str,
     id: &str,
     source: &str,
-    may_claim_legacy: impl FnOnce(bool) -> bool,
+    may_claim: impl FnOnce(Option<&str>, bool) -> bool,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
-    register(data, title, id, Some(source), may_claim_legacy, publish)
+    register(data, title, id, Some(source), may_claim, publish)
 }
 
 /// Register fixture data in the legacy registry format.
 #[cfg(test)]
 pub fn register_dict(data: &DataDir, title: &str, id: &str) -> Result<bool> {
-    register(data, title, id, None, |_| true, || Ok(()))
+    register(data, title, id, None, |_, _| true, || Ok(()))
 }
 
 fn register(
@@ -392,7 +425,7 @@ fn register(
     title: &str,
     id: &str,
     source: Option<&str>,
-    may_claim_legacy: impl FnOnce(bool) -> bool,
+    may_claim: impl FnOnce(Option<&str>, bool) -> bool,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     if !is_safe_id(id) {
@@ -416,22 +449,21 @@ fn register(
         let Some(source) = source else {
             return Ok((false, false));
         };
-        if item["arg"] == id && item["source"] == source {
-            publish()?;
-            return Ok((false, false));
-        }
-        // A legacy entry (no recorded source) is claimed by the one installed source that maps to its id.
+        let same_title = item["title"] == title;
         if item["arg"] == id
-            && item.get("source").is_none()
-            && may_claim_legacy(item["title"] == title)
+            && (item["source"] == source || may_claim(item["source"].as_str(), same_title))
         {
             publish()?;
+            let changed = item["source"] != source || !same_title;
             item["source"] = json!(source);
             item["title"] = json!(title);
-            return Ok((false, true));
+            return Ok((false, changed));
         }
+        let from = item["source"]
+            .as_str()
+            .map_or_else(String::new, |s| format!(" (from {s})"));
         bail!(
-            "'{title}' maps to storage id '{id}', already used by {}",
+            "'{title}' maps to storage id '{id}', already used by {}{from}; nothing was imported",
             item["title"]
         );
     })
@@ -505,7 +537,7 @@ mod tests {
         )
         .unwrap();
         let register = |title: &str, claim: bool| {
-            register_import(&data, title, "com-foo-x", "src", |_| claim, || Ok(()))
+            register_import(&data, title, "com-foo-x", "src", |_, _| claim, || Ok(()))
         };
         assert!(
             register("Oxford X 2", false).is_err(),
@@ -521,7 +553,7 @@ mod tests {
     #[test]
     fn a_failed_publish_leaves_no_registry_entry() {
         let data = tmp("publish-fails");
-        let err = register_import(&data, "New", "new", "src", |_| true, || bail!("disk"));
+        let err = register_import(&data, "New", "new", "src", |_, _| true, || bail!("disk"));
         assert!(err.is_err());
         assert!(imported_ids(&data).unwrap().is_empty());
         std::fs::remove_dir_all(data.path()).unwrap();

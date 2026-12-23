@@ -388,6 +388,15 @@ mod tests {
     }
 
     #[test]
+    fn reset_refuses_while_a_migration_runs() {
+        let (root, wf, data) = workflow_with_data("migrating");
+        let _held = Job::Migrate.acquire(&data).unwrap().unwrap();
+        assert!(run(&data, &wf).is_err());
+        assert!(data.file("imported.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reset_refuses_while_an_import_writes() {
         let (root, wf, data) = workflow_with_data("importing");
         let _writing = crate::store::share_data(&data).unwrap();
@@ -397,6 +406,22 @@ mod tests {
             std::fs::read_to_string(wf.join("info.plist")).unwrap(),
             CHANGED
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_edits_the_workflow_only_under_its_lock() {
+        let (root, wf, data) = workflow_with_data("wflock");
+        let held = graph::lock_workflow(&wf).unwrap();
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| run(&data, &wf).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let early = worker.is_finished();
+            let plist = std::fs::read_to_string(wf.join("info.plist")).unwrap();
+            drop(held);
+            assert!(!early);
+            assert_eq!(plist, CHANGED);
+        });
         std::fs::remove_dir_all(root).unwrap();
     }
 

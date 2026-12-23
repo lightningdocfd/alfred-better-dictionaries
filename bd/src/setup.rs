@@ -50,7 +50,7 @@ fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
     let have = imported_ids(data)?;
     let mut failed = vec![];
     for (path, id) in &found {
-        if have.contains(id) {
+        if have.contains(id) && !crate::pack::needs_reimport(data, id) {
             continue;
         }
         if let Err(e) = import(data, wf_dir, path, Objects::Skip) {
@@ -74,10 +74,18 @@ fn builtin_kinds<'a>(ids: impl IntoIterator<Item = &'a str>) -> (bool, bool) {
         })
 }
 
-/// A setup marker is complete unless it predates importing the second built-in book.
+/// True for a built-in book with nothing to search or rebuild from.
+fn gone(data: &DataDir, id: &str) -> bool {
+    dict::is_builtin(id) && !data.pack(id).exists() && !data.legacy_html(id).is_dir()
+}
+
+/// A setup marker is complete unless nothing is imported, it predates importing the second
+/// built-in book, or a built-in book's files are gone.
 pub fn done<'a>(data: &DataDir, ids: impl IntoIterator<Item = &'a str>) -> bool {
-    data.file("setup.done").exists() && {
-        let (dictionary, thesaurus) = builtin_kinds(ids);
+    let ids: Vec<&str> = ids.into_iter().collect();
+    let any_gone = ids.iter().any(|id| gone(data, id));
+    data.file("setup.done").exists() && !ids.is_empty() && !any_gone && {
+        let (dictionary, thesaurus) = builtin_kinds(ids.iter().copied());
         dictionary == thesaurus
     }
 }
@@ -91,6 +99,10 @@ fn finish(data: &DataDir) -> Result<()> {
         if !has {
             bail!("The built-in {what} is not downloaded yet. Open Dictionary.app > Settings and tick it; setup retries on its own");
         }
+    }
+    // failing makes the retry back off when macOS no longer offers the book to re-import
+    if let Some(id) = ids.iter().find(|id| gone(data, id)) {
+        bail!("{id} is missing its files and could not be imported again");
     }
     std::fs::write(data.file("setup.done"), "")?;
     ui::notify(
@@ -134,8 +146,55 @@ mod tests {
         assert!(format!("{err}").contains("thesaurus"), "{err}");
         assert!(!data.file("setup.done").exists());
         register_dict(&data, "Thesaurus", "com-apple-dictionary-OAWT").unwrap();
+        let err = finish(&data).unwrap_err().to_string();
+        assert!(err.contains("missing its files"), "{err}");
+        for id in ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"] {
+            std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+            std::fs::write(data.pack(id), "").unwrap();
+        }
         finish(&data).unwrap();
         assert!(data.file("setup.done").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_is_not_done_with_nothing_imported_or_a_builtin_book_gone() {
+        let dir = std::env::temp_dir().join(format!("bd-setup-done-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        std::fs::write(data.file("setup.done"), "").unwrap();
+        assert!(!done(&data, []));
+        assert!(done(&data, ["x-third-party"]));
+        let ids = ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"];
+        assert!(!done(&data, ids), "registered but without files");
+        for id in ids {
+            std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+            std::fs::write(data.pack(id), "").unwrap();
+        }
+        assert!(done(&data, ids));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_waits_for_a_factory_reset_to_release_the_data() {
+        let dir = std::env::temp_dir().join(format!("bd-setup-lock-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let held = crate::store::try_own_data(&data).unwrap().unwrap();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let seen = || ran.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                run_locked(&data, false, || {
+                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let early = seen();
+            drop(held);
+            assert!(!early, "imported while the data folder was held");
+        });
+        assert!(seen());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -7,8 +7,28 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-/// Largest decompressed size accepted for one zlib section.
-const MAX_SECTION_BYTES: u64 = 256 * 1024 * 1024;
+use crate::pack::MAX_DEFINITION_BYTES;
+
+/// Size limits of a parse: per decompressed section, all sections together, and per definition.
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    section: u64,
+    total: u64,
+    definition: u64,
+}
+
+const CAPS: Caps = Caps {
+    section: 256 << 20,
+    total: 2 << 30,
+    definition: MAX_DEFINITION_BYTES,
+};
+
+fn check_definition(len: usize, cap: u64) -> Result<()> {
+    if len as u64 > cap {
+        bail!("a definition is larger than {cap} bytes");
+    }
+    Ok(())
+}
 
 fn int_at(d: &[u8], pos: usize) -> Result<i32> {
     let b = d
@@ -30,11 +50,12 @@ fn inflate(comp: &[u8], cap: u64) -> Result<Vec<u8>> {
 }
 
 /// Split a decompressed section of length-prefixed records; a record that runs past the end is an error.
-fn split_records(dec: &[u8], out: &mut Vec<String>) -> Result<()> {
+fn split_records(dec: &[u8], cap: u64, out: &mut Vec<String>) -> Result<()> {
     let mut p = 0;
     while p < dec.len() {
         let n = int_at(dec, p).context("record header clipped")?;
         let n = usize::try_from(n).context("negative record length")?;
+        check_definition(n, cap)?;
         let start = p + 4;
         let end = start
             .checked_add(n)
@@ -46,9 +67,9 @@ fn split_records(dec: &[u8], out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Parse the whole file, capping each decompressed section at `cap` bytes. A file shorter than
-/// the body its header declares is an error, so a truncated copy never imports as a partial one.
-fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
+/// Parse the whole file within `caps`. A file shorter than the body its header declares is an
+/// error, so a truncated copy never imports as a partial one.
+fn parse(data: &[u8], caps: Caps) -> Result<Vec<String>> {
     let declared = int_at(data, 0x40)?;
     // Two header layouts: body at 0x60 or at 0x44.
     let mut pos = if (int_at(data, 0x44)?, int_at(data, 0x48)?) == (0, -1) {
@@ -71,6 +92,7 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
     }
     let data = &data[..limit];
     let mut out = Vec::new();
+    let mut remaining = caps.total;
     while pos < limit {
         let section = pos;
         let compressed_size = int_at(data, pos)? as i64 - 8;
@@ -84,7 +106,9 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
         let comp = data
             .get(start..start.saturating_add(compressed_size))
             .context("section runs past the end of the body")?;
-        let dec = inflate(comp, cap).with_context(|| format!("section at offset {section}"))?;
+        let dec = inflate(comp, caps.section.min(remaining))
+            .with_context(|| format!("section at offset {section}"))?;
+        remaining -= dec.len() as u64;
         // Apple's sections inflate to exactly their declared size; any other size is damage
         if dec.len() != decompressed_size {
             bail!(
@@ -95,9 +119,11 @@ fn parse(data: &[u8], cap: u64) -> Result<Vec<String>> {
         pos = start + compressed_size;
 
         if dec.starts_with(b"<d:entry") {
+            check_definition(dec.len(), caps.definition)
+                .with_context(|| format!("section at offset {section}"))?;
             out.push(String::from_utf8_lossy(&dec).into_owned());
         } else {
-            split_records(&dec, &mut out)
+            split_records(&dec, caps.definition, &mut out)
                 .with_context(|| format!("section at offset {section}"))?;
         }
     }
@@ -114,7 +140,13 @@ pub fn definitions(path: impl AsRef<Path>) -> Result<Vec<String>> {
     // another program truncate the file meanwhile, the process is stopped by SIGBUS while parsing,
     // before anything is published, so a working import is left as it was.
     let data = unsafe { Mmap::map(&file) }.with_context(reading)?;
-    parse(&data, MAX_SECTION_BYTES)
+    parse(&data, CAPS)
+}
+
+/// Replace a test bundle's body with `definitions`.
+#[cfg(test)]
+pub fn test_body(path: &Path, definitions: &[&str]) {
+    tests::write_body(path, definitions);
 }
 
 /// Write a test dictionary bundle with one definition.
@@ -171,6 +203,12 @@ mod tests {
         d
     }
 
+    pub(super) fn write_body(path: &Path, definitions: &[&str]) {
+        let plain = records(definitions);
+        let body = body_data(&[section(&plain, plain.len() as i32)], false);
+        std::fs::write(path.join("Contents/Body.data"), body).unwrap();
+    }
+
     pub(super) fn write_bundle(path: &Path, id: &str, title: &str, word: &str) {
         let contents = path.join("Contents");
         std::fs::create_dir_all(&contents).unwrap();
@@ -194,7 +232,7 @@ mod tests {
         for wide in [true, false] {
             let e = entry(1);
             let d = body_data(&[section(&e, e.len() as i32)], wide);
-            let got = parse(&d, MAX_SECTION_BYTES).unwrap();
+            let got = parse(&d, CAPS).unwrap();
             assert_eq!(got, [String::from_utf8(e).unwrap()], "wide={wide}");
         }
     }
@@ -211,7 +249,7 @@ mod tests {
             ],
             true,
         );
-        let got = parse(&d, MAX_SECTION_BYTES).unwrap();
+        let got = parse(&d, CAPS).unwrap();
         assert_eq!(got.len(), 3);
         assert_eq!(got[0], "<d:entry id=\"a\"/>");
         assert_eq!(got[1], "<d:entry id=\"b\"/>");
@@ -220,12 +258,12 @@ mod tests {
 
     #[test]
     fn truncated_files_error() {
-        assert!(parse(&[0u8; 0x20], MAX_SECTION_BYTES).is_err());
-        assert!(parse(&[0u8; 0x4a], MAX_SECTION_BYTES).is_err());
+        assert!(parse(&[0u8; 0x20], CAPS).is_err());
+        assert!(parse(&[0u8; 0x4a], CAPS).is_err());
         let e = entry(1);
         let mut d = body_data(&[section(&e, e.len() as i32)], false);
         d.truncate(d.len() - 3);
-        let err = parse(&d, MAX_SECTION_BYTES).unwrap_err().to_string();
+        let err = parse(&d, CAPS).unwrap_err().to_string();
         assert!(err.contains("past end of file"), "{err}");
     }
 
@@ -252,7 +290,7 @@ mod tests {
             true,
         );
         d.truncate(0x60 + section(&a, a.len() as i32).len());
-        let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+        let err = format!("{:#}", parse(&d, CAPS).unwrap_err());
         assert!(err.contains("truncated"), "{err}");
     }
 
@@ -262,7 +300,7 @@ mod tests {
         for size in [-1i32, 4, i32::MAX] {
             let mut d = body_data(&[section(&e, e.len() as i32)], false);
             d[0x44..0x48].copy_from_slice(&size.to_le_bytes());
-            assert!(parse(&d, MAX_SECTION_BYTES).is_err(), "size {size}");
+            assert!(parse(&d, CAPS).is_err(), "size {size}");
         }
     }
 
@@ -273,7 +311,7 @@ mod tests {
             for declared in [-1i32, i32::MIN, 0, 3] {
                 let mut d = body_data(&[section(&e, e.len() as i32)], wide);
                 d[0x40..0x44].copy_from_slice(&declared.to_le_bytes());
-                let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+                let err = format!("{:#}", parse(&d, CAPS).unwrap_err());
                 assert!(
                     err.contains("corrupt"),
                     "wide={wide} declared={declared}: {err}"
@@ -288,7 +326,7 @@ mod tests {
         r.extend([1u8, 2]);
         let first = section(&a, a.len() as i32);
         let d = body_data(&[first.clone(), section(&r, r.len() as i32)], true);
-        let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+        let err = format!("{:#}", parse(&d, CAPS).unwrap_err());
         assert!(
             err.contains(&format!("offset {}", 0x60 + first.len())),
             "{err}"
@@ -300,7 +338,7 @@ mod tests {
         let (a, b) = (entry(1), entry(2));
         for declared in [0, 10] {
             let d = body_data(&[section(&a, a.len() as i32), section(&b, declared)], true);
-            let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+            let err = format!("{:#}", parse(&d, CAPS).unwrap_err());
             assert!(err.contains("damaged"), "{declared}: {err}");
         }
     }
@@ -310,7 +348,7 @@ mod tests {
         let (a, b) = (entry(1), entry(2));
         for declared in [-1i32, i32::MIN, b.len() as i32 + 1] {
             let d = body_data(&[section(&a, a.len() as i32), section(&b, declared)], true);
-            let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+            let err = format!("{:#}", parse(&d, CAPS).unwrap_err());
             assert!(err.contains("section at offset"), "{declared}: {err}");
         }
     }
@@ -319,9 +357,48 @@ mod tests {
     fn section_expanding_past_the_cap_errors() {
         let big = format!("<d:entry>{}</d:entry>", "x".repeat(4096)).into_bytes();
         let d = body_data(&[section(&big, big.len() as i32)], true);
-        assert!(parse(&d, big.len() as u64).is_ok());
-        let err = format!("{:#}", parse(&d, 1024).unwrap_err());
+        assert!(parse(&d, section_cap(big.len() as u64)).is_ok());
+        let err = format!("{:#}", parse(&d, section_cap(1024)).unwrap_err());
         assert!(err.contains("expands past"), "{err}");
+    }
+
+    fn section_cap(section: u64) -> Caps {
+        Caps { section, ..CAPS }
+    }
+
+    #[test]
+    fn all_sections_together_are_capped() {
+        let (a, b) = (entry(1), entry(2));
+        let d = body_data(
+            &[section(&a, a.len() as i32), section(&b, b.len() as i32)],
+            true,
+        );
+        let total = (a.len() + b.len()) as u64;
+        assert!(parse(&d, Caps { total, ..CAPS }).is_ok());
+        let err = parse(
+            &d,
+            Caps {
+                total: total - 1,
+                ..CAPS
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("expands past"), "{err:#}");
+    }
+
+    #[test]
+    fn an_oversized_definition_is_refused_while_parsing() {
+        let e = entry(1);
+        let r = records(&["<d:entry id=\"a\"/>"]);
+        for plain in [&e, &r] {
+            let d = body_data(&[section(plain, plain.len() as i32)], true);
+            let caps = Caps {
+                definition: 10,
+                ..CAPS
+            };
+            let err = format!("{:#}", parse(&d, caps).unwrap_err());
+            assert!(err.contains("larger than 10"), "{err}");
+        }
     }
 
     #[test]
@@ -330,7 +407,7 @@ mod tests {
         r.extend(100i32.to_le_bytes());
         r.extend(b"short");
         let d = body_data(&[section(&r, r.len() as i32)], true);
-        let err = format!("{:#}", parse(&d, MAX_SECTION_BYTES).unwrap_err());
+        let err = format!("{:#}", parse(&d, CAPS).unwrap_err());
         assert!(err.contains("past the end"), "{err}");
     }
 
@@ -339,7 +416,7 @@ mod tests {
         let mut r = records(&["<d:entry id=\"a\"/>"]);
         r.extend([1u8, 2]);
         let d = body_data(&[section(&r, r.len() as i32)], true);
-        assert!(parse(&d, MAX_SECTION_BYTES).is_err());
+        assert!(parse(&d, CAPS).is_err());
     }
 
     #[test]
@@ -347,13 +424,13 @@ mod tests {
         let mut r = (-5i32).to_le_bytes().to_vec();
         r.extend(b"abcdef");
         let d = body_data(&[section(&r, r.len() as i32)], true);
-        assert!(parse(&d, MAX_SECTION_BYTES).is_err());
+        assert!(parse(&d, CAPS).is_err());
     }
 
     #[test]
     fn record_ending_exactly_at_the_boundary_is_accepted() {
         let r = records(&["<d:entry id=\"a\"/>"]);
         let d = body_data(&[section(&r, r.len() as i32)], true);
-        assert_eq!(parse(&d, MAX_SECTION_BYTES).unwrap().len(), 1);
+        assert_eq!(parse(&d, CAPS).unwrap().len(), 1);
     }
 }

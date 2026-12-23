@@ -32,6 +32,7 @@ dependencies = [
  "plist",
  "rayon",
  "scraper",
+ "serde",
  "serde_json",
  "sha2",
  "unicode-normalization",

@@ -1,15 +1,16 @@
 //! Alfred script-filter output for `lookup`, `search` and the combined search.
 use crate::cache::{materialize, pack_rev, read_definition};
+use crate::dict;
 use crate::index::{DocView, Index, ShownView};
 use crate::item::{self, Sel};
 use crate::jobs;
 use crate::pack::{open_paired, Paired};
 use crate::query::{self, Hit};
-use crate::retry::{setup_attempt, MIGRATE_RETRY_SECS};
+use crate::retry::{migrate_crashed, setup_attempt, MIGRATE_RETRY_SECS};
 use crate::scope::{parse_scope, search_order};
 use crate::store::{
-    check_writable, imported_dicts, is_safe_id, modified_within, try_lock_exclusive, DataDir,
-    DictRef, Job,
+    check_writable, imported_dicts, imported_ids, is_safe_id, modified_within, try_lock_exclusive,
+    DataDir, DictRef, Job,
 };
 use crate::text::content_hash;
 use crate::text::unescape_entities;
@@ -143,6 +144,12 @@ fn search_dict_with(
     }
     if let Err(e) = check_writable(data) {
         return Ok(unwritable(&e));
+    }
+    if !imported_ids(data)?.iter().any(|imported| imported == id) {
+        return Ok(message(
+            "This dictionary is not imported",
+            "Import it with .dict-import",
+        ));
     }
     let dict = DictRef {
         title: String::new(),
@@ -334,6 +341,11 @@ fn lookup_with(
         (m, false)
     } else {
         open_extra_pane(data, wf_dir);
+        let missing: Vec<Value> = chosen
+            .iter()
+            .filter(|d| !indexes.iter().any(|o| o.dict == **d) && !broken.contains(d))
+            .map(missing_row)
+            .collect();
         let picked: Vec<Opened> = chosen
             .iter()
             .filter_map(|d| {
@@ -341,7 +353,11 @@ fn lookup_with(
                 Some(indexes.swap_remove(at))
             })
             .collect();
-        search_all(data, &picked, word, Labels::Show, search)?
+        let (mut result, damaged) = search_all(data, &picked, word, Labels::Show, search)?;
+        if let Some(items) = result["items"].as_array_mut() {
+            items.extend(missing);
+        }
+        (result, damaged)
     };
     // an index found damaged while searching is rebuilt now, not on some later lookup
     let cause = if repair.is_some() {
@@ -353,6 +369,17 @@ fn lookup_with(
         attach_repair_notice(&mut result, repair, cause, status);
     }
     Ok(result)
+}
+
+/// The row for a registered dictionary that has no data to search or rebuild from.
+fn missing_row(d: &DictRef) -> Value {
+    let how = if dict::is_builtin(&d.id) {
+        "It is set up again when macOS has it; .dict-import also re-imports it"
+    } else {
+        "Re-import it with .dict-import"
+    };
+    let title = format!("{}: files are missing", d.title);
+    json!({"title": title, "subtitle": how, "valid": false})
 }
 
 /// A job's status older than this is left over from an earlier run.
@@ -447,6 +474,9 @@ fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
             return Repair::Failed(why.trim().to_string());
         }
         _ => {}
+    }
+    if migrate_crashed(data) {
+        return Repair::Failed("The upgrade stopped before it finished".to_string());
     }
     spawn(data, Job::Migrate);
     Repair::Running
@@ -944,7 +974,15 @@ mod tests {
         assert_eq!(v["rerun"], 2);
         assert_eq!(*started.borrow(), [Job::Migrate]);
         let v = search_dict_with(&data, "never-imported", "word", &spawn, &query::search).unwrap();
+        assert!(titles(&v)[0].contains("not imported"), "{v}");
+        register_dict(&data, "Gone", "gone").unwrap();
+        let v = search_dict_with(&data, "gone", "word", &spawn, &query::search).unwrap();
         assert!(titles(&v)[0].contains("missing"));
+        assert_eq!(
+            *started.borrow(),
+            [Job::Migrate],
+            "nothing to repair for either"
+        );
         // an id that is a path never reaches the filesystem, so no repair starts outside the folder
         for bad in ["../good", "/tmp", ".."] {
             assert!(search_dict_with(&data, bad, "word", &spawn, &query::search).is_err());
@@ -1066,11 +1104,54 @@ mod tests {
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
         let noad = [dict("com-apple-dictionary-NOAD")];
+        for id in ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"] {
+            std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+            std::fs::write(data.pack(id), "").unwrap();
+        }
         assert!(first_run(&data, &noad, &spawn).is_none());
         assert_eq!(*started.borrow(), [Job::Setup]);
         let both = [noad[0].clone(), dict("com-apple-dictionary-OAWT")];
         first_run(&data, &both, &spawn);
         assert_eq!(started.borrow().len(), 1, "both imported: setup is done");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_registered_dictionary_without_files_gets_a_row_and_setup_runs_again() {
+        let data = data_with_good_dict();
+        std::fs::write(data.file("setup.done"), "").unwrap();
+        register_dict(&data, "Lost Book", "lost").unwrap();
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert_eq!(titles(&v), ["word", "Lost Book: files are missing"]);
+        assert!(
+            started.borrow().is_empty(),
+            "setup only restores Apple's own"
+        );
+        for (title, id) in [
+            ("NOAD", "com-apple-dictionary-NOAD"),
+            ("Thesaurus", "com-apple-dictionary-OAWT"),
+        ] {
+            register_dict(&data, title, id).unwrap();
+        }
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert!(
+            titles(&v).contains(&"NOAD: files are missing".to_string()),
+            "{v}"
+        );
+        assert_eq!(*started.borrow(), [Job::Setup]);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_upgrade_is_not_restarted_at_once() {
+        let data = data_with_good_dict();
+        add_broken_dict(&data);
+        crate::retry::start_migration(&data).unwrap();
+        let spawn = |_: &DataDir, _: Job| panic!("restarted without delay");
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert!(titles(&v).iter().any(|t| t.contains("failed")), "{v}");
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
