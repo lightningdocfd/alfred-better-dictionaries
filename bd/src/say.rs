@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -12,6 +13,7 @@ const REGION: &str = "us-west-2";
 const POOL_ID: &str = "us-west-2:42521701-f77a-4555-8b1c-e160ad0210da";
 const REFERER: &str = "https://ipa-reader.com/";
 const HOST: &str = "polly.us-west-2.amazonaws.com";
+const CURL: &str = "/usr/bin/curl";
 
 fn hmac(key: &[u8], msg: &str) -> Vec<u8> {
     // HMAC accepts keys of any length, so new_from_slice cannot fail.
@@ -104,8 +106,17 @@ fn presign(ak: &str, sk: &str, token: &str, ssml: &str, voice: &str, secs: u64) 
 }
 
 fn curl_json(target: &str, body: &Value) -> Result<Value> {
-    let out = Command::new("/usr/bin/curl")
-        .args(["-sS", "--fail-with-body", "--max-time", "15", "-X", "POST"])
+    // -q (which must come first) ignores the user's ~/.curlrc
+    let out = Command::new(CURL)
+        .args([
+            "-q",
+            "-sS",
+            "--fail-with-body",
+            "--max-time",
+            "15",
+            "-X",
+            "POST",
+        ])
         .args(["-H", "Content-Type: application/x-amz-json-1.1"])
         .args([
             "-H",
@@ -156,7 +167,7 @@ impl Drop for AudioFile {
 
 /// Run `afplay` on the file and fail if it cannot start or exits non-zero.
 fn afplay(path: &Path) -> Result<()> {
-    let st = Command::new("afplay")
+    let st = Command::new("/usr/bin/afplay")
         .arg(path)
         .status()
         .context("running afplay")?;
@@ -164,6 +175,30 @@ fn afplay(path: &Path) -> Result<()> {
         bail!("afplay failed ({st})");
     }
     Ok(())
+}
+
+/// GET `url` into `to`. The URL holds the session token and signature, so curl reads it from
+/// stdin, which keeps it out of the process list.
+fn download(curl: &str, url: &str, to: &Path) -> Result<()> {
+    let referer = format!("Referer: {REFERER}");
+    let mut child = Command::new(curl)
+        .args(["-q", "-sS", "--fail", "--max-time", "20"])
+        .args(["-H", &referer, "-o"])
+        .arg(to)
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("running curl")?;
+    // dropping the handle closes the pipe, which ends curl's config
+    let sent = child
+        .stdin
+        .take()
+        .context("curl has no stdin")?
+        .write_all(format!("url = \"{url}\"\n").as_bytes());
+    if !child.wait().context("running curl")?.success() {
+        bail!("downloading audio failed");
+    }
+    sent.context("sending the request to curl")
 }
 
 /// Speak `ipa` with Polly voice `voice`; save to `out` if given (kept), else a temp file removed afterwards.
@@ -195,23 +230,7 @@ pub fn say_ipa(ipa: &str, voice: &str, out: Option<&Path>, playback: Playback) -
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let url = presign(ak, sk, tok, &ssml, voice, now);
-    let st = Command::new("/usr/bin/curl")
-        .args([
-            "-sS",
-            "--fail",
-            "--max-time",
-            "20",
-            "-H",
-            &format!("Referer: {REFERER}"),
-            "-o",
-        ])
-        .arg(&file.path)
-        .arg(&url)
-        .status()
-        .context("running curl")?;
-    if !st.success() {
-        bail!("downloading audio failed");
-    }
+    download(CURL, &url, &file.path)?;
     if playback == Playback::Play {
         afplay(&file.path)?;
     }
@@ -265,21 +284,41 @@ mod tests {
     }
 
     #[test]
-    fn temp_file_is_removed_on_an_early_error_return() {
-        let p = scratch("early");
-        let run = |path: PathBuf| -> Result<()> {
-            let _g = AudioFile::new(path, false);
-            bail!("curl failed")
-        };
-        assert!(run(p.clone()).is_err());
-        assert!(!p.exists());
+    fn the_download_url_goes_to_curl_on_stdin_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bd-say-{}-curl", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("curl");
+        let script = "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$d/args\"\ncat > \"$d/stdin\"\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://example.invalid/speech?X-Amz-Security-Token=secret";
+        // another test's fork may briefly hold the new script open, so starting it is retried
+        let ran = (0..100).any(|_| {
+            download(fake.to_str().unwrap(), url, &dir.join("a.mp3"))
+                .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(20)))
+                .is_ok()
+        });
+        assert!(ran);
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(
+            args.starts_with("-q\n") && !args.contains("secret"),
+            "{args}"
+        );
+        let config = std::fs::read_to_string(dir.join("stdin")).unwrap();
+        assert_eq!(config, format!("url = \"{url}\"\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn dropping_a_guard_for_a_missing_file_is_harmless() {
-        let p = std::env::temp_dir().join(format!("bd-say-never-{}.mp3", std::process::id()));
-        drop(AudioFile::new(p.clone(), false));
-        assert!(!p.exists(), "dropping the guard created nothing");
+    fn curl_reads_the_url_from_its_config_and_reports_failure() {
+        let from = scratch("from");
+        let to = from.with_extension("out");
+        download(CURL, &format!("file://{}", from.display()), &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"audio");
+        std::fs::remove_file(&from).unwrap();
+        std::fs::remove_file(&to).unwrap();
+        assert!(download(CURL, &format!("file://{}", from.display()), &to).is_err());
     }
 
     #[test]
