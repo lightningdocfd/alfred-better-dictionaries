@@ -31,7 +31,7 @@ fi
 mkdir -p "$T/wfdata"
 touch "$T/wfdata/setup.tried" "$T/wfdata/pane.opened"
 alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" lookup "" | plutil -extract items.0 json -o - -
-test ! -e "$T/wfdata/setup.lock"
+test ! -s "$T/wfdata/setup.tried"  # a setup run would write its attempt count here
 # import a made-up dictionary (which also adds its keyword to info.plist) and search it
 export alfred_workflow_data="$T/fixture-data" BD_WORKFLOW_DIR="$T/wf"
 python3 .github/fixtures/make_dictionary.py "$T"
