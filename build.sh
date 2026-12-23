@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Build the Apple-silicon workflow: ./build.sh  ->  <name>.arm64.alfredworkflow
-# Needs only Rust (rustup) and, for the extra pane, AlfredExtraPane.app in this folder
-# (downloaded from a pinned release and verified against a SHA-256 when missing). An Intel Mac
-# also needs `rustup target add aarch64-apple-darwin`. The pane is
-# repaired and slimmed in place with Apple's lipo, strip, plutil and codesign, so build on macOS.
+# Needs only Rust (rustup, toolchain pinned in bd/rust-toolchain.toml). The extra pane is rebuilt
+# into AlfredExtraPane.app every time from a pinned release zip, cached and checked against its
+# SHA-256, then repaired with Apple's lipo, strip, plutil and codesign, so build on macOS.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -27,7 +26,8 @@ else
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+partial=""
+trap 'rm -rf "$tmp" ${partial:+"$partial"}' EXIT
 
 # Replace the local pane only once the new one is wholly beside it, on the same volume.
 install_pane() {
@@ -39,22 +39,23 @@ install_pane() {
   rm -rf AlfredExtraPane.app.old
 }
 
-if [ ! -d AlfredExtraPane.app ]; then
-  curl -fsSL "$PANE_URL" -o "$tmp/aep.zip"
-  actual=$(shasum -a 256 "$tmp/aep.zip" | cut -d' ' -f1)
+# Only the checked zip is trusted, never an app already on disk.
+pane_zip=bd/target/pane/AlfredExtraPane-${PANE_VERSION}.zip
+sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+if [ ! -f "$pane_zip" ] || [ "$(sha256 "$pane_zip")" != "$PANE_SHA256" ]; then
+  curl -qfsSL "$PANE_URL" -o "$tmp/aep.zip"
+  actual=$(sha256 "$tmp/aep.zip")
   if [ "$actual" != "$PANE_SHA256" ]; then
     echo "AlfredExtraPane ${PANE_VERSION} checksum mismatch: expected ${PANE_SHA256}, got ${actual}" >&2
     exit 1
   fi
-  unzip -q "$tmp/aep.zip" -d "$tmp/x"
-  install_pane "$tmp/x/AlfredExtraPane.app"
+  mkdir -p bd/target/pane
+  mv "$tmp/aep.zip" "$pane_zip"
 fi
 
-# Repair and slim the pane. Every step is safe to repeat, so a local copy that an earlier build
-# already patched comes out the same; the work is done on a copy, so a failed step changes nothing.
+# Repair and slim a fresh copy of the pane, so a failed step leaves the previous one in place.
+unzip -q "$pane_zip" -d "$tmp/pane"
 app="$tmp/pane/AlfredExtraPane.app"
-mkdir "$tmp/pane"
-cp -R AlfredExtraPane.app "$app"
 
 # The pane only looks for Alfred 4/5 in /Applications; point its Alfred 4 slot at Alfred 6 (same
 # length), or it reports "installed Alfred version is v0.0.0" on Alfred 6.
@@ -67,7 +68,7 @@ fi
 # Keep Versions/B and link everything else to it, as a framework is laid out.
 fw="$app/Contents/Frameworks/Sparkle.framework"
 if [ ! -d "$fw/Versions/B" ]; then
-  echo "AlfredExtraPane: $fw/Versions/B is missing; delete AlfredExtraPane.app and build again" >&2
+  echo "AlfredExtraPane: $fw/Versions/B is missing from the release zip" >&2
   exit 1
 fi
 rm -rf "$fw/Versions/Current"
@@ -93,8 +94,13 @@ while IFS= read -r -d '' bin; do
   strip -x "$bin"
 done < <(find "$app" -type f -print0)
 
-# A Sparkle update would replace the patched pane with the upstream one.
-plutil -replace SUEnableAutomaticChecks -bool NO "$app/Contents/Info.plist"
+# The pane's updater must never install anything: a saved preference or "Check for Updates" can
+# still start it, so give it a dead feed and a public key whose private half was discarded.
+info="$app/Contents/Info.plist"
+plutil -replace SUEnableAutomaticChecks -bool NO "$info"
+plutil -replace SUAllowsAutomaticUpdates -bool NO "$info"
+plutil -replace SUFeedURL -string https://updates.invalid/appcast.xml "$info"
+plutil -replace SUPublicEDKey -string o5x8lmKT/kIcPP4s8hlKaB4D9N04U92vjwFYYB99XWE= "$info"
 
 # Every change above breaks the signatures: re-sign from the inside out, the bundle last.
 for code in \
@@ -109,9 +115,12 @@ done
 codesign --verify --deep --strict "$app"
 install_pane "$app"
 
-rm -f ./*.alfredworkflow
 # bd package only empties a folder it built (marked .bd-package) and refuses any other
 NAME=$("$packager" package . wfbuild)
 cp "$shipped" wfbuild/bd
-(cd wfbuild && zip -qry "../$NAME.arm64.alfredworkflow" . -x .bd-package)
+# Zip beside the old archive and rename over it, so a failed build keeps the previous one.
+partial="$NAME.arm64.alfredworkflow.$$.partial"
+rm -f "$partial"
+(cd wfbuild && zip -qry "../$partial" . -x .bd-package)
+mv -f "$partial" "$NAME.arm64.alfredworkflow"
 echo "Built: $NAME.arm64.alfredworkflow"
