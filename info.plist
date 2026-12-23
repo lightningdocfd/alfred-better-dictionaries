@@ -680,7 +680,7 @@ printf '%s' "$out"</string>
 				<string>loading...</string>
 				<key>script</key>
 				<string>mkdir -p "$alfred_workflow_data"
-./setup.sh
+./setup.sh &gt;/dev/null
 ./bd list-unimported "$alfred_workflow_data"</string>
 				<key>scriptargtype</key>
 				<integer>1</integer>
