@@ -112,13 +112,6 @@ fn import_with_paths(
     Ok(format!("{title}: {detail}"))
 }
 
-/// Where the first imported dictionary's objects sit on the canvas; each further one goes a row down.
-const JUNCTION_AT: (i64, i64) = (550, 40);
-const HOTKEY_AT: (i64, i64) = (650, 15);
-const FALLBACK_AT: (i64, i64) = (810, 15);
-const SEARCH_AT: (i64, i64) = (970, 15);
-const ROW_HEIGHT: i64 = 180;
-
 /// The workflow at `plist` with the dictionary's objects added and not yet saved, or `None` if it
 /// already searches the dictionary.
 fn with_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<Option<Graph>> {
@@ -133,7 +126,7 @@ fn with_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<Option<Gr
 /// Add the keyword, hotkey, fallback and wiring for one dictionary.
 fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
     for (uid, what) in [
-        (graph::ROUTER, "router"),
+        (graph::LOOKUP_UI, "lookup interface"),
         (graph::LOOKUP_OPENER, "object that opens definitions"),
     ] {
         if !wf.has_object(uid) {
@@ -142,34 +135,17 @@ fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
             );
         }
     }
-    let junction = wf.new_junction()?;
+    let title = format!("search {name}");
+    let (argument, y) = wf.add_dictionary_argument(id)?;
+    let keyword = wf.new_keyword(&title, name)?;
     let hotkey = wf.new_hotkey(name)?;
-    let fallback = wf.new_fallback(name, &format!("search {name}"))?;
-    let sf = wf.new_script_filter(&format!("search {name}"), &graph::search_script(id), name)?;
-    let (router_out, rows) = wf.add_router_output(graph::ROUTER, id)?;
-    wf.connect(&hotkey, &sf, 0, None)?;
-    wf.connect(&fallback, &sf, 0, None)?;
-    wf.connect(&junction, &sf, 0, None)?;
-    if wf.has_object(graph::PRONOUNCE) {
-        wf.connect(&sf, graph::PRONOUNCE, graph::CMD, None)?;
+    let fallback = wf.new_fallback(name, &title)?;
+    for (uid, x) in [(hotkey, 30), (fallback, 200), (keyword, 370)] {
+        wf.set_pos(&uid, "xpos", x)?;
+        wf.set_pos(&uid, "ypos", y)?;
+        wf.connect(&uid, &argument, 0, None)?;
     }
-    wf.connect(&sf, graph::LOOKUP_OPENER, 0, None)?;
-    if wf.has_object(graph::TEXT_VIEW) {
-        wf.connect(&sf, graph::TEXT_VIEW, graph::ALT, None)?;
-    }
-    wf.connect(graph::ROUTER, &junction, 0, Some(&router_out))?;
-
-    let off = ROW_HEIGHT * (i64::try_from(rows)? - 1);
-    for (obj, (x, y)) in [
-        (&junction, JUNCTION_AT),
-        (&hotkey, HOTKEY_AT),
-        (&fallback, FALLBACK_AT),
-        (&sf, SEARCH_AT),
-    ] {
-        wf.set_pos(obj, "xpos", x)?;
-        wf.set_pos(obj, "ypos", y + off)?;
-    }
-    wf.set_pos(graph::LOOKUP_OPENER, "ypos", SEARCH_AT.1 + off)
+    Ok(())
 }
 
 /// Add one dictionary's objects to the workflow at `plist` and save it.
@@ -304,80 +280,95 @@ mod tests {
     }
 
     #[test]
-    fn a_new_dictionary_search_gets_option_return_for_the_text_view() {
-        let dir = template_in_tmp("textview-wiring");
-        let plist_path = dir.join("info.plist");
-        create_workflow_objects(&plist_path, "Extra", "extra-dict").unwrap();
-        let v = plist::Value::from_file(&plist_path).unwrap();
-        let conns = v.as_dictionary().unwrap()["connections"]
-            .as_dictionary()
-            .unwrap();
-        let to_text = |c: &plist::Value| {
-            let c = c.as_dictionary().unwrap();
-            c["destinationuid"].as_string() == Some("5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3")
-                && c["modifiers"].as_signed_integer() == Some(graph::ALT)
-        };
-        let wired = conns
-            .values()
-            .filter(|l| l.as_array().unwrap().iter().any(to_text))
-            .count();
-        assert_eq!(
-            wired, 3,
-            "the lookup search, the template search and the new one"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_new_dictionary_search_is_wired_to_everything_it_needs() {
-        let dir = template_in_tmp("all-wiring");
-        let plist = dir.join("info.plist");
-        create_workflow_objects(&plist, "Extra", "extra-dict").unwrap();
-        let root = plist::Value::from_file(&plist).unwrap();
-        let root = root.as_dictionary().unwrap();
-        let conns = root["connections"].as_dictionary().unwrap();
-        let script = graph::search_script("extra-dict");
-        let search = root["objects"]
-            .as_array()
+    fn import_wires_all_three_triggers_through_one_dictionary_argument() {
+        let dir = template_in_tmp("ui-wiring");
+        let path = dir.join("info.plist");
+        let data = DataDir::create(dir.join("data")).unwrap();
+        let bundle = book(&dir, "Extra.dictionary", Some("extra.dict"), "Extra");
+        import(&data, &dir, &bundle, Objects::Create).unwrap();
+        let root = plist::Value::from_file(&path)
             .unwrap()
-            .iter()
-            .filter_map(plist::Value::as_dictionary)
-            .find(|o| {
-                let config = o.get("config").and_then(plist::Value::as_dictionary);
-                config.and_then(|c| c.get("script")?.as_string()) == Some(&script)
-            })
-            .and_then(|o| o["uid"].as_string())
+            .into_dictionary()
             .unwrap();
-        let wires = |from: &str| -> Vec<(String, i64)> {
-            let list = conns.get(from).and_then(plist::Value::as_array);
-            list.into_iter()
-                .flatten()
-                .map(|c| {
-                    let c = c.as_dictionary().unwrap();
-                    let to = c["destinationuid"].as_string().unwrap().to_string();
-                    (to, c["modifiers"].as_signed_integer().unwrap_or(0))
+        let objects = root["objects"].as_array().unwrap();
+        let ui_data = root["uidata"].as_dictionary().unwrap();
+        let conns = root["connections"].as_dictionary().unwrap();
+        let wires = |from: &str| {
+            conns[from]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|edge| {
+                    let edge = edge.as_dictionary().unwrap();
+                    assert_eq!(edge["modifiers"].as_signed_integer(), Some(0));
+                    edge["destinationuid"].as_string().unwrap()
                 })
-                .collect()
+                .collect::<Vec<_>>()
         };
-        let mut out = wires(search);
-        out.sort();
-        let mut expected = vec![
-            (graph::PRONOUNCE.to_string(), graph::CMD),
-            (graph::LOOKUP_OPENER.to_string(), 0),
-            (graph::TEXT_VIEW.to_string(), graph::ALT),
-        ];
-        expected.sort();
-        assert_eq!(out, expected);
-        // the hotkey, the fallback and the router's junction each lead to the search
-        let feeders: Vec<&String> = conns
-            .keys()
-            .filter(|from| wires(from).iter().any(|(to, _)| to == search))
-            .collect();
-        assert_eq!(feeders.len(), 3, "{feeders:?}");
-        let routed = wires(graph::ROUTER)
+        let mut added = objects
             .iter()
-            .any(|(to, _)| feeders.contains(&to));
-        assert!(routed, "the router does not reach the new search");
+            .map(|o| o.as_dictionary().unwrap())
+            .filter(|o| {
+                let uid = o["uid"].as_string().unwrap();
+                ui_data
+                    .get(uid)
+                    .and_then(plist::Value::as_dictionary)
+                    .is_some_and(|ui| ui.contains_key("noexport"))
+            })
+            .collect::<Vec<_>>();
+        added.sort_by_key(|o| o["type"].as_string().unwrap());
+        let kinds: Vec<_> = added
+            .iter()
+            .map(|o| o["type"].as_string().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "alfred.workflow.input.keyword",
+                "alfred.workflow.trigger.fallback",
+                "alfred.workflow.trigger.hotkey",
+                "alfred.workflow.utility.argument",
+            ]
+        );
+        let [keyword, fallback, hotkey, argument] = added.as_slice() else {
+            unreachable!()
+        };
+        let config = keyword["config"].as_dictionary().unwrap();
+        assert_eq!(config["keyword"].as_string(), Some(""));
+        assert_eq!(config["text"].as_string(), Some("search Extra"));
+        assert_eq!(config["argumenttype"].as_signed_integer(), Some(1));
+        let config = argument["config"].as_dictionary().unwrap();
+        assert_eq!(config["passthroughargument"].as_boolean(), Some(true));
+        assert_eq!(
+            config["variables"].as_dictionary().unwrap()["dict_id"].as_string(),
+            Some("extra-dict")
+        );
+        let argument_id = argument["uid"].as_string().unwrap();
+        for feeder in [keyword, fallback, hotkey] {
+            assert_eq!(wires(feeder["uid"].as_string().unwrap()), [argument_id]);
+        }
+        assert_eq!(wires(argument_id), ["5A9E0001-0000-4000-8000-000000000001"]);
+        let before = std::fs::read(&path).unwrap();
+        import(&data, &dir, &bundle, Objects::Create).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Alfred can retain an installed script filter when the user imports the new package.
+        let legacy = book(&dir, "Legacy.dictionary", Some("legacy.dict"), "Legacy");
+        let mut workflow = Graph::load(&path).unwrap();
+        let script = workflow
+            .new_script_filter(
+                "search Legacy",
+                "./search.sh \"$1\" \"legacy-dict\"",
+                "Legacy",
+            )
+            .unwrap();
+        workflow
+            .connect(&script, graph::LOOKUP_OPENER, 0, None)
+            .unwrap();
+        workflow.save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        import(&data, &dir, &legacy, Objects::Create).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(pack::index_ok(&data, "legacy-dict"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -541,7 +532,7 @@ mod tests {
         let a = book(&root, "A.dictionary", Some("x.a"), "A");
         let plist = root.join("info.plist");
         let text = std::fs::read_to_string(&plist).unwrap();
-        for uid in [graph::ROUTER, graph::LOOKUP_OPENER] {
+        for uid in [graph::LOOKUP_UI, graph::LOOKUP_OPENER] {
             std::fs::write(&plist, text.replace(uid, "GONE")).unwrap();
             let err = import(&data, &root, &a, Objects::Create)
                 .unwrap_err()
@@ -554,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_objects_are_found_without_notes_or_layout_templates() {
+    fn workflow_objects_are_found_without_canvas_metadata() {
         let root = template_in_tmp("no-notes");
         let data = DataDir::create(root.join("data")).unwrap();
         let a = book(&root, "A.dictionary", Some("x.a"), "router");
@@ -567,15 +558,6 @@ mod tests {
             "uidata".into(),
             plist::Value::Dictionary(Default::default()),
         );
-        let templates = ["144E72F0", "761778DB", "CE509E43", "EAFA3DE4"];
-        wf.get_mut("objects")
-            .unwrap()
-            .as_array_mut()
-            .unwrap()
-            .retain(|o| {
-                let uid = o.as_dictionary().unwrap()["uid"].as_string().unwrap();
-                !templates.iter().any(|t| uid.starts_with(t))
-            });
         graph::write_plist(&plist, &plist::Value::Dictionary(wf)).unwrap();
         import(&data, &root, &a, Objects::Create).unwrap();
         assert!(Graph::load(&plist).unwrap().has_search_for("x-a"));

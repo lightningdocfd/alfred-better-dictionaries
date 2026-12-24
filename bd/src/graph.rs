@@ -21,13 +21,13 @@ pub const LOOKUP_INPUT: &str = "18D17FBB-4E03-4E94-9802-19E31E8C516C";
 /// The browser opener’s stable Alfred object ID.
 pub const LOOKUP_OPENER: &str = "07542750-62D5-4658-B992-090595513ACF";
 
-/// The router that opens a dictionary's own search.
+/// The shared lookup interface and its result dispatcher.
+pub const LOOKUP_UI: &str = "5A9E0001-0000-4000-8000-000000000001";
+pub const LOOKUP_DISPATCH: &str = "5A9E0002-0000-4000-8000-000000000002";
+/// The router removed when upgrading an older workflow.
 pub const ROUTER: &str = "F7170828-96FA-4241-A50B-974496E7A1FC";
 /// The object that speaks a pronunciation.
 pub const PRONOUNCE: &str = "4304F5B0-5EE4-4190-8C7A-3D3BF945DBD9";
-/// The object that shows a definition as text; installs from before it existed lack it.
-pub const TEXT_VIEW: &str = "5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3";
-
 /// The `.dict-factory-reset` script filter (a plain keyword in `bd` 0.9.0 and earlier).
 pub const RESET_KEYWORD: &str = "B1C33335-D970-4488-8953-913D6C7E3D6F";
 /// The script that runs the factory reset.
@@ -52,10 +52,9 @@ pub fn legacy_search_id(script: &str) -> Option<&str> {
         .filter(|id| !id.is_empty() && !id.contains(['"', '\n']))
 }
 
-/// Alfred’s Command modifier.
-pub const CMD: i64 = 1048576;
-/// Alfred’s Option modifier.
-pub const ALT: i64 = 524288;
+pub const KEYWORD: &str = "alfred.workflow.input.keyword";
+pub const SCRIPT_FILTER: &str = "alfred.workflow.input.scriptfilter";
+pub const ARGUMENT: &str = "alfred.workflow.utility.argument";
 
 #[derive(Debug)]
 pub struct Graph {
@@ -97,24 +96,35 @@ impl Graph {
         write_plist(&self.path, &Value::Dictionary(self.root.clone()))
     }
 
-    /// True if some script filter already searches the dictionary `id`: its script runs
-    /// [`search_script`], or ends with the id as scripts calling `search.sh` do.
+    /// Recognize scoped argument objects and script filters from earlier releases.
     pub fn has_search_for(&self, id: &str) -> bool {
         let current = search_script(id);
         let through_shell = format!("\"{id}\"");
+        self.objects().any(|object| {
+            if dictionary_id(object) == Some(id) {
+                return true;
+            }
+            if object.get("type").and_then(Value::as_string) != Some(SCRIPT_FILTER) {
+                return false;
+            }
+            object
+                .get("config")
+                .and_then(Value::as_dictionary)
+                .and_then(|c| c.get("script")?.as_string())
+                .map(str::trim_end)
+                .is_some_and(|script| {
+                    script.ends_with(&current) || script.ends_with(&through_shell)
+                })
+        })
+    }
+
+    fn objects(&self) -> impl Iterator<Item = &Dictionary> {
         self.root
             .get("objects")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_dictionary)
-            .filter(|o| {
-                o.get("type").and_then(Value::as_string)
-                    == Some("alfred.workflow.input.scriptfilter")
-            })
-            .filter_map(|o| o.get("config")?.as_dictionary()?.get("script")?.as_string())
-            .map(str::trim_end)
-            .any(|script| script.ends_with(&current) || script.ends_with(&through_shell))
     }
 
     fn arr(&mut self, key: &str) -> Result<&mut Vec<Value>> {
@@ -161,6 +171,30 @@ impl Graph {
         Ok(uid)
     }
 
+    pub fn new_keyword(&mut self, title: &str, note: &str) -> Result<String> {
+        self.add_object(KEYWORD, 1, Some(keyword_config(title)), Some(note))
+    }
+
+    /// Add a scoped argument on the next dictionary row and connect it to the shared UI.
+    pub fn add_dictionary_argument(&mut self, id: &str) -> Result<(String, i64)> {
+        let rows = self
+            .objects()
+            .filter(|o| dictionary_id(o).is_some())
+            .count();
+        let y = 750 + 140 * i64::try_from(rows)?;
+        let config = d(vec![
+            ("argument", s("{query}")),
+            ("passthroughargument", b(true)),
+            ("variables", Value::Dictionary(d(vec![("dict_id", s(id))]))),
+        ]);
+        let uid = self.add_object(ARGUMENT, 1, Some(config), Some(id))?;
+        self.set_pos(&uid, "xpos", 550)?;
+        self.set_pos(&uid, "ypos", y)?;
+        self.connect(&uid, LOOKUP_UI, 0, None)?;
+        Ok((uid, y))
+    }
+
+    #[cfg(test)]
     pub fn new_junction(&mut self) -> Result<String> {
         self.add_object("alfred.workflow.utility.junction", 1, None, None)
     }
@@ -190,6 +224,7 @@ impl Graph {
         )
     }
 
+    #[cfg(test)]
     pub fn new_script_filter(&mut self, title: &str, script: &str, note: &str) -> Result<String> {
         let c = d(vec![
             ("title", s(title)),
@@ -211,49 +246,13 @@ impl Graph {
             ("type", i(0)),
             ("withspace", b(true)),
         ]);
-        self.add_object("alfred.workflow.input.scriptfilter", 3, Some(c), Some(note))
+        self.add_object(SCRIPT_FILTER, 3, Some(c), Some(note))
     }
 
     /// True if some object has the id `uid`.
     pub fn has_object(&self, uid: &str) -> bool {
-        self.root
-            .get("objects")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_dictionary)
+        self.objects()
             .any(|o| o.get("uid").and_then(Value::as_string) == Some(uid))
-    }
-
-    fn object_mut(&mut self, uid: &str) -> Result<Option<&mut Dictionary>> {
-        Ok(self
-            .arr("objects")?
-            .iter_mut()
-            .filter_map(|o| o.as_dictionary_mut())
-            .find(|o| o.get("uid").and_then(|u| u.as_string()) == Some(uid)))
-    }
-
-    pub fn add_router_output(&mut self, router_uid: &str, output: &str) -> Result<(String, usize)> {
-        let out_uid = uuid::Uuid::new_v4().to_string().to_uppercase();
-        let cond = d(vec![
-            ("inputstring", s("{var:dict_id}")),
-            ("matchcasesensitive", b(false)),
-            ("matchmode", i(0)),
-            ("matchstring", s(output)),
-            ("outputlabel", s(output)),
-            ("uid", s(&out_uid)),
-        ]);
-        let router = self
-            .object_mut(router_uid)?
-            .context("router object missing")?;
-        let conds = router
-            .get_mut("config")
-            .and_then(|c| c.as_dictionary_mut())
-            .and_then(|c| c.get_mut("conditions"))
-            .and_then(|c| c.as_array_mut())
-            .context("router has no conditions")?;
-        conds.push(Value::Dictionary(cond));
-        Ok((out_uid, conds.len()))
     }
 
     pub fn connect(
@@ -296,6 +295,29 @@ impl Graph {
     }
 }
 
+pub fn keyword_config(title: &str) -> Dictionary {
+    d(vec![
+        ("keyword", s("")),
+        ("text", s(title)),
+        ("subtext", s("")),
+        ("argumenttype", i(1)),
+        ("withspace", b(true)),
+    ])
+}
+
+fn dictionary_id(object: &Dictionary) -> Option<&str> {
+    if object.get("type")?.as_string()? != ARGUMENT {
+        return None;
+    }
+    object
+        .get("config")?
+        .as_dictionary()?
+        .get("variables")?
+        .as_dictionary()?
+        .get("dict_id")?
+        .as_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +330,39 @@ mod tests {
     }
 
     #[test]
+    fn searches_match_scoped_arguments_and_legacy_filters() {
+        let mut g = empty();
+        g.root.insert(
+            "objects".into(),
+            Value::Array(vec![
+                Value::Dictionary(d(vec![
+                    ("type", s("alfred.workflow.utility.argument")),
+                    (
+                        "config",
+                        Value::Dictionary(d(vec![(
+                            "variables",
+                            Value::Dictionary(d(vec![("dict_id", s("new-book"))])),
+                        )])),
+                    ),
+                ])),
+                Value::Dictionary(d(vec![
+                    ("type", s("alfred.workflow.input.scriptfilter")),
+                    (
+                        "config",
+                        Value::Dictionary(d(vec![(
+                            "script",
+                            s("echo edited\n./search.sh \"$1\" \"old-book\"\n"),
+                        )])),
+                    ),
+                ])),
+            ]),
+        );
+        assert!(g.has_search_for("new-book"));
+        assert!(g.has_search_for("old-book"));
+        assert!(!g.has_search_for("book"));
+    }
+
+    #[test]
     fn plist_without_objects_is_an_error_not_a_panic() {
         let mut g = empty();
         assert!(g.new_junction().is_err());
@@ -315,7 +370,8 @@ mod tests {
         assert!(g.new_fallback("n", "t").is_err());
         assert!(g.new_script_filter("t", "s", "n").is_err());
         assert!(g.connect("a", "b", 0, None).is_err());
-        assert!(g.add_router_output("r", "o").is_err());
+        assert!(g.new_keyword("t", "n").is_err());
+        assert!(g.add_dictionary_argument("a").is_err());
         assert!(g.set_pos("a", "xpos", 1).is_err());
     }
 

@@ -4,16 +4,15 @@ use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
 use std::path::{Path, PathBuf};
 
-use crate::graph;
+use crate::graph::{self, Graph};
 use crate::store::{copy_atomic, sibling};
 
 /// Files that make up the workflow (besides `bd` itself).
 pub const FILES: &[&str] = &[
-    "AlfredExtraPane.app",
     "dict-entry.css",
-    "extra-pane-config.json",
     "icon.png",
     "info.plist",
+    UI_DIR,
     "lookup.sh",
     "README.md",
     "sayipa.sh",
@@ -22,8 +21,8 @@ pub const FILES: &[&str] = &[
 ];
 /// The workflow file whose settings belong to the installed copy; `upgrade` patches it instead of replacing it.
 const PLIST: &str = "info.plist";
-/// The bundled live-preview app, replaced as a whole directory on upgrade.
-const APP: &str = "AlfredExtraPane.app";
+/// The shared UI is installed as a directory.
+const UI_DIR: &str = "lookup.alfredui";
 /// Config keys that make up how a script object runs; they are patched together.
 const SCRIPT_KEYS: [&str; 5] = ["type", "scriptargtype", "escaping", "script", "scriptfile"];
 /// Further script-filter settings refreshed alongside `SCRIPT_KEYS`.
@@ -39,9 +38,21 @@ const BUNDLE_ID: &str = "mr.pennyworth.betterDicts";
 /// Written into every folder `bd package` builds; only a folder holding it may be emptied by a
 /// later build (an installed workflow also has `info.plist` and `bd`). Not part of the export.
 pub const PACKAGE_MARKER: &str = ".bd-package";
-/// Left behind by older versions. The old `alfred-dict-server` is not listed: it marks a server
-/// that may still run, so migration removes it once it has stopped that server.
-const OBSOLETE: &[&str] = &["pyapp", "uv", "sayipa.py", "lib.sh", "jq", "mkapps.sh"];
+/// Retired workflow files are removed after migration finishes.
+const OBSOLETE: &[&str] = &[
+    "pyapp",
+    "uv",
+    "sayipa.py",
+    "lib.sh",
+    "jq",
+    "mkapps.sh",
+    "AlfredExtraPane.app",
+    "AlfredExtraPane.app.new",
+    "AlfredExtraPane.app.old",
+    "extra-pane-config.json",
+    "extra-pane-config.json.new",
+    "extra-pane-config.json.old",
+];
 
 fn dict(v: &mut Value) -> Result<&mut Dictionary> {
     v.as_dictionary_mut().context("not a dictionary")
@@ -51,17 +62,36 @@ fn uid_of(o: &Value) -> Option<String> {
     o.as_dictionary()?.get("uid")?.as_string().map(String::from)
 }
 
-/// Strip what Alfred must not export: `noexport` objects, their connections,
-/// variables flagged "don't export", all but the first router condition; add the readme.
-pub fn make_export_ready(wf: &mut Value, readme: &str) -> Result<()> {
+/// Remove objects with their canvas metadata and all incoming and outgoing connections.
+fn remove_objects(root: &mut Dictionary, removed: &[&str]) {
+    if let Some(Value::Array(objects)) = root.get_mut("objects") {
+        objects.retain(|o| !uid_of(o).is_some_and(|uid| removed.contains(&uid.as_str())));
+    }
+    if let Some(Value::Dictionary(ui)) = root.get_mut("uidata") {
+        for uid in removed {
+            ui.remove(uid);
+        }
+    }
+    if let Some(Value::Dictionary(conns)) = root.get_mut("connections") {
+        for uid in removed {
+            conns.remove(uid);
+        }
+        for (_, list) in conns.iter_mut() {
+            if let Value::Array(edges) = list {
+                edges.retain(|edge| !removed.iter().any(|uid| connects_to(edge, uid)));
+            }
+        }
+    }
+}
+
+/// Strip local objects, clear the variable export exclusions, and embed the README.
+fn make_export_ready(wf: &mut Value, readme: &str) -> Result<()> {
     let root = dict(wf)?;
     root.insert("variablesdontexport".into(), Value::Array(vec![]));
-    let uidata = root
+    let local: Vec<String> = root
         .get("uidata")
-        .and_then(|v| v.as_dictionary())
+        .and_then(Value::as_dictionary)
         .context("uidata")?
-        .clone();
-    let noexport: Vec<String> = uidata
         .iter()
         .filter(|(_, d)| {
             d.as_dictionary()
@@ -69,51 +99,7 @@ pub fn make_export_ready(wf: &mut Value, readme: &str) -> Result<()> {
         })
         .map(|(k, _)| k.clone())
         .collect();
-    let routers: Vec<String> = uidata
-        .iter()
-        .filter(|(_, d)| {
-            d.as_dictionary()
-                .and_then(|d| d.get("note"))
-                .and_then(|n| n.as_string())
-                == Some("router")
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
-    if let Some(Value::Dictionary(u)) = root.get_mut("uidata") {
-        for k in &noexport {
-            u.remove(k);
-        }
-    }
-    if let Some(Value::Dictionary(c)) = root.get_mut("connections") {
-        for k in &noexport {
-            c.remove(k);
-        }
-        for (_, list) in c.iter_mut() {
-            if let Value::Array(a) = list {
-                a.retain(|ci| {
-                    !ci.as_dictionary()
-                        .and_then(|d| d.get("destinationuid"))
-                        .and_then(|u| u.as_string())
-                        .is_some_and(|u| noexport.iter().any(|n| n == u))
-                });
-            }
-        }
-    }
-    if let Some(Value::Array(objs)) = root.get_mut("objects") {
-        objs.retain(|o| !uid_of(o).is_some_and(|u| noexport.contains(&u)));
-        for o in objs.iter_mut() {
-            if uid_of(o).is_some_and(|u| routers.contains(&u)) {
-                if let Some(Value::Array(conds)) = o
-                    .as_dictionary_mut()
-                    .and_then(|d| d.get_mut("config"))
-                    .and_then(|c| c.as_dictionary_mut())
-                    .and_then(|c| c.get_mut("conditions"))
-                {
-                    conds.truncate(1);
-                }
-            }
-        }
-    }
+    remove_objects(root, &local.iter().map(String::as_str).collect::<Vec<_>>());
     root.insert("readme".into(), Value::String(readme.into()));
     Ok(())
 }
@@ -138,32 +124,88 @@ fn copy_recursive(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Replace `to` with a copy of `from`: copy to a sibling, then swap, restoring the old one if the swap fails.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stage the complete directory beside its destination before publishing it.
 fn replace_dir(from: &Path, to: &Path) -> Result<()> {
     let new = sibling(to, "new");
     let old = sibling(to, "old");
-    // a run stopped between the two renames left the installed copy only as `.old`
+    // Recover the prior copy if an earlier attempt stopped between renames.
     if std::fs::symlink_metadata(to).is_err() && std::fs::symlink_metadata(&old).is_ok() {
         std::fs::rename(&old, to).with_context(|| format!("restoring {}", to.display()))?;
     }
-    let _ = std::fs::remove_dir_all(&new);
-    let _ = std::fs::remove_dir_all(&old);
-    if let Err(e) = copy_recursive(from, &new) {
-        let _ = std::fs::remove_dir_all(&new);
+    remove_entry(&new)?;
+    remove_entry(&old)?;
+    let install = || -> Result<()> {
+        copy_recursive(from, &new)?;
+        if std::fs::symlink_metadata(to).is_ok() {
+            swap_dir(&new, to, &old)?;
+        } else {
+            std::fs::rename(&new, to)?;
+        }
+        Ok(())
+    };
+    let result = install().with_context(|| format!("installing {}", to.display()));
+    let cleanup = remove_entry(&new);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn swap_dir(new: &Path, to: &Path, _old: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let new = std::ffi::CString::new(new.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: Both paths are valid NUL-terminated strings.
+    let status = unsafe { libc::renamex_np(new.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
+    std::fs::rename(to, old)?;
+    if let Err(e) = std::fs::rename(new, to) {
+        let _ = std::fs::rename(old, to);
         return Err(e);
     }
-    let had_old = std::fs::symlink_metadata(to).is_ok();
-    if had_old {
-        std::fs::rename(to, &old).with_context(|| format!("moving aside {}", to.display()))?;
+    remove_entry(old)
+}
+
+fn check_sources(repo: &Path) -> Result<()> {
+    let missing: Vec<_> = FILES
+        .iter()
+        .copied()
+        .filter(|f| {
+            let path = repo.join(f);
+            if *f == UI_DIR {
+                let is_regular = |p| std::fs::symlink_metadata(p).is_ok_and(|meta| meta.is_file());
+                !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+                    || !is_regular(path.join("ui.json"))
+                    || !is_regular(path.join("ui.sh"))
+            } else {
+                !path.is_file()
+            }
+        })
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "{} is missing {}; nothing was changed",
+            repo.display(),
+            missing.join(", ")
+        );
     }
-    if let Err(e) = std::fs::rename(&new, to) {
-        if had_old {
-            let _ = std::fs::rename(&old, to);
-        }
-        let _ = std::fs::remove_dir_all(&new);
-        return Err(e).with_context(|| format!("installing {}", to.display()));
-    }
-    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -198,6 +240,7 @@ fn check_package_out(repo: &Path, out: &Path) -> Result<()> {
 /// `bd package <repo> <out_dir>`: `<out_dir>` becomes the exportable workflow folder.
 pub fn package(repo: &Path, out: &Path) -> Result<()> {
     check_package_out(repo, out)?;
+    check_sources(repo)?;
     match std::fs::remove_dir_all(out) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(e).with_context(|| format!("emptying {}", out.display()));
@@ -277,10 +320,17 @@ fn find_installed() -> Option<PathBuf> {
     None
 }
 
-/// The script that prints an entry's text, and the Text View that shows it.
-const TEXT_VIEW_OBJECTS: [&str; 2] = [
+/// Objects retired by the shared lookup interface.
+const RETIRED_OBJECTS: &[&str] = &[
+    "31F0971B-EEAC-47C1-8132-C34467C22DD3",
+    graph::ROUTER,
+    "144E72F0-97B5-44B6-BFB2-163409B9019B",
+    "761778DB-3FD1-4498-9E85-CDE066A12538",
+    "CE509E43-D9A7-4B99-AFA6-6FEEB4D26442",
+    "EAFA3DE4-7416-4CD3-94A2-91E6A70F554B",
     "5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3",
     "B2E8C4A6-1D93-4F57-A0B8-6C3E9F1A7D52",
+    "96B75A90-A8B0-4B61-85E7-91F01F0835E3",
 ];
 
 fn find_object<'a>(root: &'a Dictionary, uid: &str) -> Option<&'a Value> {
@@ -332,81 +382,122 @@ fn connects_to(c: &Value, destination: &str) -> bool {
         == Some(destination)
 }
 
-fn has_modifier(c: &Value, modifiers: i64) -> bool {
-    c.as_dictionary()
-        .and_then(|c| c.get("modifiers"))
-        .and_then(Value::as_signed_integer)
-        == Some(modifiers)
+/// Identify the exact script bodies generated by the two previous search implementations.
+fn generated_search_id(script: &str) -> Option<&str> {
+    script
+        .trim_end()
+        .strip_prefix("exec ./bd search \"")
+        .and_then(|s| s.strip_suffix("\" \"$1\""))
+        .or_else(|| graph::legacy_search_id(script))
+        .filter(|id| crate::store::is_safe_id(id) && !id.contains(['"', '\n']))
 }
 
-/// Whether `object` searches a dictionary: the combined lookup, a script filter running a
-/// dictionary's search, or the release's script-filter layout template.
-fn is_dictionary_search(object: &Value, new_root: &Dictionary) -> bool {
-    if object_type(object) != Some("alfred.workflow.input.scriptfilter") {
-        return false;
+/// Convert the stock lookup or a generated search while preserving its identity and display settings.
+fn convert_search(object: &mut Value) -> Option<(String, Option<String>)> {
+    if object_type(object)? != graph::SCRIPT_FILTER {
+        return None;
     }
-    let Some(uid) = uid_of(object) else {
-        return false;
+    let uid = uid_of(object)?;
+    let object = object.as_dictionary_mut()?;
+    let config = object.get("config")?.as_dictionary()?;
+    let dictionary = if uid == graph::LOOKUP_INPUT {
+        None
+    } else {
+        for (key, generated) in [("type", 0), ("scriptargtype", 1)] {
+            if config
+                .get(key)
+                .and_then(Value::as_signed_integer)
+                .is_some_and(|value| value != generated)
+            {
+                return None;
+            }
+        }
+        Some(generated_search_id(config.get("script")?.as_string()?)?.to_owned())
     };
-    let script = object
-        .as_dictionary()
-        .and_then(|o| o.get("config")?.as_dictionary()?.get("script")?.as_string());
-    let template = new_root
-        .get("uidata")
-        .and_then(Value::as_dictionary)
-        .and_then(|u| u.get(&uid)?.as_dictionary()?.get("note")?.as_string())
-        .is_some_and(|note| note.starts_with("layout template"));
-    uid == graph::LOOKUP_INPUT
-        || template
-        || script.is_some_and(|s| s.contains("bd search ") || s.contains("search.sh "))
+    let title = config
+        .get("title")
+        .and_then(Value::as_string)
+        .unwrap_or_default();
+    let mut keyword = graph::keyword_config(title);
+    for key in ["keyword", "subtext", "withspace"] {
+        if let Some(value) = config.get(key) {
+            keyword.insert(key.into(), value.clone());
+        }
+    }
+    object.insert("type".into(), graph::KEYWORD.into());
+    object.insert("version".into(), Value::Integer(1.into()));
+    object.insert("config".into(), Value::Dictionary(keyword));
+    Some((uid, dictionary))
 }
 
-/// Give an installed workflow the Text View objects, and wire Option-Return from every
-/// dictionary search whose Command-Return plays the pronunciation and whose Option is free.
-fn add_text_view(wf: &mut Value, new: &Value) -> Result<()> {
-    let [action, _] = TEXT_VIEW_OBJECTS;
-    let root = dict(wf)?;
-    let Some(new_root) = new
-        .as_dictionary()
-        .filter(|n| find_object(n, action).is_some())
-    else {
+/// Attach existing search triggers to the shared interface and remove the retired graph.
+fn update_lookup_graph(wf: &mut Graph, release: &Dictionary) -> Result<()> {
+    if find_object(release, graph::LOOKUP_UI).is_none() {
         return Ok(());
-    };
-    add_objects(root, new_root, &TEXT_VIEW_OBJECTS);
-    let speakers: Vec<String> = new_root
-        .get("objects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    }
+    add_objects(
+        &mut wf.root,
+        release,
+        &[graph::LOOKUP_UI, graph::LOOKUP_DISPATCH],
+    );
+    remove_objects(&mut wf.root, RETIRED_OBJECTS);
+    let objects = wf
+        .root
+        .get_mut("objects")
+        .and_then(Value::as_array_mut)
+        .context("objects")?;
+    let feeders: Vec<_> = objects
+        .iter()
         .filter(|o| {
-            o.as_dictionary().and_then(|o| {
-                o.get("config")?
-                    .as_dictionary()?
-                    .get("scriptfile")?
-                    .as_string()
-            }) == Some("sayipa.sh")
+            matches!(
+                object_type(o),
+                Some(
+                    "alfred.workflow.trigger.hotkey"
+                        | "alfred.workflow.trigger.fallback"
+                        | "alfred.workflow.utility.junction"
+                )
+            )
         })
         .filter_map(uid_of)
         .collect();
-    let searches: Vec<String> = root
-        .get("objects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|o| is_dictionary_search(o, new_root))
-        .filter_map(uid_of)
-        .collect();
-    if let Some(Value::Dictionary(conns)) = root.get_mut("connections") {
-        for (src, list) in conns.iter_mut() {
-            let Value::Array(list) = list else { continue };
-            let speaks = list
-                .iter()
-                .any(|c| has_modifier(c, graph::CMD) && speakers.iter().any(|s| connects_to(c, s)));
-            let taken = list
-                .iter()
-                .any(|c| connects_to(c, action) || has_modifier(c, graph::ALT));
-            if speaks && !taken && searches.contains(src) {
-                list.push(connection(action, graph::ALT));
+    let converted: Vec<_> = objects.iter_mut().filter_map(convert_search).collect();
+    let mut targets = std::collections::HashMap::new();
+    for (uid, dictionary) in converted {
+        let target = match dictionary {
+            Some(id) => wf.add_dictionary_argument(&id)?.0,
+            None => graph::LOOKUP_UI.to_owned(),
+        };
+        let conns = wf
+            .root
+            .get_mut("connections")
+            .and_then(Value::as_dictionary_mut)
+            .context("connections")?;
+        if let Some(Value::Array(edges)) = conns.get_mut(&uid) {
+            edges.retain(|edge| {
+                ![graph::LOOKUP_OPENER, graph::PRONOUNCE]
+                    .iter()
+                    .any(|old| connects_to(edge, old))
+            });
+        }
+        wf.connect(&uid, &target, 0, None)?;
+        targets.insert(uid, target);
+    }
+    let conns = wf
+        .root
+        .get_mut("connections")
+        .and_then(Value::as_dictionary_mut)
+        .context("connections")?;
+    for feeder in feeders {
+        let Some(edges) = conns.get_mut(&feeder).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for edge in edges.iter_mut().filter_map(Value::as_dictionary_mut) {
+            if let Some(target) = edge
+                .get("destinationuid")
+                .and_then(Value::as_string)
+                .and_then(|uid| targets.get(uid))
+            {
+                edge.insert("destinationuid".into(), target.as_str().into());
             }
         }
     }
@@ -528,189 +619,65 @@ fn add_reset_notification(root: &mut Dictionary, new_root: &Dictionary) {
     }
 }
 
-// The argument object identifies the two-stage lookup route in older plists.
-const LEGACY_LOOKUP_DEST: &str = "31F0971B-EEAC-47C1-8132-C34467C22DD3";
-
-fn update_legacy_lookup(root: &mut Dictionary) {
-    let Some(edges) = root
-        .get_mut("connections")
-        .and_then(Value::as_dictionary_mut)
-        .and_then(|c| c.get_mut(graph::LOOKUP_INPUT))
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    let default_to = |edge: &Dictionary, dest| {
-        edge.get("modifiers").and_then(Value::as_signed_integer) == Some(0)
-            && edge.get("destinationuid").and_then(Value::as_string) == Some(dest)
-    };
-    if edges
-        .iter()
-        .filter_map(Value::as_dictionary)
-        .any(|edge| default_to(edge, graph::LOOKUP_OPENER))
-    {
-        return;
-    }
-    if let Some(edge) = edges
-        .iter_mut()
-        .filter_map(Value::as_dictionary_mut)
-        .find(|edge| default_to(edge, LEGACY_LOOKUP_DEST))
-    {
-        edge.insert("destinationuid".into(), graph::LOOKUP_OPENER.into());
-    }
-}
-
-/// Point a dictionary's own search object at `bd`, if its script is still the generated one.
-fn update_dictionary_search(config: &mut Dictionary) {
-    if let Some(id) = config
-        .get("script")
-        .and_then(Value::as_string)
-        .and_then(graph::legacy_search_id)
-    {
-        let script = graph::search_script(id);
-        config.insert("script".into(), Value::String(script));
-    }
-}
-
-/// Give the layout templates (the router output and the objects whose positions `bd import`
-/// copies, found by note) the release's names.
-fn update_templates(root: &mut Dictionary, new: &Dictionary) {
-    const PREFIX: &str = "layout template";
-    let text = |d: &Dictionary, k: &str| d.get(k).and_then(Value::as_string).map(str::to_owned);
-    let Some(new_ui) = new.get("uidata").and_then(Value::as_dictionary) else {
-        return;
-    };
-    let notes: Vec<(&String, String)> = new_ui
-        .iter()
-        .filter_map(|(uid, d)| Some((uid, text(d.as_dictionary()?, "note")?)))
-        .filter(|(_, note)| note.starts_with(PREFIX))
-        .collect();
-    if let Some(Value::Dictionary(ui)) = root.get_mut("uidata") {
-        for (uid, note) in &notes {
-            if let Some(Value::Dictionary(d)) = ui.get_mut(uid) {
-                d.insert("note".into(), Value::String(note.clone()));
-            }
-        }
-    }
-    let new_objs = new.get("objects").and_then(Value::as_array);
-    let Some(Value::Array(objs)) = root.get_mut("objects") else {
-        return;
-    };
-    for o in objs.iter_mut() {
-        let Some(uid) = uid_of(o) else { continue };
-        let Some(nc) = new_objs
-            .and_then(|l| l.iter().find(|n| uid_of(n).as_deref() == Some(&uid)))
-            .and_then(|n| n.as_dictionary()?.get("config")?.as_dictionary())
-        else {
-            continue;
-        };
-        let Some(Value::Dictionary(oc)) = o.as_dictionary_mut().and_then(|d| d.get_mut("config"))
-        else {
-            continue;
-        };
-        if notes.iter().any(|(u, _)| **u == uid) {
-            for k in ["text", "title"] {
-                if let Some(v) = text(nc, k).filter(|_| oc.contains_key(k)) {
-                    oc.insert(k.into(), Value::String(v));
-                }
-            }
-        }
-        // the router's template output, matched by the output's own uid
-        let (Some(Value::Array(old)), Some(latest)) = (
-            oc.get_mut("conditions"),
-            nc.get("conditions").and_then(Value::as_array),
-        ) else {
-            continue;
-        };
-        for c in old.iter_mut().filter_map(Value::as_dictionary_mut) {
-            let Some(n) = latest
-                .iter()
-                .filter_map(Value::as_dictionary)
-                .find(|n| text(n, "uid") == text(c, "uid"))
-                .filter(|n| text(n, "outputlabel").is_some_and(|l| l.starts_with(PREFIX)))
-            else {
+/// Update the installed graph and scripts while retaining local settings.
+fn patch_plist(path: &Path, new: &Value) -> Result<()> {
+    let mut wf = Graph::load(path)?;
+    let original = wf.root.clone();
+    let release = new
+        .as_dictionary()
+        .context("release plist is not a dictionary")?;
+    update_lookup_graph(&mut wf, release)?;
+    update_reset_keyword(&mut wf.root, release);
+    if let Some(Value::Array(objects)) = wf.root.get_mut("objects") {
+        for object in objects {
+            let Some(latest) = uid_of(object).and_then(|uid| find_object(release, &uid)) else {
                 continue;
             };
-            for k in ["matchstring", "outputlabel"] {
-                if let Some(v) = n.get(k) {
-                    c.insert(k.into(), v.clone());
-                }
-            }
-        }
-    }
-}
-
-/// Make an installed workflow's own plist use the new scripts and objects, keeping every
-/// dictionary, keyword and hotkey it holds. Callers hold [`graph::lock_workflow`].
-fn patch_plist(path: &Path, new: &Value) -> Result<()> {
-    let mut wf = Value::from_file(path)?;
-    let new_objs: Vec<Value> = new
-        .as_dictionary()
-        .and_then(|d| d.get("objects"))
-        .and_then(|o| o.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if let Some(Value::Array(objs)) = dict(&mut wf)?.get_mut("objects") {
-        for o in objs.iter_mut() {
-            let Some(uid) = uid_of(o) else { continue };
-            let Some(n) = new_objs.iter().find(|n| uid_of(n).as_deref() == Some(&uid)) else {
-                // an object `bd import` added, under an id of its own
-                if let Some(config) = o
+            let (Some(config), Some(new_config)) = (
+                object
                     .as_dictionary_mut()
                     .and_then(|d| d.get_mut("config"))
-                    .and_then(Value::as_dictionary_mut)
-                {
-                    update_dictionary_search(config);
-                }
-                continue;
-            };
-            let (Some(oc), Some(nc)) = (
-                o.as_dictionary_mut()
-                    .and_then(|d| d.get_mut("config"))
-                    .and_then(|c| c.as_dictionary_mut()),
-                n.as_dictionary()
+                    .and_then(Value::as_dictionary_mut),
+                latest
+                    .as_dictionary()
                     .and_then(|d| d.get("config"))
-                    .and_then(|c| c.as_dictionary()),
+                    .and_then(Value::as_dictionary),
             ) else {
                 continue;
             };
-            if !(oc.contains_key("script") || oc.contains_key("scriptfile")) {
+            if !(config.contains_key("script") || config.contains_key("scriptfile")) {
                 continue;
             }
-            // How the script runs is replaced as a unit so type, arguments and body never disagree.
-            for k in SCRIPT_KEYS {
-                match nc.get(k) {
-                    Some(v) => {
-                        oc.insert(k.into(), v.clone());
+            // Refresh the script body, interpreter and input settings together.
+            for key in SCRIPT_KEYS {
+                match new_config.get(key) {
+                    Some(value) => {
+                        config.insert(key.into(), value.clone());
                     }
                     None => {
-                        oc.remove(k);
+                        config.remove(key);
                     }
                 }
             }
-            for k in FILTER_KEYS {
-                if let Some(v) = nc.get(k) {
-                    oc.insert(k.into(), v.clone());
+            for key in FILTER_KEYS {
+                if let Some(value) = new_config.get(key) {
+                    config.insert(key.into(), value.clone());
                 }
             }
         }
     }
-    update_legacy_lookup(dict(&mut wf)?);
-    if let Some(new_root) = new.as_dictionary() {
-        let root = dict(&mut wf)?;
-        update_reset_keyword(root, new_root);
-        name_reset_keyword(root);
-        update_import_notification(root, new_root);
-        add_reset_notification(root, new_root);
-        update_templates(root, new_root);
-    }
-    add_text_view(&mut wf, new)?;
-    for k in ["version", "createdby", "webaddress"] {
-        if let Some(v) = new.as_dictionary().and_then(|d| d.get(k)) {
-            dict(&mut wf)?.insert(k.into(), v.clone());
+    name_reset_keyword(&mut wf.root);
+    update_import_notification(&mut wf.root, release);
+    add_reset_notification(&mut wf.root, release);
+    for key in ["version", "createdby", "webaddress"] {
+        if let Some(value) = release.get(key) {
+            wf.root.insert(key.into(), value.clone());
         }
     }
-    graph::write_plist(path, &wf)
+    if wf.root != original {
+        wf.save()?;
+    }
+    Ok(())
 }
 
 /// `bd upgrade <repo> [workflow_dir]`: refresh every workflow file, then patch the plist (so it
@@ -745,19 +712,7 @@ pub fn upgrade<T>(
             found.as_deref().unwrap_or("no bundle id")
         );
     }
-    // every source file is checked first, so an incomplete checkout cannot leave a mixed install
-    let missing: Vec<&str> = FILES
-        .iter()
-        .copied()
-        .filter(|f| *f != APP && !repo.join(f).is_file())
-        .collect();
-    if !missing.is_empty() {
-        bail!(
-            "{} is missing {}; nothing was changed",
-            repo.display(),
-            missing.join(", ")
-        );
-    }
+    check_sources(repo)?;
     let new = Value::from_file(repo.join(PLIST))?;
     let prepared = prepare(&dest)?;
     let ver = new
@@ -767,21 +722,13 @@ pub fn upgrade<T>(
         .unwrap_or("new")
         .to_string();
     println!("Upgrading {} -> {ver}", dest.display());
-    // held from the first file installed to the last plist patched, so two upgrades of one
-    // folder never share the app's `.new`/`.old` staging copies
+    // Serialize file installation and graph edits for this workflow.
     let wf_lock = graph::lock_workflow(&dest)?;
     for f in FILES.iter().filter(|f| **f != PLIST) {
         let from = repo.join(f);
         let to = dest.join(f);
-        if *f == APP {
-            if from.exists() {
-                replace_dir(&from, &to)?;
-            } else {
-                println!(
-                    "  {APP} not in {}; left the installed copy as is",
-                    repo.display()
-                );
-            }
+        if *f == UI_DIR {
+            replace_dir(&from, &to)?;
             continue;
         }
         if USER_EDITABLE.contains(f) && to.is_file() && std::fs::read(&to)? != std::fs::read(&from)?
@@ -807,15 +754,52 @@ pub fn upgrade<T>(
     }
     drop(wf_lock);
     migrate(&dest, prepared)?;
-    for o in OBSOLETE {
-        let p = dest.join(o);
-        if p.is_dir() {
-            let _ = std::fs::remove_dir_all(&p);
-        } else if p.exists() {
-            let _ = std::fs::remove_file(&p);
-        }
+    let _wf_lock = graph::lock_workflow(&dest)?;
+    #[cfg(target_os = "macos")]
+    stop_old_pane(&dest)?;
+    for name in OBSOLETE {
+        let path = dest.join(name);
+        remove_entry(&path).with_context(|| format!("removing {}", path.display()))?;
     }
     println!("Done. Existing dictionaries, keywords and hotkeys are untouched.");
+    Ok(())
+}
+
+/// Stop a retired pane only when macOS confirms its executable is inside this workflow.
+#[cfg(target_os = "macos")]
+fn stop_old_pane(dest: &Path) -> Result<()> {
+    let dest = dest.canonicalize()?;
+    // SAFETY: A null buffer with zero size asks macOS for the process count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Ok(());
+    }
+    let mut pids = vec![0; count as usize + 64];
+    let size = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice()))?;
+    // SAFETY: The PID buffer is writable for exactly size bytes.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(filled.max(0) as usize);
+    for pid in pids.into_iter().filter(|pid| *pid > 0) {
+        let Some(exe) = crate::legacy_server::executable_path(pid) else {
+            continue;
+        };
+        if !exe
+            .file_name()
+            .is_some_and(|name| name == "AlfredExtraPane")
+            || !exe.canonicalize().is_ok_and(|path| path.starts_with(&dest))
+            || crate::legacy_server::executable_path(pid).as_deref() != Some(&exe)
+        {
+            continue;
+        }
+        // SAFETY: The positive PID and its executable path identify the destination's pane.
+        let status = unsafe { libc::kill(pid, libc::SIGTERM) };
+        if status != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(err).context("stopping the old preview pane");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -844,8 +828,7 @@ fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_text_view, package, patch_plist, pref_roots, replace_dir, uid_of, upgrade, BUNDLE_ID,
-        FILES, PLIST, TEXT_VIEW_OBJECTS,
+        package, patch_plist, pref_roots, replace_dir, uid_of, upgrade, BUNDLE_ID, FILES, PLIST,
     };
     use plist::Value;
     use std::path::{Path, PathBuf};
@@ -853,137 +836,6 @@ mod tests {
     fn plist(xml: &str) -> Value {
         let doc = format!("<?xml version=\"1.0\"?><plist version=\"1.0\">{xml}</plist>");
         Value::from_reader_xml(doc.as_bytes()).unwrap()
-    }
-
-    fn conn(dst: &str, modifiers: i64) -> String {
-        format!("<dict><key>destinationuid</key><string>{dst}</string><key>modifiers</key><integer>{modifiers}</integer></dict>")
-    }
-
-    #[test]
-    fn upgrade_adds_the_text_view_once_and_wires_only_dictionary_searches() {
-        let [action, view] = TEXT_VIEW_OBJECTS;
-        let obj = |uid: &str| format!("<dict><key>uid</key><string>{uid}</string></dict>");
-        let typed = |uid: &str, kind: &str, script: &str| {
-            format!("<dict><key>uid</key><string>{uid}</string><key>type</key><string>alfred.workflow.input.{kind}</string><key>config</key><dict><key>script</key><string>{script}</string></dict></dict>")
-        };
-        let search = crate::graph::search_script("a");
-        let to = |edges: &[(&str, i64)]| edges.iter().map(|(d, m)| conn(d, *m)).collect::<String>();
-        let cmd = crate::graph::CMD;
-        let speaks = to(&[("IPA", cmd), ("OPEN", 0)]);
-        let old = plist(&format!(
-            "<dict><key>objects</key><array>{}{}{}{}{}{}</array><key>uidata</key><dict/><key>connections</key><dict><key>S1</key><array>{speaks}</array><key>S2</key><array>{speaks}</array><key>S3</key><array>{}</array><key>DATA</key><array>{speaks}</array><key>OTHER</key><array>{speaks}</array><key>TAKEN</key><array>{}</array><key>ELSE</key><array>{}</array></dict></dict>",
-            typed("S1", "scriptfilter", &search),
-            typed("S2", "scriptfilter", "./search.sh q a"),
-            typed("S3", "scriptfilter", &search),
-            typed("DATA", "keyword", &search),
-            typed("OTHER", "scriptfilter", "echo mine"),
-            typed("TAKEN", "scriptfilter", &search),
-            to(&[("OPEN", 0)]),
-            to(&[("IPA", cmd), ("MINE", crate::graph::ALT)]),
-            to(&[("MINE", cmd)]),
-        ));
-        let speaker = "<dict><key>uid</key><string>IPA</string><key>config</key><dict><key>scriptfile</key><string>sayipa.sh</string></dict></dict>";
-        let new = plist(&format!(
-            "<dict><key>objects</key><array>{speaker}{}{}</array><key>uidata</key><dict><key>{action}</key><dict><key>note</key><string>Show definition as text</string></dict><key>{view}</key><dict/></dict><key>connections</key><dict><key>{action}</key><array>{}</array><key>{view}</key><array/></dict></dict>",
-            obj(action), obj(view), conn(view, 0)
-        ));
-        let mut wf = old.clone();
-        add_text_view(&mut wf, &new).unwrap();
-        add_text_view(&mut wf, &new).unwrap();
-        let root = wf.as_dictionary().unwrap();
-        assert_eq!(root["objects"].as_array().unwrap().len(), 8);
-        let uidata = root["uidata"].as_dictionary().unwrap();
-        assert!(uidata.contains_key(action) && uidata.contains_key(view));
-        let conns = root["connections"].as_dictionary().unwrap();
-        let alt_to_action = |src: &str| {
-            conns[src]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|c| {
-                    let c = c.as_dictionary().unwrap();
-                    c["destinationuid"].as_string() == Some(action)
-                        && c["modifiers"].as_signed_integer() == Some(524288)
-                })
-                .count()
-        };
-        for (src, wired) in [
-            ("S1", 1),
-            ("S2", 1),
-            ("S3", 0),
-            ("DATA", 0),
-            ("OTHER", 0),
-            ("TAKEN", 0),
-            ("ELSE", 0),
-        ] {
-            assert_eq!(alt_to_action(src), wired, "{src}");
-        }
-        assert_eq!(conns[action].as_array().unwrap().len(), 1);
-        // the Text View alone was deleted: it comes back, the action is not duplicated
-        let mut cut = wf.clone();
-        if let Value::Array(o) = cut.as_dictionary_mut().unwrap().get_mut("objects").unwrap() {
-            o.retain(|o| uid_of(o).as_deref() != Some(view));
-        }
-        add_text_view(&mut cut, &new).unwrap();
-        assert_eq!(
-            cut.as_dictionary().unwrap()["objects"]
-                .as_array()
-                .unwrap()
-                .len(),
-            8
-        );
-        // a plist whose release lacks the objects is left alone
-        let mut bare = old.clone();
-        add_text_view(&mut bare, &old).unwrap();
-        assert_eq!(bare, old);
-    }
-
-    #[test]
-    fn upgrading_the_old_lookup_route_keeps_the_factory_backup_usable() {
-        let t = Tmp::new();
-        let workflow = &t.0;
-        let latest = Value::from_reader_xml(include_bytes!("../../info.plist").as_slice()).unwrap();
-        let mut old = latest.clone().into_dictionary().unwrap();
-        let edges = old
-            .get_mut("connections")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap();
-        let legacy = plist(&conn(super::LEGACY_LOOKUP_DEST, 0));
-        edges.insert(
-            crate::graph::LOOKUP_INPUT.into(),
-            Value::Array(vec![legacy]),
-        );
-        let backup = workflow.join("info.plist.orig");
-        Value::Dictionary(old).to_file_xml(&backup).unwrap();
-        latest.to_file_xml(workflow.join("info.plist")).unwrap();
-        patch_plist(&backup, &latest).unwrap();
-        let data =
-            crate::store::DataDir::create(workflow.join("Workflow Data").join(BUNDLE_ID)).unwrap();
-        crate::reset::run(&data, workflow).unwrap();
-    }
-
-    #[test]
-    fn patching_an_installed_plist_adds_the_text_view() {
-        let [action, view] = TEXT_VIEW_OBJECTS;
-        let obj = |uid: &str| format!("<dict><key>uid</key><string>{uid}</string></dict>");
-        let old = plist("<dict><key>objects</key><array/><key>uidata</key><dict/><key>connections</key><dict/></dict>");
-        let new = plist(&format!(
-            "<dict><key>objects</key><array>{}{}</array><key>uidata</key><dict/><key>connections</key><dict/><key>version</key><string>9</string></dict>",
-            obj(action), obj(view)
-        ));
-        let path = std::env::temp_dir().join(format!("bd-patch-{}.plist", uuid::Uuid::new_v4()));
-        old.to_file_xml(&path).unwrap();
-        patch_plist(&path, &new).unwrap();
-        let got = Value::from_file(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(
-            got.as_dictionary().unwrap()["objects"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
     }
 
     #[test]
@@ -1008,18 +860,294 @@ mod tests {
     const BEFORE: &[u8] = include_bytes!("../testdata/info-before-direct-bd.plist");
     const LATEST: &[u8] = include_bytes!("../../info.plist");
 
-    #[test]
-    fn an_upgraded_install_takes_the_new_template_names_and_can_still_import() {
-        let t = Tmp::new();
-        let (wf, ..) = upgraded_install(&t, 2);
-        let text = format!("{wf:?}");
-        assert!(!text.to_lowercase().contains("dummy"), "{text}");
-        let [action, _] = TEXT_VIEW_OBJECTS;
-        let template = "CE509E43-D9A7-4B99-AFA6-6FEEB4D26442";
-        for src in [crate::graph::LOOKUP_INPUT, template] {
-            assert_eq!(edges(&wf, src, action), 1, "{src}");
+    const V011: &[u8] = include_bytes!("../testdata/info-0.11.0.plist");
+    const UI: &str = "5A9E0001-0000-4000-8000-000000000001";
+    const DISPATCH: &str = "5A9E0002-0000-4000-8000-000000000002";
+    const REMOVED: &[&str] = &[
+        "31F0971B-EEAC-47C1-8132-C34467C22DD3",
+        "F7170828-96FA-4241-A50B-974496E7A1FC",
+        "144E72F0-97B5-44B6-BFB2-163409B9019B",
+        "761778DB-3FD1-4498-9E85-CDE066A12538",
+        "CE509E43-D9A7-4B99-AFA6-6FEEB4D26442",
+        "EAFA3DE4-7416-4CD3-94A2-91E6A70F554B",
+        "5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3",
+        "B2E8C4A6-1D93-4F57-A0B8-6C3E9F1A7D52",
+    ];
+
+    fn assert_graph_integrity(wf: &Value) {
+        let root = wf.as_dictionary().unwrap();
+        let uids: std::collections::HashSet<_> = root["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| uid_of(o).unwrap())
+            .collect();
+        assert_eq!(uids.len(), root["objects"].as_array().unwrap().len());
+        for removed in REMOVED {
+            assert!(!uids.contains(*removed), "{removed}");
         }
-        crate::import::create_workflow_objects(&t.0.join(PLIST), "New Book", "new-book").unwrap();
+        for uid in root["uidata"].as_dictionary().unwrap().keys() {
+            assert!(uids.contains(uid), "dangling uidata: {uid}");
+        }
+        for (src, edges) in root["connections"].as_dictionary().unwrap() {
+            assert!(uids.contains(src), "dangling source: {src}");
+            for edge in edges.as_array().unwrap() {
+                let dest = edge.as_dictionary().unwrap()["destinationuid"]
+                    .as_string()
+                    .unwrap();
+                assert!(uids.contains(dest), "dangling destination: {src} -> {dest}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_stock_graph_launches_the_ui_and_dispatches_its_result() {
+        use crate::graph::{LOOKUP_INPUT, LOOKUP_OPENER, PRONOUNCE};
+        let wf = read(LATEST);
+        let root = wf.as_dictionary().unwrap();
+        for (uid, kind) in [
+            (LOOKUP_INPUT, "alfred.workflow.input.keyword"),
+            (UI, "alfred.workflow.userinterface.alfredui"),
+            (DISPATCH, "alfred.workflow.utility.conditional"),
+        ] {
+            assert_eq!(
+                super::find_object(root, uid).and_then(super::object_type),
+                Some(kind)
+            );
+        }
+        assert_eq!(
+            config(&wf, LOOKUP_INPUT)["keyword"].as_string(),
+            Some("lookup")
+        );
+        assert_eq!(
+            config(&wf, LOOKUP_INPUT)["argumenttype"].as_signed_integer(),
+            Some(1)
+        );
+        let ui = config(&wf, UI);
+        assert_eq!(ui["path"].as_string(), Some("lookup.alfredui"));
+        assert_eq!(ui["launchmode"].as_signed_integer(), Some(0));
+        assert_eq!(ui["stackview"].as_boolean(), Some(false));
+        let rules = config(&wf, DISPATCH)["conditions"].as_array().unwrap();
+        let [empty, say] = rules.as_slice() else {
+            panic!("{rules:?}")
+        };
+        let empty = empty.as_dictionary().unwrap();
+        let say = say.as_dictionary().unwrap();
+        assert_eq!(empty["inputstring"].as_string(), Some("{query}"));
+        assert_eq!(empty["matchstring"].as_string(), Some(""));
+        assert_eq!(say["inputstring"].as_string(), Some("{var:bd_action}"));
+        assert_eq!(say["matchstring"].as_string(), Some("say"));
+        assert_eq!(say["matchmode"].as_signed_integer(), Some(0));
+        assert_eq!(
+            config(&wf, PRONOUNCE)["scriptfile"].as_string(),
+            Some("sayipa.sh")
+        );
+        let dispatch = root["connections"].as_dictionary().unwrap()[DISPATCH]
+            .as_array()
+            .unwrap();
+        assert_eq!(dispatch.len(), 2);
+        assert_eq!(edges(&wf, DISPATCH, LOOKUP_OPENER), 1);
+        assert_eq!(edges(&wf, DISPATCH, PRONOUNCE), 1);
+        for edge in dispatch {
+            let edge = edge.as_dictionary().unwrap();
+            let output = edge.get("sourceoutputuid").and_then(Value::as_string);
+            assert_ne!(output, empty["uid"].as_string());
+            assert_eq!(
+                output == say["uid"].as_string(),
+                edge["destinationuid"].as_string() == Some(PRONOUNCE)
+            );
+            assert_eq!(edge["modifiers"].as_signed_integer(), Some(0));
+        }
+        assert_eq!(edges(&wf, LOOKUP_INPUT, UI), 1);
+        assert_eq!(edges(&wf, UI, DISPATCH), 1);
+        assert_graph_integrity(&wf);
+    }
+
+    #[test]
+    fn upgrade_converts_both_generations_of_graph_and_preserves_customizations() {
+        use crate::graph::{Graph, LOOKUP_INPUT, LOOKUP_OPENER, PRONOUNCE};
+        for (bytes, direct_bd) in [(V011, true), (BEFORE, false)] {
+            let t = Tmp::new();
+            let repo = make_repo(&t.0, "new");
+            std::fs::write(repo.join(PLIST), LATEST).unwrap();
+            let dest = make_installed(&t.0);
+            let path = dest.join(PLIST);
+            std::fs::write(&path, bytes).unwrap();
+            let mut old = Graph::load(&path).unwrap();
+            let mut searches = Vec::new();
+            for (index, id) in ["book-a", "book-b", "book-c"].into_iter().enumerate() {
+                let script = if direct_bd {
+                    crate::graph::search_script(id)
+                } else {
+                    generated_search(id)
+                };
+                let script = if index == 2 && !direct_bd {
+                    format!("echo edited\n{script}")
+                } else {
+                    script
+                };
+                let uid = old
+                    .new_script_filter(&format!("title {id}"), &script, id)
+                    .unwrap();
+                if index == 2 && direct_bd {
+                    let objects = old.root.get_mut("objects").unwrap().as_array_mut().unwrap();
+                    let edited = objects.last_mut().unwrap().as_dictionary_mut().unwrap();
+                    let config = edited
+                        .get_mut("config")
+                        .unwrap()
+                        .as_dictionary_mut()
+                        .unwrap();
+                    config.insert("type".into(), Value::Integer(8.into()));
+                    config.insert("scriptfile".into(), "my-search.sh".into());
+                }
+                let hotkey = old.new_hotkey(id).unwrap();
+                let fallback = old.new_fallback(id, id).unwrap();
+                let junction = old.new_junction().unwrap();
+                old.connect(
+                    crate::graph::ROUTER,
+                    &junction,
+                    0,
+                    Some("92307DED-E117-458E-BCD0-06C64248AB1F"),
+                )
+                .unwrap();
+                for feeder in [&hotkey, &fallback, &junction] {
+                    old.connect(feeder, &uid, 0, None).unwrap();
+                }
+                old.connect(&uid, LOOKUP_OPENER, 0, None).unwrap();
+                old.connect(&uid, PRONOUNCE, 1048576, None).unwrap();
+                old.connect(&uid, REMOVED[6], 524288, None).unwrap();
+                searches.push((uid, id, [hotkey, fallback, junction]));
+            }
+            let lookup_hotkey = old.new_hotkey("lookup").unwrap();
+            old.connect(&lookup_hotkey, LOOKUP_INPUT, 0, None).unwrap();
+            if !direct_bd {
+                old.root
+                    .get_mut("connections")
+                    .unwrap()
+                    .as_dictionary_mut()
+                    .unwrap()
+                    .remove(LOOKUP_INPUT);
+                old.connect(LOOKUP_INPUT, REMOVED[0], 0, None).unwrap();
+            }
+            for (uid, keyword) in [(LOOKUP_INPUT, "words"), (&searches[0].0, "my-book")] {
+                let objects = old.root.get_mut("objects").unwrap().as_array_mut().unwrap();
+                let obj = objects
+                    .iter_mut()
+                    .find(|o| uid_of(o).as_deref() == Some(uid))
+                    .unwrap();
+                let c = obj
+                    .as_dictionary_mut()
+                    .unwrap()
+                    .get_mut("config")
+                    .unwrap()
+                    .as_dictionary_mut()
+                    .unwrap();
+                c.insert("keyword".into(), keyword.into());
+                c.insert("withspace".into(), Value::Boolean(false));
+                c.insert("subtext".into(), "my subtitle".into());
+            }
+            old.save().unwrap();
+            let original = Value::Dictionary(old.root);
+            let backup = dest.join("info.plist.orig");
+            std::fs::copy(&path, &backup).unwrap();
+            let run = || upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+            run();
+            let results = [&path, &backup].map(|p| std::fs::read(p).unwrap());
+            for bytes in &results {
+                let wf = read(bytes);
+                let after = wf.as_dictionary().unwrap();
+                let before = original.as_dictionary().unwrap();
+                let check_keyword = |uid: &str, keyword| {
+                    assert_eq!(
+                        super::find_object(after, uid).and_then(super::object_type),
+                        Some("alfred.workflow.input.keyword")
+                    );
+                    let cfg = config(&wf, uid);
+                    assert_eq!(cfg["keyword"].as_string(), Some(keyword));
+                    assert_eq!(cfg["text"], config(&original, uid)["title"]);
+                    assert!(!cfg.contains_key("script"));
+                    assert_eq!(
+                        after["uidata"].as_dictionary().unwrap()[uid],
+                        before["uidata"].as_dictionary().unwrap()[uid]
+                    );
+                };
+                check_keyword(LOOKUP_INPUT, "words");
+                assert_eq!(
+                    config(&wf, LOOKUP_INPUT)["withspace"].as_boolean(),
+                    Some(false)
+                );
+                assert_eq!(edges(&wf, LOOKUP_INPUT, UI), 1);
+                assert_eq!(edges(&wf, &lookup_hotkey, UI), 1);
+                assert_eq!(edges(&wf, UI, DISPATCH), 1);
+                for (index, (uid, id, feeders)) in searches.iter().enumerate() {
+                    if index == 2 {
+                        assert_eq!(
+                            super::find_object(after, uid),
+                            super::find_object(before, uid)
+                        );
+                        for feeder in feeders {
+                            assert_eq!(edges(&wf, feeder, uid), 1);
+                        }
+                        assert_eq!(edges(&wf, uid, LOOKUP_OPENER), 1);
+                        assert_eq!(edges(&wf, uid, PRONOUNCE), 1);
+                        assert_eq!(
+                            after["connections"].as_dictionary().unwrap()[uid]
+                                .as_array()
+                                .unwrap()
+                                .len(),
+                            2
+                        );
+                        continue;
+                    }
+                    check_keyword(uid, if index == 0 { "my-book" } else { "" });
+                    if index == 0 {
+                        assert_eq!(config(&wf, uid)["withspace"].as_boolean(), Some(false));
+                        assert_eq!(config(&wf, uid)["subtext"].as_string(), Some("my subtitle"));
+                    }
+                    let out = after["connections"].as_dictionary().unwrap()[uid]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(out.len(), 1);
+                    let argument = out[0].as_dictionary().unwrap()["destinationuid"]
+                        .as_string()
+                        .unwrap();
+                    assert_eq!(
+                        super::find_object(after, argument).and_then(super::object_type),
+                        Some("alfred.workflow.utility.argument")
+                    );
+                    let cfg = config(&wf, argument);
+                    assert_eq!(
+                        cfg["variables"].as_dictionary().unwrap()["dict_id"].as_string(),
+                        Some(*id)
+                    );
+                    assert_eq!(cfg["passthroughargument"].as_boolean(), Some(true));
+                    assert_eq!(edges(&wf, argument, UI), 1);
+                    for feeder in feeders {
+                        assert_eq!(edges(&wf, feeder, argument), 1);
+                        assert_eq!(edges(&wf, feeder, uid), 0);
+                    }
+                }
+                assert_graph_integrity(&wf);
+                let all_scripts = scripts(&wf);
+                for gone in ["osascript", "./lookup.sh"] {
+                    assert!(all_scripts.iter().all(|script| !script.contains(gone)));
+                }
+            }
+            let graph = Graph::load(&path).unwrap();
+            for id in ["book-a", "book-b", "book-c"] {
+                assert!(graph.has_search_for(id));
+            }
+            run();
+            assert_eq!([&path, &backup].map(|p| std::fs::read(p).unwrap()), results);
+            assert_eq!(
+                std::fs::read(dest.join("info.plist.pre-0.12.0")).unwrap(),
+                {
+                    let mut xml = Vec::new();
+                    original.to_writer_xml(&mut xml).unwrap();
+                    xml
+                }
+            );
+        }
     }
 
     /// The search script earlier versions generated for an imported dictionary.
@@ -1061,68 +1189,36 @@ mod tests {
             })
     }
 
-    /// An install of the previous release with two imported dictionaries (one search edited by
-    /// hand) and a renamed reset keyword, upgraded `times` times.
-    fn upgraded_install(t: &Tmp, times: usize) -> (Value, String, String) {
-        let path = t.0.join(PLIST);
-        std::fs::write(&path, BEFORE).unwrap();
-        let mut g = crate::graph::Graph::load(&path).unwrap();
-        let plain = g
-            .new_script_filter("search A", &generated_search("book-a"), "A")
-            .unwrap();
-        let edited = format!("echo mine\n{}", generated_search("book-b"));
-        let custom = g.new_script_filter("search B", &edited, "B").unwrap();
-        g.save().unwrap();
-        let mut wf = Value::from_file(&path).unwrap();
-        for o in wf.as_dictionary_mut().unwrap()["objects"]
-            .as_array_mut()
-            .unwrap()
-        {
-            if uid_of(o).as_deref() == Some(crate::graph::RESET_KEYWORD) {
-                o.as_dictionary_mut().unwrap()["config"]
-                    .as_dictionary_mut()
-                    .unwrap()
-                    .insert("keyword".into(), ".wipe".into());
-            }
-        }
-        wf.to_file_xml(&path).unwrap();
-        for _ in 0..times {
-            patch_plist(&path, &read(LATEST)).unwrap();
-        }
-        (Value::from_file(&path).unwrap(), plain, custom)
-    }
-
-    #[test]
-    fn upgrading_makes_every_stock_object_call_bd_without_applescript() {
-        let t = Tmp::new();
-        let (wf, plain, custom) = upgraded_install(&t, 1);
-        let all = scripts(&wf);
-        for gone in ["osascript", "./lookup.sh"] {
-            assert!(all.iter().all(|s| !s.contains(gone)), "{gone}: {all:?}");
-        }
-        let lookup = crate::graph::LOOKUP_INPUT;
-        assert_eq!(
-            config(&wf, lookup)["script"],
-            config(&read(LATEST), lookup)["script"]
-        );
-        assert_eq!(
-            config(&wf, &plain)["script"].as_string(),
-            Some(crate::graph::search_script("book-a").as_str())
-        );
-        // a search the user edited is theirs; `search.sh` still ships for it
-        assert!(config(&wf, &custom)["script"]
-            .as_string()
-            .unwrap()
-            .starts_with("echo mine"));
-        let g = crate::graph::Graph::load(t.0.join(PLIST)).unwrap();
-        assert!(g.has_search_for("book-a") && g.has_search_for("book-b"));
-    }
-
     #[test]
     fn upgrading_replaces_the_reset_dialog_and_adds_the_result_notifications_once() {
         use crate::graph::{IMPORT_NOTIFICATION, RESET_ACTION, RESET_KEYWORD, RESET_NOTIFICATION};
         let t = Tmp::new();
-        let (wf, ..) = upgraded_install(&t, 2);
+        let path = t.0.join(PLIST);
+        let mut old = read(BEFORE);
+        let objects = old
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("objects")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        let reset = objects
+            .iter_mut()
+            .find(|o| uid_of(o).as_deref() == Some(RESET_KEYWORD))
+            .unwrap();
+        reset
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("config")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("keyword".into(), ".wipe".into());
+        old.to_file_xml(&path).unwrap();
+        for _ in 0..2 {
+            patch_plist(&path, &read(LATEST)).unwrap();
+        }
+        let wf = Value::from_file(&path).unwrap();
         let root = wf.as_dictionary().unwrap();
         let reset = super::find_object(root, RESET_KEYWORD).unwrap();
         assert_eq!(
@@ -1259,14 +1355,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lookup_script_runs_setup_once_and_hands_the_query_to_bd() {
-        let (out, calls) = run_script_times(crate::graph::LOOKUP_INPUT, "run away", "echo '{}'", 2);
-        assert_eq!(out, "{}\n");
-        let call = "bd 2 [lookup] [run away]\n";
-        assert_eq!(calls, format!("setup\n{call}{call}"));
-    }
-
-    #[test]
     fn the_import_list_is_not_polluted_by_setup_output() {
         assert_eq!(
             run_script("C6850BD6-BCFE-456F-AF77-59A4F8F5D50A", "", "echo '{}'").0,
@@ -1275,16 +1363,21 @@ mod tests {
     }
 
     #[test]
-    fn setup_succeeds_when_the_pane_and_the_preference_cannot_be_set() {
+    fn setup_never_calls_open_or_defaults() {
         let t = Tmp::new();
         std::fs::create_dir(t.0.join("path")).unwrap();
-        write_program(&t.0.join("path/open"), "exit 1");
-        write_program(&t.0.join("path/defaults"), "exit 1");
+        write_program(&t.0.join("path/open"), "touch unexpected-open; exit 1");
+        write_program(
+            &t.0.join("path/defaults"),
+            "touch unexpected-defaults; exit 1",
+        );
         write_program(&t.0.join("path/xattr"), "exit 0");
         write_program(&t.0.join("bd"), "exit 0");
         std::fs::write(t.0.join("setup.sh"), include_str!("../../setup.sh")).unwrap();
         let out = run_bash(&t.0, &["setup.sh"]);
         assert!(out.status.success(), "{out:?}");
+        assert!(!t.0.join("unexpected-open").exists());
+        assert!(!t.0.join("unexpected-defaults").exists());
     }
 
     #[test]
@@ -1385,14 +1478,17 @@ mod tests {
     /// A release folder holding every workflow file with `tag` as content.
     fn make_repo(root: &Path, tag: &str) -> PathBuf {
         let repo = root.join("repo");
-        std::fs::create_dir_all(repo.join("AlfredExtraPane.app/Contents")).unwrap();
+        std::fs::create_dir(&repo).unwrap();
         for f in FILES
             .iter()
-            .filter(|f| **f != PLIST && **f != "AlfredExtraPane.app")
+            .filter(|f| **f != PLIST && **f != "lookup.alfredui")
         {
             std::fs::write(repo.join(f), format!("{f} {tag}")).unwrap();
         }
-        std::fs::write(repo.join("AlfredExtraPane.app/Contents/exe"), tag).unwrap();
+        let ui = repo.join("lookup.alfredui");
+        std::fs::create_dir(&ui).unwrap();
+        std::fs::write(ui.join("ui.json"), "{}").unwrap();
+        write_program(&ui.join("ui.sh"), tag);
         say_plist(false, "2.0")
             .to_file_xml(repo.join(PLIST))
             .unwrap();
@@ -1405,12 +1501,16 @@ mod tests {
         std::fs::create_dir_all(dest.join("AlfredExtraPane.app/Contents")).unwrap();
         for f in FILES
             .iter()
-            .filter(|f| **f != PLIST && **f != "AlfredExtraPane.app")
+            .filter(|f| **f != PLIST && **f != "lookup.alfredui")
         {
             std::fs::write(dest.join(f), format!("{f} old")).unwrap();
         }
         std::fs::write(dest.join("AlfredExtraPane.app/Contents/exe"), "old").unwrap();
         std::fs::write(dest.join("AlfredExtraPane.app/Contents/stale"), "old").unwrap();
+        let ui = dest.join("lookup.alfredui");
+        std::fs::create_dir(&ui).unwrap();
+        std::fs::write(ui.join("ui.json"), "old").unwrap();
+        std::fs::write(ui.join("stale"), "old").unwrap();
         say_plist(true, "1.0")
             .to_file_xml(dest.join(PLIST))
             .unwrap();
@@ -1428,28 +1528,97 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_refreshes_every_workflow_file_and_the_app() {
+    fn upgrade_replaces_the_ui_directory_and_refreshes_workflow_files() {
         let t = Tmp::new();
         let repo = make_repo(&t.0, "new");
         let dest = make_installed(&t.0);
+        std::fs::write(dest.join("lookup.alfredui.new"), "interrupted").unwrap();
         upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
-        for f in [
-            "dict-entry.css",
-            "extra-pane-config.json",
-            "lookup.sh",
-            "sayipa.sh",
-        ] {
+        for f in ["dict-entry.css", "lookup.sh", "sayipa.sh"] {
             assert_eq!(
                 std::fs::read_to_string(dest.join(f)).unwrap(),
                 format!("{f} new")
             );
         }
-        let app = dest.join("AlfredExtraPane.app/Contents");
-        assert_eq!(std::fs::read_to_string(app.join("exe")).unwrap(), "new");
-        assert!(!app.join("stale").exists());
-        assert!(!dest.join("AlfredExtraPane.app.new").exists());
-        assert!(!dest.join("AlfredExtraPane.app.old").exists());
+        for f in ["ui.json", "ui.sh"] {
+            assert_eq!(
+                std::fs::read(dest.join("lookup.alfredui").join(f)).unwrap(),
+                std::fs::read(repo.join("lookup.alfredui").join(f)).unwrap()
+            );
+        }
+        for gone in [
+            "lookup.alfredui/stale",
+            "lookup.alfredui.new",
+            "lookup.alfredui.old",
+        ] {
+            assert!(!dest.join(gone).exists(), "{gone}");
+        }
         assert!(dest.join("bd").exists());
+    }
+
+    #[test]
+    fn upgrade_removes_the_old_pane_and_both_forms_of_staging_copy() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        std::fs::create_dir_all(dest.join("AlfredExtraPane.app.new/Contents")).unwrap();
+        std::fs::write(dest.join("AlfredExtraPane.app.old"), "old").unwrap();
+        std::fs::write(dest.join("extra-pane-config.json"), "{}").unwrap();
+        std::fs::write(dest.join("extra-pane-config.json.new"), "{}").unwrap();
+        std::fs::write(dest.join("extra-pane-config.json.old"), "{}").unwrap();
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+        for gone in [
+            "AlfredExtraPane.app",
+            "AlfredExtraPane.app.new",
+            "AlfredExtraPane.app.old",
+            "extra-pane-config.json",
+            "extra-pane-config.json.new",
+            "extra-pane-config.json.old",
+        ] {
+            assert!(!dest.join(gone).exists(), "{gone}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn upgrade_stops_only_the_pane_running_inside_the_destination() {
+        struct Pane(std::process::Child);
+
+        impl Drop for Pane {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        let start = |base: &Path| {
+            std::fs::create_dir_all(base).unwrap();
+            let exe = base.join("AlfredExtraPane");
+            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            Pane(
+                std::process::Command::new(exe)
+                    .args(["--ignored", "--exact", "legacy_server::tests::fake_server"])
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let mut inside = start(&dest);
+        let mut outside = start(&t.0.join("installed-other"));
+        assert!(inside.0.try_wait().unwrap().is_none());
+        assert!(outside.0.try_wait().unwrap().is_none());
+        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+        for _ in 0..100 {
+            if inside.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(inside.0.try_wait().unwrap().is_some());
+        assert!(outside.0.try_wait().unwrap().is_none());
     }
 
     #[test]
@@ -1468,14 +1637,20 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_without_an_app_in_the_repo_keeps_the_installed_one() {
+    fn upgrade_refuses_an_incomplete_ui_before_installing_anything() {
         let t = Tmp::new();
         let repo = make_repo(&t.0, "new");
-        std::fs::remove_dir_all(repo.join("AlfredExtraPane.app")).unwrap();
         let dest = make_installed(&t.0);
-        upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
-        let exe = dest.join("AlfredExtraPane.app/Contents/exe");
-        assert_eq!(std::fs::read_to_string(exe).unwrap(), "old");
+        let before = std::fs::read(dest.join(PLIST)).unwrap();
+        std::fs::remove_file(repo.join("lookup.alfredui/ui.sh")).unwrap();
+        let error = upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("lookup.alfredui"), "{error}");
+        assert!(!dest.join("bd").exists());
+        assert_eq!(std::fs::read(dest.join(PLIST)).unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("lookup.alfredui/ui.json")).unwrap(),
+            "old"
+        );
     }
 
     #[test]
@@ -1576,18 +1751,18 @@ mod tests {
             let _lock = crate::graph::lock_workflow(&held_dest).unwrap();
             tx.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let app = held_dest.join("AlfredExtraPane.app");
+            let ui = held_dest.join("lookup.alfredui");
             (
-                std::fs::read_to_string(app.join("Contents/exe")).unwrap(),
+                std::fs::read_to_string(ui.join("ui.json")).unwrap(),
                 std::fs::read_to_string(held_dest.join("lookup.sh")).unwrap(),
-                held_dest.join("AlfredExtraPane.app.new").exists(),
+                held_dest.join("lookup.alfredui.new").exists(),
             )
         });
         rx.recv().unwrap();
         upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
-        let (exe, script, staging) = other.join().unwrap();
+        let (config, script, staging) = other.join().unwrap();
         assert_eq!(
-            (exe.as_str(), script.as_str(), staging),
+            (config.as_str(), script.as_str(), staging),
             ("old", "lookup.sh old", false)
         );
     }
@@ -1677,6 +1852,47 @@ mod tests {
     }
 
     #[test]
+    fn package_exports_the_ui_and_stock_graph_without_the_pane_or_local_searches() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let readme = "# Better Dictionaries\n\nLook up words like café & résumé.\n";
+        std::fs::write(repo.join("README.md"), readme).unwrap();
+        let path = repo.join(PLIST);
+        std::fs::write(&path, LATEST).unwrap();
+        let mut graph = crate::graph::Graph::load(&path).unwrap();
+        let local = graph.new_hotkey("local").unwrap();
+        graph
+            .connect(crate::graph::LOOKUP_INPUT, &local, 0, None)
+            .unwrap();
+        graph.connect(&local, UI, 0, None).unwrap();
+        graph.save().unwrap();
+        std::fs::create_dir(repo.join("AlfredExtraPane.app")).unwrap();
+        std::fs::write(repo.join("extra-pane-config.json"), "{}").unwrap();
+        let out = t.0.join("output");
+        package(&repo, &out).unwrap();
+        assert!(out.join("lookup.alfredui/ui.json").is_file());
+        let script = out.join("lookup.alfredui/ui.sh");
+        assert_eq!(
+            std::fs::read(&script).unwrap(),
+            std::fs::read(repo.join("lookup.alfredui/ui.sh")).unwrap()
+        );
+        assert_ne!(
+            std::fs::metadata(script).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        for gone in ["AlfredExtraPane.app", "extra-pane-config.json"] {
+            assert!(!out.join(gone).exists(), "{gone}");
+        }
+        let wf = Value::from_file(out.join(PLIST)).unwrap();
+        let root = wf.as_dictionary().unwrap();
+        assert!(super::find_object(root, &local).is_none());
+        assert_eq!(root.get("readme").and_then(Value::as_string), Some(readme));
+        assert_eq!(edges(&wf, crate::graph::LOOKUP_INPUT, UI), 1);
+        assert_graph_integrity(&wf);
+    }
+
+    #[test]
     fn package_never_empties_the_checkout_or_an_unrelated_folder() {
         let t = Tmp::new();
         let repo = make_repo(&t.0, "new");
@@ -1709,14 +1925,14 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_after_a_stop_between_the_renames_keeps_the_installed_app() {
+    fn a_retry_after_a_stop_between_the_renames_keeps_the_installed_ui() {
         let root = std::env::temp_dir().join(format!("bd-repl-{}", uuid::Uuid::new_v4()));
-        let to = root.join("Pane.app");
-        let old = root.join("Pane.app.old");
+        let to = root.join("lookup.alfredui");
+        let old = root.join("lookup.alfredui.old");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("bin"), "installed").unwrap();
-        // the new copy cannot be made, so the retry fails, but the installed app is back
-        assert!(replace_dir(&root.join("missing.app"), &to).is_err());
+        // A failed retry leaves the recovered UI in place.
+        assert!(replace_dir(&root.join("missing.alfredui"), &to).is_err());
         assert_eq!(
             std::fs::read_to_string(to.join("bin")).unwrap(),
             "installed"
