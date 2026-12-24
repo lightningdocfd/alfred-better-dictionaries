@@ -15,43 +15,52 @@ while IFS= read -r -d '' bin; do
   case "$(file -b "$bin")" in *Mach-O*) [ "$(lipo -archs "$bin" | xargs)" = arm64 ] ;; esac
 done < <(find "$T/wf" -type f -print0)
 codesign --verify "$T/wf/bd"
-codesign --verify --deep --strict "$T/wf/AlfredExtraPane.app"
 [ -z "$RUN" ] || cp "$RUN" "$T/wf/bd"
 "$T/wf/bd" version
 plutil -lint "$T/wf/info.plist"
-test -d "$T/wf/AlfredExtraPane.app"
+test -f "$T/wf/lookup.alfredui/ui.json"
+test -x "$T/wf/lookup.alfredui/ui.sh"
+test ! -e "$T/wf/AlfredExtraPane.app"
+test ! -e "$T/wf/extra-pane-config.json"
 test ! -e "$T/wf/.bd-package"
-for f in lookup.sh search.sh sayipa.sh setup.sh; do bash -n "$T/wf/$f"; done
+for f in lookup.sh search.sh sayipa.sh setup.sh lookup.alfredui/ui.sh; do bash -n "$T/wf/$f"; done
 # no Python/uv left in the package
 if [ -n "$(find "$T/wf" -maxdepth 1 \( -name '*uv*' -o -name '*pyapp*' -o -name '*.py' \) -print -quit)" ]; then
   echo "Python/uv leftovers in package"; exit 1
 fi
-# empty-data lookup prints valid Alfred JSON
-# (the fresh markers stop it setting up the runner's own dictionaries or opening the pane)
+# A fresh retry marker keeps this lookup from importing the runner's dictionaries.
 mkdir -p "$T/wfdata"
-touch "$T/wfdata/setup.tried" "$T/wfdata/pane.opened"
-alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" lookup "" | plutil -extract items.0 json -o - -
-test ! -s "$T/wfdata/setup.tried"  # a setup run would write its attempt count here
+touch "$T/wfdata/setup.tried" "$T/wf/.setup-done"
+alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" ui "" |
+  plutil -extract update.ids.results.data.src.0 json -o - -
+test ! -s "$T/wfdata/setup.tried"
 # import a made-up dictionary (which also adds its keyword to info.plist) and search it
 export alfred_workflow_data="$T/fixture-data" BD_WORKFLOW_DIR="$T/wf"
 python3 .github/fixtures/make_dictionary.py "$T"
 "$T/wf/bd" import "$T/MadeUp.dictionary"
 plutil -lint "$T/wf/info.plist"
-touch "$alfred_workflow_data/setup.done" "$alfred_workflow_data/pane.opened"
-"$T/wf/bd" lookup glimmerwick > "$T/exact.json"
-"$T/wf/bd" lookup snorbitted > "$T/inflected.json"
-"$T/wf/bd" search com-example-betterdict-madeup plonkery > "$T/keyword.json"
+touch "$alfred_workflow_data/setup.done" "$alfred_workflow_data/setup.tried"
+(cd "$T/wf/lookup.alfredui" && ./ui.sh glimmerwick) > "$T/exact.json"
+"$T/wf/bd" ui snorbitted > "$T/inflected.json"
+dict_id=com-example-betterdict-madeup "$T/wf/bd" ui plonkery > "$T/scoped.json"
+"$T/wf/bd" search com-example-betterdict-madeup plonkery > "$T/legacy.json"
 python3 - "$T" <<'PY'
 import json, pathlib, sys
 
-def first(name, title, text):
-    row = json.loads(pathlib.Path(sys.argv[1], name).read_text())["items"][0]
-    assert row["title"] == title and text in row["subtitle"], row
-    assert title in pathlib.Path(row["arg"]).read_text(), row
-    return row
+def response(name):
+    return json.loads(pathlib.Path(sys.argv[1], name).read_text())
 
-row = first("exact.json", "glimmerwick", "only shines on Tuesdays")
-assert "[Made Up Dictionary]" in row["subtitle"], row
+def first(name, title, text):
+    result = response(name)
+    assert result["pulse"]["interval"] == 0, result
+    row = result["update"]["ids"]["results"]["data"]["src"][0]
+    assert row["title"]["text"] == title and text in row["subtitle"]["text"], row
+    assert title in pathlib.Path(row["page"]).read_text(), row
+    assert title in pathlib.Path(row["open"]).read_text(), row
+
+first("exact.json", "glimmerwick", "only shines on Tuesdays")
 first("inflected.json", "snorbit", "fold a map")
-first("keyword.json", "plonkery", "left-handed teaspoons")
+first("scoped.json", "plonkery", "left-handed teaspoons")
+legacy = response("legacy.json")["items"][0]
+assert legacy["title"] == "plonkery" and "left-handed teaspoons" in legacy["subtitle"], legacy
 PY

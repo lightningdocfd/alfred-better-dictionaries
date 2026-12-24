@@ -137,6 +137,7 @@ fn has_required_graph(root: &Dictionary) -> Option<bool> {
             edges.iter().filter_map(Value::as_dictionary).any(|edge| {
                 edge.get("destinationuid").and_then(Value::as_string) == Some(dest)
                     && edge.get("modifiers").and_then(Value::as_signed_integer) == Some(0)
+                    && (source != graph::LOOKUP_DISPATCH || !edge.contains_key("sourceoutputuid"))
             })
         })
     };
@@ -157,15 +158,26 @@ fn has_required_graph(root: &Dictionary) -> Option<bool> {
     let reset = graph::RESET_KEYWORD;
     let action = graph::RESET_ACTION;
     // a script filter with a confirmation row; a plain keyword in a backup no upgrade has patched
-    let reset_config = object(reset, "alfred.workflow.input.scriptfilter")
+    let reset_config = object(reset, graph::SCRIPT_FILTER)
         .filter(|config| runnable(config))
-        .or_else(|| object(reset, "alfred.workflow.input.keyword"))?;
-    let lookup_config = object(lookup, "alfred.workflow.input.scriptfilter")?;
+        .or_else(|| object(reset, graph::KEYWORD))?;
     object(opener, "alfred.workflow.action.openfile")?;
+    let lookup_usable = if let Some(config) = object(lookup, graph::KEYWORD) {
+        let ui = graph::LOOKUP_UI;
+        let dispatch = graph::LOOKUP_DISPATCH;
+        let ui_config = object(ui, "alfred.workflow.userinterface.alfredui")?;
+        object(dispatch, "alfred.workflow.utility.conditional")?;
+        nonempty(config, "keyword")
+            && nonempty(ui_config, "path")
+            && wired(lookup, ui)?
+            && wired(ui, dispatch)?
+            && wired(dispatch, opener)?
+    } else {
+        let config = object(lookup, graph::SCRIPT_FILTER)?;
+        nonempty(config, "keyword") && runnable(config) && wired(lookup, opener)?
+    };
     Some(
-        nonempty(lookup_config, "keyword")
-            && runnable(lookup_config)
-            && wired(lookup, opener)?
+        lookup_usable
             && nonempty(reset_config, "keyword")
             && runnable(object(action, "alfred.workflow.action.script")?)
             && wired(reset, action)?,
@@ -308,6 +320,50 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(wf.join("info.plist")).unwrap(),
                 CHANGED
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_accepts_the_ui_graph_and_legacy_backups_but_requires_the_ui_and_dispatcher() {
+        let (root, wf, _) = workflow_with_data("graph-formats");
+        let backup = wf.join("info.plist.orig");
+        let bundle_id = "com.example.bd";
+        let latest = Value::from_reader_xml(original().as_bytes()).unwrap();
+        let graph = latest.as_dictionary().unwrap();
+        let objects = graph["objects"].as_array().unwrap();
+        let has = |wanted| {
+            objects
+                .iter()
+                .any(|o| o.as_dictionary().unwrap()["uid"].as_string() == Some(wanted))
+        };
+        for uid in [
+            "5A9E0001-0000-4000-8000-000000000001",
+            "5A9E0002-0000-4000-8000-000000000002",
+        ] {
+            assert!(has(uid));
+            let mut broken = graph.clone();
+            broken
+                .get_mut("objects")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(uid));
+            Value::Dictionary(broken).to_file_xml(&backup).unwrap();
+            assert!(checked_original(&backup, bundle_id).is_err(), "{uid}");
+        }
+        for bytes in [
+            original(),
+            include_str!("../testdata/info-0.11.0.plist")
+                .replace("mr.pennyworth.betterDicts", bundle_id),
+            include_str!("../testdata/info-before-direct-bd.plist")
+                .replace("mr.pennyworth.betterDicts", bundle_id),
+        ] {
+            std::fs::write(&backup, &bytes).unwrap();
+            assert_eq!(
+                checked_original(&backup, bundle_id).unwrap(),
+                bytes.as_bytes()
             );
         }
         std::fs::remove_dir_all(root).unwrap();

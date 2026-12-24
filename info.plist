@@ -8,46 +8,13 @@
 	<string>Tools</string>
 	<key>connections</key>
 	<dict>
-		<key>144E72F0-97B5-44B6-BFB2-163409B9019B</key>
-		<array>
-			<dict>
-				<key>destinationuid</key>
-				<string>CE509E43-D9A7-4B99-AFA6-6FEEB4D26442</string>
-				<key>modifiers</key>
-				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-		</array>
 		<key>18D17FBB-4E03-4E94-9802-19E31E8C516C</key>
 		<array>
 			<dict>
 				<key>destinationuid</key>
-				<string>4304F5B0-5EE4-4190-8C7A-3D3BF945DBD9</string>
-				<key>modifiers</key>
-				<integer>1048576</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-			<dict>
-				<key>destinationuid</key>
-				<string>07542750-62D5-4658-B992-090595513ACF</string>
+				<string>5A9E0001-0000-4000-8000-000000000001</string>
 				<key>modifiers</key>
 				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-			<dict>
-				<key>destinationuid</key>
-				<string>5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3</string>
-				<key>modifiers</key>
-				<integer>524288</integer>
 				<key>modifiersubtext</key>
 				<string></string>
 				<key>vitoclose</key>
@@ -80,19 +47,6 @@
 				<false/>
 			</dict>
 		</array>
-		<key>31F0971B-EEAC-47C1-8132-C34467C22DD3</key>
-		<array>
-			<dict>
-				<key>destinationuid</key>
-				<string>F7170828-96FA-4241-A50B-974496E7A1FC</string>
-				<key>modifiers</key>
-				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-		</array>
 		<key>402C89C1-C3F3-4786-9683-19ACD884E06E</key>
 		<array>
 			<dict>
@@ -106,11 +60,36 @@
 				<false/>
 			</dict>
 		</array>
-		<key>5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3</key>
+		<key>5A9E0001-0000-4000-8000-000000000001</key>
 		<array>
 			<dict>
 				<key>destinationuid</key>
-				<string>B2E8C4A6-1D93-4F57-A0B8-6C3E9F1A7D52</string>
+				<string>5A9E0002-0000-4000-8000-000000000002</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
+		</array>
+		<key>5A9E0002-0000-4000-8000-000000000002</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>4304F5B0-5EE4-4190-8C7A-3D3BF945DBD9</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+				<key>sourceoutputuid</key>
+				<string>5A9E0004-0000-4000-8000-000000000004</string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
+			<dict>
+				<key>destinationuid</key>
+				<string>07542750-62D5-4658-B992-090595513ACF</string>
 				<key>modifiers</key>
 				<integer>0</integer>
 				<key>modifiersubtext</key>
@@ -132,21 +111,6 @@
 				<false/>
 			</dict>
 		</array>
-		<key>761778DB-3FD1-4498-9E85-CDE066A12538</key>
-		<array>
-			<dict>
-				<key>destinationuid</key>
-				<string>CE509E43-D9A7-4B99-AFA6-6FEEB4D26442</string>
-				<key>modifiers</key>
-				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-		</array>
-		<key>96B75A90-A8B0-4B61-85E7-91F01F0835E3</key>
-		<array/>
 		<key>B1C33335-D970-4488-8953-913D6C7E3D6F</key>
 		<array>
 			<dict>
@@ -160,8 +124,6 @@
 				<false/>
 			</dict>
 		</array>
-		<key>B2E8C4A6-1D93-4F57-A0B8-6C3E9F1A7D52</key>
-		<array/>
 		<key>C6850BD6-BCFE-456F-AF77-59A4F8F5D50A</key>
 		<array>
 			<dict>
@@ -175,91 +137,17 @@
 				<false/>
 			</dict>
 		</array>
-		<key>CE509E43-D9A7-4B99-AFA6-6FEEB4D26442</key>
-		<array>
-			<dict>
-				<key>destinationuid</key>
-				<string>4304F5B0-5EE4-4190-8C7A-3D3BF945DBD9</string>
-				<key>modifiers</key>
-				<integer>1048576</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-			<dict>
-				<key>destinationuid</key>
-				<string>07542750-62D5-4658-B992-090595513ACF</string>
-				<key>modifiers</key>
-				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-			<dict>
-				<key>destinationuid</key>
-				<string>5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3</string>
-				<key>modifiers</key>
-				<integer>524288</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-		</array>
-		<key>EAFA3DE4-7416-4CD3-94A2-91E6A70F554B</key>
-		<array>
-			<dict>
-				<key>destinationuid</key>
-				<string>CE509E43-D9A7-4B99-AFA6-6FEEB4D26442</string>
-				<key>modifiers</key>
-				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-		</array>
-		<key>F7170828-96FA-4241-A50B-974496E7A1FC</key>
-		<array>
-			<dict>
-				<key>destinationuid</key>
-				<string>EAFA3DE4-7416-4CD3-94A2-91E6A70F554B</string>
-				<key>modifiers</key>
-				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>sourceoutputuid</key>
-				<string>92307DED-E117-458E-BCD0-06C64248AB1F</string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-		</array>
 	</dict>
 	<key>createdby</key>
 	<string>lightningdocfd</string>
 	<key>description</key>
-	<string>with live preview and IPA pronunciation</string>
+	<string>Search macOS dictionaries with an inline definition preview and IPA pronunciation</string>
 	<key>disabled</key>
 	<false/>
 	<key>name</key>
 	<string>Better Dictionaries</string>
 	<key>objects</key>
 	<array>
-		<dict>
-			<key>config</key>
-			<dict>
-				<key>text</key>
-				<string>layout template</string>
-			</dict>
-			<key>type</key>
-			<string>alfred.workflow.trigger.fallback</string>
-			<key>uid</key>
-			<string>144E72F0-97B5-44B6-BFB2-163409B9019B</string>
-			<key>version</key>
-			<integer>1</integer>
-		</dict>
 		<dict>
 			<key>config</key>
 			<dict>
@@ -286,33 +174,40 @@
 		<dict>
 			<key>config</key>
 			<dict>
-				<key>action</key>
-				<integer>0</integer>
-				<key>argument</key>
-				<integer>0</integer>
-				<key>focusedappvariable</key>
-				<false/>
-				<key>focusedappvariablename</key>
-				<string></string>
-				<key>hotkey</key>
-				<integer>0</integer>
-				<key>hotmod</key>
-				<integer>0</integer>
-				<key>hotstring</key>
-				<string></string>
-				<key>leftcursor</key>
-				<false/>
-				<key>modsmode</key>
-				<integer>0</integer>
-				<key>relatedAppsMode</key>
-				<integer>0</integer>
+				<key>argumenttype</key>
+				<integer>1</integer>
+				<key>keyword</key>
+				<string>lookup</string>
+				<key>subtext</key>
+				<string>Search dictionaries and thesauri</string>
+				<key>text</key>
+				<string>Look up a word</string>
+				<key>withspace</key>
+				<true/>
 			</dict>
 			<key>type</key>
-			<string>alfred.workflow.trigger.hotkey</string>
+			<string>alfred.workflow.input.keyword</string>
 			<key>uid</key>
-			<string>761778DB-3FD1-4498-9E85-CDE066A12538</string>
+			<string>18D17FBB-4E03-4E94-9802-19E31E8C516C</string>
 			<key>version</key>
-			<integer>2</integer>
+			<integer>1</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>launchmode</key>
+				<integer>0</integer>
+				<key>path</key>
+				<string>lookup.alfredui</string>
+				<key>stackview</key>
+				<false/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.userinterface.alfredui</string>
+			<key>uid</key>
+			<string>5A9E0001-0000-4000-8000-000000000001</string>
+			<key>version</key>
+			<integer>1</integer>
 		</dict>
 		<dict>
 			<key>config</key>
@@ -321,153 +216,42 @@
 				<array>
 					<dict>
 						<key>inputstring</key>
-						<string>{var:dict_id}</string>
+						<string>{query}</string>
 						<key>matchcasesensitive</key>
-						<false/>
+						<true/>
 						<key>matchmode</key>
 						<integer>0</integer>
 						<key>matchstring</key>
-						<string>layout-template</string>
+						<string></string>
 						<key>outputlabel</key>
-						<string>layout template</string>
+						<string>Empty result</string>
 						<key>uid</key>
-						<string>92307DED-E117-458E-BCD0-06C64248AB1F</string>
+						<string>5A9E0003-0000-4000-8000-000000000003</string>
+					</dict>
+					<dict>
+						<key>inputstring</key>
+						<string>{var:bd_action}</string>
+						<key>matchcasesensitive</key>
+						<true/>
+						<key>matchmode</key>
+						<integer>0</integer>
+						<key>matchstring</key>
+						<string>say</string>
+						<key>outputlabel</key>
+						<string>Pronounce</string>
+						<key>uid</key>
+						<string>5A9E0004-0000-4000-8000-000000000004</string>
 					</dict>
 				</array>
 				<key>elselabel</key>
-				<string>else</string>
+				<string>Open definition</string>
 				<key>hideelse</key>
 				<false/>
 			</dict>
 			<key>type</key>
 			<string>alfred.workflow.utility.conditional</string>
 			<key>uid</key>
-			<string>F7170828-96FA-4241-A50B-974496E7A1FC</string>
-			<key>version</key>
-			<integer>1</integer>
-		</dict>
-		<dict>
-			<key>config</key>
-			<dict>
-				<key>alfredfiltersresults</key>
-				<false/>
-				<key>alfredfiltersresultsmatchmode</key>
-				<integer>0</integer>
-				<key>argumenttreatemptyqueryasnil</key>
-				<true/>
-				<key>argumenttrimmode</key>
-				<integer>0</integer>
-				<key>argumenttype</key>
-				<integer>1</integer>
-				<key>escaping</key>
-				<integer>102</integer>
-				<key>keyword</key>
-				<string>lookup</string>
-				<key>queuedelaycustom</key>
-				<integer>3</integer>
-				<key>queuedelayimmediatelyinitially</key>
-				<true/>
-				<key>queuedelaymode</key>
-				<integer>0</integer>
-				<key>queuemode</key>
-				<integer>2</integer>
-				<key>runningsubtext</key>
-				<string>loading...</string>
-				<key>script</key>
-				<string>[ -e .setup-done ] || { ./setup.sh &gt;/dev/null 2&gt;&amp;1 &amp;&amp; touch .setup-done; }
-exec ./bd lookup "$1"</string>
-				<key>scriptargtype</key>
-				<integer>1</integer>
-				<key>scriptfile</key>
-				<string></string>
-				<key>subtext</key>
-				<string>lookup word — or lookup d: word (dictionary only), lookup t: word (thesaurus only)</string>
-				<key>title</key>
-				<string>Look a word up in a BetterDictionary</string>
-				<key>type</key>
-				<integer>0</integer>
-				<key>withspace</key>
-				<true/>
-			</dict>
-			<key>type</key>
-			<string>alfred.workflow.input.scriptfilter</string>
-			<key>uid</key>
-			<string>18D17FBB-4E03-4E94-9802-19E31E8C516C</string>
-			<key>version</key>
-			<integer>3</integer>
-		</dict>
-		<dict>
-			<key>config</key>
-			<dict>
-				<key>alfredfiltersresults</key>
-				<false/>
-				<key>alfredfiltersresultsmatchmode</key>
-				<integer>1</integer>
-				<key>argumenttreatemptyqueryasnil</key>
-				<true/>
-				<key>argumenttrimmode</key>
-				<integer>0</integer>
-				<key>argumenttype</key>
-				<integer>0</integer>
-				<key>escaping</key>
-				<integer>102</integer>
-				<key>queuedelaycustom</key>
-				<integer>3</integer>
-				<key>queuedelayimmediatelyinitially</key>
-				<true/>
-				<key>queuedelaymode</key>
-				<integer>0</integer>
-				<key>queuemode</key>
-				<integer>2</integer>
-				<key>runningsubtext</key>
-				<string></string>
-				<key>script</key>
-				<string></string>
-				<key>scriptargtype</key>
-				<integer>1</integer>
-				<key>scriptfile</key>
-				<string></string>
-				<key>subtext</key>
-				<string></string>
-				<key>title</key>
-				<string>layout template</string>
-				<key>type</key>
-				<integer>0</integer>
-				<key>withspace</key>
-				<false/>
-			</dict>
-			<key>type</key>
-			<string>alfred.workflow.input.scriptfilter</string>
-			<key>uid</key>
-			<string>CE509E43-D9A7-4B99-AFA6-6FEEB4D26442</string>
-			<key>version</key>
-			<integer>3</integer>
-		</dict>
-		<dict>
-			<key>config</key>
-			<dict>
-				<key>argument</key>
-				<string></string>
-				<key>passthroughargument</key>
-				<false/>
-				<key>variables</key>
-				<dict>
-					<key>dict_id</key>
-					<string>{query}</string>
-				</dict>
-			</dict>
-			<key>type</key>
-			<string>alfred.workflow.utility.argument</string>
-			<key>uid</key>
-			<string>31F0971B-EEAC-47C1-8132-C34467C22DD3</string>
-			<key>version</key>
-			<integer>1</integer>
-		</dict>
-		<dict>
-			<key>type</key>
-			<string>alfred.workflow.utility.junction</string>
-			<key>uid</key>
-			<string>EAFA3DE4-7416-4CD3-94A2-91E6A70F554B</string>
+			<string>5A9E0002-0000-4000-8000-000000000002</string>
 			<key>version</key>
 			<integer>1</integer>
 		</dict>
@@ -485,62 +269,6 @@ exec ./bd lookup "$1"</string>
 			<string>07542750-62D5-4658-B992-090595513ACF</string>
 			<key>version</key>
 			<integer>3</integer>
-		</dict>
-		<dict>
-			<key>config</key>
-			<dict>
-				<key>concurrently</key>
-				<false/>
-				<key>escaping</key>
-				<integer>102</integer>
-				<key>script</key>
-				<string>./bd text-view "$1"</string>
-				<key>scriptargtype</key>
-				<integer>1</integer>
-				<key>scriptfile</key>
-				<string></string>
-				<key>type</key>
-				<integer>0</integer>
-			</dict>
-			<key>type</key>
-			<string>alfred.workflow.action.script</string>
-			<key>uid</key>
-			<string>5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3</string>
-			<key>version</key>
-			<integer>2</integer>
-		</dict>
-		<dict>
-			<key>config</key>
-			<dict>
-				<key>behaviour</key>
-				<integer>0</integer>
-				<key>fontmode</key>
-				<integer>0</integer>
-				<key>fontsizing</key>
-				<integer>0</integer>
-				<key>footertext</key>
-				<string></string>
-				<key>inputfile</key>
-				<string></string>
-				<key>inputtype</key>
-				<integer>0</integer>
-				<key>loadingtext</key>
-				<string></string>
-				<key>outputmode</key>
-				<integer>0</integer>
-				<key>scriptinput</key>
-				<integer>0</integer>
-				<key>spellchecking</key>
-				<integer>0</integer>
-				<key>stackview</key>
-				<false/>
-			</dict>
-			<key>type</key>
-			<string>alfred.workflow.userinterface.text</string>
-			<key>uid</key>
-			<string>B2E8C4A6-1D93-4F57-A0B8-6C3E9F1A7D52</string>
-			<key>version</key>
-			<integer>1</integer>
 		</dict>
 		<dict>
 			<key>config</key>
@@ -874,21 +602,15 @@ EOF</string>
 		</dict>
 	</array>
 	<key>readme</key>
-	<string>### Note:
-After each mac restart, for the first time when you run
-the workflow, expect a comparatively slower search.
-Subsequent searches should be snappy
+	<string>Better Dictionaries requires Alfred 6 with Powerpack.
 
+Type `lookup` in Alfred and press Return to open the search window. You can type your query after the keyword or in the window. Use ↑ and ↓ to select a result and read its definition in the preview. Press ↩ to open it in your browser or ⌘↩ to hear its pronunciation when available. Use ⌘1 through ⌘9 to select a result by number.
 
-### Known Issues:
- - The workflow doeesn't work if the theme is `Alfred Classic`
-   If you must use that theme, duplicate that theme and use the
-   duplicated one.
+The first lookup imports the built-in dictionary and thesaurus in the background. Use `.dict-import` to add other macOS dictionaries. Each imported dictionary gets its own keyword, hotkey and fallback objects in the workflow editor. Set a keyword or hotkey there to search that dictionary on its own.
 
+Prefix a combined query with `d:` for dictionaries or `t:` for thesauri. Use `.dict-css` to edit the definition stylesheet.
 
-### Icon credits:
- - icon8
- - flaticon</string>
+Icon credits: icon8 and flaticon.</string>
 	<key>uidata</key>
 	<dict>
 		<key>07542750-62D5-4658-B992-090595513ACF</key>
@@ -896,20 +618,9 @@ Subsequent searches should be snappy
 			<key>note</key>
 			<string>Open definition in browser</string>
 			<key>xpos</key>
-			<real>1265.0</real>
+			<real>1100.0</real>
 			<key>ypos</key>
 			<real>195.0</real>
-		</dict>
-		<key>144E72F0-97B5-44B6-BFB2-163409B9019B</key>
-		<dict>
-			<key>colorindex</key>
-			<integer>9</integer>
-			<key>note</key>
-			<string>layout template: fallback search</string>
-			<key>xpos</key>
-			<real>810.0</real>
-			<key>ypos</key>
-			<real>15.0</real>
 		</dict>
 		<key>18D17FBB-4E03-4E94-9802-19E31E8C516C</key>
 		<dict>
@@ -932,13 +643,6 @@ Subsequent searches should be snappy
 			<key>ypos</key>
 			<real>390.0</real>
 		</dict>
-		<key>31F0971B-EEAC-47C1-8132-C34467C22DD3</key>
-		<dict>
-			<key>xpos</key>
-			<real>150.0</real>
-			<key>ypos</key>
-			<real>35.0</real>
-		</dict>
 		<key>402C89C1-C3F3-4786-9683-19ACD884E06E</key>
 		<dict>
 			<key>xpos</key>
@@ -951,18 +655,25 @@ Subsequent searches should be snappy
 			<key>note</key>
 			<string>Play pronunciation audio</string>
 			<key>xpos</key>
-			<real>1265.0</real>
+			<real>1100.0</real>
 			<key>ypos</key>
 			<real>15.0</real>
 		</dict>
-		<key>5D7A3F10-2B4E-4C8A-9E61-7A1C0B94D2E3</key>
+		<key>5A9E0001-0000-4000-8000-000000000001</key>
 		<dict>
 			<key>note</key>
-			<string>Show definition as text</string>
+			<string>Dictionary search and preview</string>
 			<key>xpos</key>
-			<real>1265.0</real>
+			<real>750.0</real>
 			<key>ypos</key>
-			<real>375.0</real>
+			<real>15.0</real>
+		</dict>
+		<key>5A9E0002-0000-4000-8000-000000000002</key>
+		<dict>
+			<key>xpos</key>
+			<real>925.0</real>
+			<key>ypos</key>
+			<real>15.0</real>
 		</dict>
 		<key>5F2298EA-894F-4017-BD87-6120B0E7FFF6</key>
 		<dict>
@@ -978,30 +689,12 @@ Subsequent searches should be snappy
 			<key>ypos</key>
 			<real>390.0</real>
 		</dict>
-		<key>761778DB-3FD1-4498-9E85-CDE066A12538</key>
-		<dict>
-			<key>colorindex</key>
-			<integer>9</integer>
-			<key>note</key>
-			<string>layout template: hotkey</string>
-			<key>xpos</key>
-			<real>650.0</real>
-			<key>ypos</key>
-			<real>15.0</real>
-		</dict>
 		<key>7D522442-A9A5-4103-AC3E-5373DB98AC9F</key>
 		<dict>
 			<key>xpos</key>
 			<real>185.0</real>
 			<key>ypos</key>
 			<real>610.0</real>
-		</dict>
-		<key>96B75A90-A8B0-4B61-85E7-91F01F0835E3</key>
-		<dict>
-			<key>xpos</key>
-			<real>185.0</real>
-			<key>ypos</key>
-			<real>500.0</real>
 		</dict>
 		<key>9C1F4B7A-2E83-4D6A-B5F0-8A3E1D7C6B24</key>
 		<dict>
@@ -1017,32 +710,12 @@ Subsequent searches should be snappy
 			<key>ypos</key>
 			<real>280.0</real>
 		</dict>
-		<key>B2E8C4A6-1D93-4F57-A0B8-6C3E9F1A7D52</key>
-		<dict>
-			<key>note</key>
-			<string>Definition text</string>
-			<key>xpos</key>
-			<real>1440.0</real>
-			<key>ypos</key>
-			<real>375.0</real>
-		</dict>
 		<key>C6850BD6-BCFE-456F-AF77-59A4F8F5D50A</key>
 		<dict>
 			<key>xpos</key>
 			<real>30.0</real>
 			<key>ypos</key>
 			<real>390.0</real>
-		</dict>
-		<key>CE509E43-D9A7-4B99-AFA6-6FEEB4D26442</key>
-		<dict>
-			<key>colorindex</key>
-			<integer>9</integer>
-			<key>note</key>
-			<string>layout template: script filter</string>
-			<key>xpos</key>
-			<real>970.0</real>
-			<key>ypos</key>
-			<real>15.0</real>
 		</dict>
 		<key>EA71FA7B-F359-4998-9657-DA10E2644E4F</key>
 		<dict>
@@ -1051,33 +724,13 @@ Subsequent searches should be snappy
 			<key>ypos</key>
 			<real>500.0</real>
 		</dict>
-		<key>EAFA3DE4-7416-4CD3-94A2-91E6A70F554B</key>
-		<dict>
-			<key>colorindex</key>
-			<integer>9</integer>
-			<key>note</key>
-			<string>layout template: junction</string>
-			<key>xpos</key>
-			<real>550.0</real>
-			<key>ypos</key>
-			<real>40.0</real>
-		</dict>
-		<key>F7170828-96FA-4241-A50B-974496E7A1FC</key>
-		<dict>
-			<key>note</key>
-			<string>router</string>
-			<key>xpos</key>
-			<real>210.0</real>
-			<key>ypos</key>
-			<real>15.0</real>
-		</dict>
 	</dict>
 	<key>userconfigurationconfig</key>
 	<array/>
 	<key>variablesdontexport</key>
 	<array/>
 	<key>version</key>
-	<string>0.11.0</string>
+	<string>0.12.0</string>
 	<key>webaddress</key>
 	<string>https://github.com/lightningdocfd/alfred-better-dictionaries</string>
 </dict>
