@@ -1,0 +1,350 @@
+{
+  "bundleid": "mr.pennyworth.betterDicts",
+  "variablesconfig": {
+    "q0": {
+      "src": "args[0]"
+    },
+    "dict_id": {
+      "src": "variable",
+      "default": "",
+      "scriptenv": true
+    }
+  },
+  "window": {
+    "padding": 8,
+    "size": {
+      "height": 520
+    },
+    "root": {
+      "type": "view",
+      "layout": "border",
+      "spacing": 8,
+      "shortcuts": [
+        {
+          "shortcut": "↑",
+          "action": {
+            "type": "function",
+            "src": "results",
+            "args": "selectprevious"
+          }
+        },
+        {
+          "shortcut": "↓",
+          "action": {
+            "type": "function",
+            "src": "results",
+            "args": "selectnext"
+          }
+        },
+        {
+          "shortcut": "↩",
+          "action": {
+            "type": "json",
+            "variables": {
+              "picked": "{value:results.selected.open}"
+            },
+            "src": {
+              "finish": {
+                "variables": {
+                  "bd_action": "open"
+                },
+                "args": "{var:picked}"
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘↩",
+          "action": {
+            "type": "json",
+            "variables": {
+              "picked": "{value:results.selected.pron}"
+            },
+            "src": {
+              "finish": {
+                "variables": {
+                  "bd_action": "say"
+                },
+                "args": "{var:picked}"
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘1",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘2",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-2"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘3",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-3"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘4",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-4"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘5",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-5"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘6",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-6"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘7",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-7"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘8",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-8"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "shortcut": "⌘9",
+          "action": {
+            "type": "json",
+            "src": {
+              "update": {
+                "ids": {
+                  "results": {
+                    "select": "row-9"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "components": [
+        {
+          "constraints": {
+            "region": "top"
+          },
+          "id": "query",
+          "type": "textfield",
+          "focus": true,
+          "text": "{var:q0}",
+          "placeholder": "Look a word up",
+          "font": {
+            "size": 26
+          },
+          "bordered": false,
+          "background": null,
+          "focusring": false,
+          "events": [
+            {
+              "triggers": [
+                "changed",
+                "launched"
+              ],
+              "action": {
+                "type": "script",
+                "src": "./ui.sh",
+                "args": [
+                  "{value:query.text}"
+                ]
+              }
+            },
+            {
+              "triggers": "actioned",
+              "action": {
+                "type": "json",
+                "variables": {
+                  "picked": "{value:results.selected.open}"
+                },
+                "src": {
+                  "finish": {
+                    "variables": {
+                      "bd_action": "open"
+                    },
+                    "args": "{var:picked}"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "constraints": {
+            "region": "left",
+            "size": {
+              "width": 288
+            }
+          },
+          "id": "results",
+          "type": "dataview",
+          "behaviour": {
+            "selection": {
+              "wrap": "vertical"
+            }
+          },
+          "events": [
+            {
+              "triggers": "changed",
+              "action": {
+                "type": "json",
+                "variables": {
+                  "page": "{value:results.selected.page}"
+                },
+                "src": {
+                  "update": {
+                    "ids": {
+                      "preview": {
+                        "src": "{var:page}"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "cell": {
+            "height": 48,
+            "init": {
+              "cell.background": null,
+              "title.colour": "labelColor",
+              "subtitle.colour": "secondaryLabelColor"
+            },
+            "selected": {
+              "cell.background": "alfredSelectedResultBackgroundColor",
+              "title.colour": "alfredSelectedResultTextColor",
+              "subtitle.colour": "alfredSelectedResultTextColor"
+            },
+            "root": {
+              "id": "cell",
+              "type": "view",
+              "layout": "inline",
+              "cornerradius": 8,
+              "components": [
+                {
+                  "id": "title",
+                  "type": "label",
+                  "font": {
+                    "size": 16
+                  }
+                },
+                {
+                  "id": "subtitle",
+                  "type": "label",
+                  "font": {
+                    "size": 12
+                  }
+                }
+              ],
+              "direction": "vertical",
+              "padding": 5
+            }
+          },
+          "data": {
+            "type": "basic",
+            "src": []
+          }
+        },
+        {
+          "constraints": {
+            "region": "centre",
+            "size": {
+              "width": 360,
+              "height": 440
+            }
+          },
+          "id": "preview",
+          "type": "webkitview",
+          "openlinksexternally": "^x-dictionary:",
+          "src": "about:blank"
+        }
+      ]
+    }
+  }
+}

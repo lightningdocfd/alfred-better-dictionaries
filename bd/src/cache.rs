@@ -1,5 +1,4 @@
-//! The rendered-page cache: definitions are read from the pack and written once as the real
-//! `.html` files Alfred (quicklook, the extra pane, "open") needs.
+//! The rendered-page cache stores HTML for the preview, Quick Look and opening in a browser.
 use crate::index::DocView;
 use crate::pack::{read_from_pack, title_of};
 use crate::sanitize;
@@ -10,7 +9,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const PAGE_HEAD: &[u8] = b"<!DOCTYPE html><html lang=\"en\"><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"/><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"/></head><body>";
+const PAGE_START: &[u8] = b"<!DOCTYPE html><html lang=\"en\"><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"/><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"/>";
+const BODY_START: &[u8] = b"</head><body>";
 const PAGE_TAIL: &[u8] = b"</body></html>";
 
 /// Cached pages unused this long are dropped.
@@ -56,75 +56,107 @@ fn names_title(html: &[u8], title: &str) -> bool {
     title_of(&String::from_utf8_lossy(html)).is_some_and(|t| t == title)
 }
 
-/// True if `page` is exactly the page with `body`.
-fn page_matches(page: &[u8], body: &[u8]) -> bool {
-    page.len() == PAGE_HEAD.len() + body.len() + PAGE_TAIL.len()
-        && page.starts_with(PAGE_HEAD)
-        && page.ends_with(PAGE_TAIL)
-        && &page[PAGE_HEAD.len()..page.len() - PAGE_TAIL.len()] == body
-}
-
-/// True if the cached page at `path` holds exactly the page with `body`; the size is checked first
-/// so a page of another size is never read, and again on the bytes read, since another lookup
-/// may have replaced the file in between.
-fn is_page_of(path: &Path, body: &[u8]) -> bool {
-    let size = (PAGE_HEAD.len() + body.len() + PAGE_TAIL.len()) as u64;
-    std::fs::metadata(path).is_ok_and(|m| m.len() == size)
-        && std::fs::read(path).is_ok_and(|page| page_matches(&page, body))
-}
-
-/// Write the page for `html` once, under the pack revision `rev`, and return its path; a page
-/// with the same content is reused and its mtime refreshed, anything else is rewritten.
-pub fn materialize(
-    data: &DataDir,
-    id: &str,
-    rev: &str,
-    d: &DocView<'_>,
-    html: &[u8],
-) -> Result<PathBuf> {
-    // a damaged index must not name a page outside the dictionary's cache folder
-    let mut parts = Path::new(d.name).components();
-    if !matches!(
-        (parts.next(), parts.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    ) {
-        bail!("the index names an invalid page file '{}'", d.name);
+/// Read the stylesheet once and escape raw-text end tags before embedding it.
+fn page_head(wf_dir: &Path) -> Vec<u8> {
+    let mut head = PAGE_START.to_vec();
+    if let Ok(css) = std::fs::read_to_string(wf_dir.join("dict-entry.css")) {
+        head.extend_from_slice(b"<style>");
+        let mut start = 0;
+        for (at, _) in css.match_indices('<') {
+            if css
+                .as_bytes()
+                .get(at..at + 7)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(b"</style"))
+            {
+                head.extend_from_slice(&css.as_bytes()[start..at]);
+                head.extend_from_slice(br"\3c ");
+                start = at + 1;
+            }
+        }
+        head.extend_from_slice(&css.as_bytes()[start..]);
+        head.extend_from_slice(b"</style>");
     }
-    let path = page_path(data, id, rev, d.name);
-    let body = sanitize::sanitize(html);
-    if is_page_of(&path, body.as_bytes()) {
-        // a use counts as a touch, so pruning drops only entries unused for a week
-        if let Ok(f) = std::fs::File::options().write(true).open(&path) {
+    head.extend_from_slice(BODY_START);
+    head
+}
+
+fn page_matches(page: &[u8], head: &[u8], body: &[u8]) -> bool {
+    page.len() == head.len() + body.len() + PAGE_TAIL.len()
+        && page.starts_with(head)
+        && page.ends_with(PAGE_TAIL)
+        && &page[head.len()..page.len() - PAGE_TAIL.len()] == body
+}
+
+/// Reuse exact matches and refresh their mtime for pruning.
+fn save_page(path: &Path, head: &[u8], body: &[u8]) -> Result<()> {
+    let size = (head.len() + body.len() + PAGE_TAIL.len()) as u64;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() == size)
+        && std::fs::read(path).is_ok_and(|page| page_matches(&page, head, body))
+    {
+        if let Ok(f) = File::options().write(true).open(path) {
             let _ = f.set_modified(SystemTime::now());
         }
-        return Ok(path);
+        return Ok(());
     }
-    let dir = data.cache_of(id).join(rev);
+    let dir = path
+        .parent()
+        .context("the cached page has no parent folder")?;
     let write = || {
-        std::fs::create_dir_all(&dir)?;
-        write_atomic_with(&path, Durability::Buffered, |o| {
-            o.write_all(PAGE_HEAD)?;
-            o.write_all(body.as_bytes())?;
+        std::fs::create_dir_all(dir)?;
+        write_atomic_with(path, Durability::Buffered, |o| {
+            o.write_all(head)?;
+            o.write_all(body)?;
             o.write_all(PAGE_TAIL)?;
             Ok(())
         })
     };
-    // a prune may remove the empty revision folder between its creation and the write
-    write().or_else(|_| write())?;
-    Ok(path)
+    // A prune can remove the empty folder between its creation and the write.
+    write().or_else(|_| write())
 }
 
-/// `bd text-view <page.html>`: the plain text of a cached definition page.
-pub fn text_view(data: &DataDir, page: &Path) -> Result<String> {
-    let (Ok(cache), Ok(page)) = (data.cache().canonicalize(), page.canonicalize()) else {
-        return Ok("This definition is no longer cached: run the lookup again.".into());
-    };
-    if !page.starts_with(&cache) || page.extension().is_none_or(|e| e != "html") {
-        bail!("{} is not a cached definition", page.display());
+/// The cached pages and shared HTML head for one lookup.
+#[derive(Debug)]
+pub struct PageCache<'a> {
+    data: &'a DataDir,
+    head: Vec<u8>,
+}
+
+impl<'a> PageCache<'a> {
+    pub fn new(data: &'a DataDir, wf_dir: &Path) -> Self {
+        Self {
+            data,
+            head: page_head(wf_dir),
+        }
     }
-    Ok(crate::item::plain_text(&String::from_utf8_lossy(
-        &std::fs::read(&page)?,
-    )))
+
+    /// Write the sanitized definition under the open pack's revision.
+    pub fn materialize(
+        &self,
+        id: &str,
+        rev: &str,
+        d: &DocView<'_>,
+        html: &[u8],
+    ) -> Result<PathBuf> {
+        // A damaged index cannot name a page outside the dictionary's cache folder.
+        let mut parts = Path::new(d.name).components();
+        if !matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            bail!("the index names an invalid page file '{}'", d.name);
+        }
+        let path = page_path(self.data, id, rev, d.name);
+        let body = sanitize::sanitize(html);
+        save_page(&path, &self.head, body.as_bytes())?;
+        Ok(path)
+    }
+}
+
+/// A blank preview for rows without a definition.
+pub fn blank_page(data: &DataDir) -> Result<PathBuf> {
+    let path = data.cache().join("blank.html");
+    save_page(&path, &[PAGE_START, BODY_START].concat(), b"")?;
+    Ok(path)
 }
 
 /// Drop cached HTML unused for [`MAX_AGE`] (regenerated on demand), then the longest unused
@@ -197,13 +229,14 @@ mod tests {
 
     #[test]
     fn a_page_of_another_length_never_matches_and_never_panics() {
-        let page = [PAGE_HEAD, b"body", PAGE_TAIL].concat();
-        assert!(page_matches(&page, b"body"));
-        assert!(!page_matches(&page, b"bodx"));
+        let head = [PAGE_START, BODY_START].concat();
+        let page = [head.as_slice(), b"body", PAGE_TAIL].concat();
+        assert!(page_matches(&page, &head, b"body"));
+        assert!(!page_matches(&page, &head, b"bodx"));
         // a shorter or longer file than expected (replaced between the size check and the read)
-        assert!(!page_matches(&page[..PAGE_HEAD.len() + 2], b"body"));
-        assert!(!page_matches(b"", b"body"));
-        assert!(!page_matches(&page, b"bo"));
+        assert!(!page_matches(&page[..head.len() + 2], &head, b"body"));
+        assert!(!page_matches(b"", &head, b"body"));
+        assert!(!page_matches(&page, &head, b"bo"));
     }
 
     #[test]
@@ -216,13 +249,57 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let old: &[u8] = b"<!DOCTYPE html><html lang=\"en\"><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"/></head><body>";
         std::fs::write(&path, [old, html, PAGE_TAIL].concat()).unwrap();
-        materialize(&data, "d", "r1", &ix.doc(0), html).unwrap();
+        PageCache::new(&data, data.path())
+            .materialize("d", "r1", &ix.doc(0), html)
+            .unwrap();
         let page = std::fs::read_to_string(&path).unwrap();
         assert!(!page.contains("<script") && !page.contains("refresh"));
         assert!(page.contains("http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"));
-        assert!(page.contains("d:title=\"w\"") && page.contains("fruit"));
-        assert_eq!(crate::item::plain_text(&page), "fruit\n");
-        assert!(is_page_of(&path, sanitize::sanitize(html).as_bytes()));
+        assert!(page.contains("d:title=\"w\""));
+        let doc = scraper::Html::parse_document(&page);
+        assert_eq!(doc.root_element().text().collect::<String>(), "fruit");
+        assert!(page_matches(
+            page.as_bytes(),
+            &page_head(data.path()),
+            sanitize::sanitize(html).as_bytes()
+        ));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn css_edits_replace_the_cached_head_and_cannot_close_style() {
+        let data = tmp();
+        let ix = one_entry_index(&data);
+        let css = data.file("dict-entry.css");
+        let render = || {
+            PageCache::new(&data, data.path())
+                .materialize("d", "r1", &ix.doc(0), b"fruit")
+                .unwrap()
+        };
+
+        let path = render();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("<style>"));
+        std::fs::write(&css, "body { color: red; }").unwrap();
+        assert_eq!(render(), path);
+        let red = std::fs::read_to_string(&path).unwrap();
+        assert!(red.contains("<style>body { color: red; }</style></head>"));
+
+        std::fs::write(&css, "body { color: tan; }").unwrap();
+        assert_eq!(render(), path);
+        let tan = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(tan.len(), red.len());
+        assert!(tan.contains("<style>body { color: tan; }</style></head>"));
+
+        std::fs::write(&css, "body { color: tan; } /* </sTyLe><p>escaped */").unwrap();
+        assert_eq!(render(), path);
+        let tan = std::fs::read_to_string(&path).unwrap();
+        assert!(tan.contains("<style>body { color: tan; }"));
+        assert_eq!(tan.to_ascii_lowercase().matches("</style>").count(), 1);
+        assert!(tan.ends_with("</style></head><body>fruit</body></html>"));
+
+        std::fs::remove_file(css).unwrap();
+        assert_eq!(render(), path);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("<style>"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
@@ -305,8 +382,12 @@ mod tests {
         let rev = |p: &Path| pack_rev(&File::open(p).unwrap()).unwrap();
         let (old_rev, new_rev) = (rev(&old_pack), rev(&new_pack));
         assert_ne!(old_rev, new_rev);
-        let shown = materialize(&data, "d", &new_rev, &ix.doc(0), b"new").unwrap();
-        let late = materialize(&data, "d", &old_rev, &ix.doc(0), b"old").unwrap();
+        let shown = PageCache::new(&data, data.path())
+            .materialize("d", &new_rev, &ix.doc(0), b"new")
+            .unwrap();
+        let late = PageCache::new(&data, data.path())
+            .materialize("d", &old_rev, &ix.doc(0), b"old")
+            .unwrap();
         assert_ne!(shown, late);
         assert!(std::fs::read_to_string(&shown).unwrap().contains("new"));
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -333,8 +414,12 @@ mod tests {
     fn a_same_size_page_with_other_content_is_rewritten() {
         let data = tmp();
         let ix = one_entry_index(&data);
-        let path = materialize(&data, "d", "r1", &ix.doc(0), b"red").unwrap();
-        materialize(&data, "d", "r1", &ix.doc(0), b"new").unwrap();
+        let path = PageCache::new(&data, data.path())
+            .materialize("d", "r1", &ix.doc(0), b"red")
+            .unwrap();
+        PageCache::new(&data, data.path())
+            .materialize("d", "r1", &ix.doc(0), b"new")
+            .unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -353,20 +438,17 @@ mod tests {
                 start: 0,
                 size: 0,
             };
-            assert!(materialize(&data, "d", "r1", &d, b"x").is_err(), "{name}");
+            assert!(
+                PageCache::new(&data, data.path())
+                    .materialize("d", "r1", &d, b"x")
+                    .is_err(),
+                "{name}"
+            );
         }
         assert_eq!(
             std::fs::read_to_string(data.file("imported.json")).unwrap(),
             "keep"
         );
-        std::fs::remove_dir_all(data.path()).unwrap();
-    }
-
-    #[test]
-    fn text_view_with_no_cache_folder_says_so_instead_of_failing() {
-        let data = tmp();
-        let msg = text_view(&data, &data.file("whatever.html")).unwrap();
-        assert!(msg.contains("run the lookup again"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 }

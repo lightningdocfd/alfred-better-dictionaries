@@ -11,17 +11,14 @@ Better search and live previews for built-in macOS dictionaries.
 
 ### Rebuilt in Rust
 This fork replaces the original Python + Meilisearch backend with `bd`, a
-single native Rust binary (v0.11.0, source in `bd/`). The workflow looks the
-same; what changed is underneath, plus a few additions such as `⌥↩` to view a
-definition as selectable text and the `d:`/`t:` search prefixes.
+single native Rust binary (v0.11.0, source in `bd/`). The Alfred 6 lookup UI
+shows the search field, results, and live definition preview in one window.
 
-**How it is built.** Alfred calls `bd` directly: the one binary does the import,
-the search, the first-run setup, upgrades and factory reset. There is no server
-and no AppleScript. The workflow also ships a few small shell scripts (first-run
-setup and pronunciation), `info.plist`, and the preview pane,
-[AlfredExtraPane](https://github.com/mr-pennyworth/alfred-extra-pane), a
-separate app that is not part of `bd`; `build.sh` patches it for Alfred 6 and
-slims it. `bd` is compiled for size with link-time optimisation and stripped.
+**How it is built.** `bd` handles imports, search, first-run setup, upgrades,
+and factory reset. There is no server and no AppleScript. The lookup UI in
+`lookup.alfredui/` runs `bd ui <query>`
+for live results. The binary is compiled for size with link-time optimisation
+and stripped.
 CI builds the Apple silicon package on an Intel Mac runner, because Apple
 silicon runners are often unavailable.
 
@@ -37,7 +34,7 @@ Python 3.14 + Meilisearch 1.6.1) on the New Oxford American Dictionary
 | Peak memory during import | 1.13 GB | 0.45 GB | ~2.5× less |
 | Warm lookup (whole command, process start included) | 40–46 ms | 6.9–7.9 ms | ~5–7× faster |
 | First lookup after a fresh import | 56–198 ms (first call could return nothing) | 10 ms | |
-| Background processes | permanent Meilisearch server | only the preview pane | |
+| Background processes | permanent Meilisearch server | temporary setup and repair jobs | |
 | Runtime dependencies | Python, venv, `uv`, Meilisearch, first-run download | none (pronunciation needs the internet) | |
 
 **Storage.** The original stored every entry twice: a 449 MB search database
@@ -89,10 +86,8 @@ Credit: the workflow design, UI and idea are
 ### Features
  - IPA (phonetic) pronunciations:
    Press `⌘↩` to hear the pronunciation.
- - Selectable text: press `⌥↩` to open the entry in Alfred's Text View, where you can select and copy any of it.
- - In-Alfred live previews with colors that
-   automatically adapt to Alfred's theme:
-   ![](images/auto-theme.png)
+ - Live previews in Alfred. Use `↑` and `↓` or `⌘1` through `⌘9` to select
+   a result. Press `↩` to open it in your browser.
 
  - Reverse search:
    ![](images/reverse-search.png)
@@ -115,7 +110,7 @@ the workflow sets itself up: it imports macOS's built-in dictionary and
 thesaurus in the background (a few seconds) and searches them together as
 one. Nothing to choose or import. If one of the two is not downloaded yet
 (Dictionary.app > Settings), setup imports the other and quietly tries again later. Each result is tagged with the book it
-came from, `⌘↩` plays the pronunciation and `⌥↩` opens the entry as selectable text.
+came from, and `⌘↩` plays the pronunciation.
 
 To search only one kind of book, type `lookup` first, then a prefix before
 the word. The prefix works only after `lookup`; typing `dict:` or `t:` on its
@@ -161,7 +156,6 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
  - Everything is done by `bd`, a single native Rust binary (source in
    `bd/`): importing, the search index and the lookups themselves. No
    Python, no virtual environment, no search server.
-   The workflow is just `bd`, a few tiny shell scripts and the extra pane.
    Apple Silicon only.
 
  - No AppleScript. Alfred shows one notification when an import or a factory
@@ -170,8 +164,7 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
 
  - Searches take a few milliseconds: the index is a single file per
    dictionary that is memory-mapped on demand and fully checked once per
-   file, not on every lookup. The preview pane is relaunched at most every
-   5 seconds, so if you quit it, it comes back on the next lookup after that. Results are ranked: exact
+   file. Results are ranked: exact
    title, then inflected forms ("ran" finds *run*), then title prefixes
    and words, then sub-phrases and typos, then the words of the definition itself.
 
@@ -181,17 +174,16 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    it stops working if that site changes its setup.
 
  - First-run setup removes the Gatekeeper quarantine flag from the workflow
-   folder (the programs are not signed by a registered developer) and turns on
-   Alfred's hidden `experimental.presssecretary` preference, which the preview
-   pane needs. It applies to all of Alfred and factory reset leaves it on; to
-   turn it off, run
+   folder (the programs are not signed by a registered developer). Earlier
+   releases enabled Alfred's `experimental.presssecretary` preference for the
+   floating preview. To clear that preference, run
    `defaults delete com.runningwithcrayons.Alfred experimental.presssecretary`.
 
  - In search, accents on Latin and Greek letters are ignored, and ø ł æ œ ß
    match o l ae oe ss. Search inside Chinese and Japanese definitions is
    limited, as unspaced text counts as one word.
 
- - Works with Alfred 5 and 6.
+ - The live lookup UI requires Alfred 6.
 
  - The first-run setup needs the dictionaries to be downloaded in
    Dictionary.app (Settings). If they are missing, `lookup` says so.
@@ -201,8 +193,9 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    HTML that Alfred previews is generated on demand for the few results
    shown and cached under `cache/`, in a folder per version of the pack, so a
    re-import never changes a page already shown (pruned after two days
-   unused and capped at 50 MB;
-   a cached page is rewritten whenever the definition behind it has changed).
+   unused and capped at 50 MB). Definition pages embed the workflow's
+   `dict-entry.css` when present. Lookup refreshes a cached page when its
+   definition or stylesheet changes.
 
 ### Building and upgrading without re-importing
 You need only Rust (`rustup`, version pinned in `bd/rust-toolchain.toml`) and the Xcode Command Line Tools (on an Intel Mac,

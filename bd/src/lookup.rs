@@ -1,5 +1,5 @@
-//! Alfred script-filter output for `lookup`, `search` and the combined search.
-use crate::cache::{materialize, pack_rev, read_definition};
+//! Search results for Alfred script filters and the live lookup UI.
+use crate::cache::{blank_page, pack_rev, read_definition, PageCache};
 use crate::dict;
 use crate::index::{DocView, Index, ShownView};
 use crate::item::{self, Sel};
@@ -19,13 +19,10 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
-pub use crate::cache::{prune as prune_cache, text_view};
+pub use crate::cache::prune as prune_cache;
 
 const LIMIT: usize = 9;
-
-const TEXT_VIEW_SUBTITLE: &str = "View as selectable text";
 
 const DAMAGED: (&str, &str) = (
     "A search index is damaged",
@@ -47,7 +44,7 @@ fn unavailable(d: &DocView<'_>, why: &str) -> Value {
 
 fn item_json(
     sel: &Sel,
-    data: &DataDir,
+    pages: &PageCache<'_>,
     id: &str,
     pack: &File,
     d: &DocView<'_>,
@@ -58,7 +55,7 @@ fn item_json(
         return unavailable(d, "Definition unavailable (try again)");
     };
     // without its page Alfred has nothing current to preview or open
-    let path = match pack_rev(pack).and_then(|rev| materialize(data, id, &rev, d, &html)) {
+    let path = match pack_rev(pack).and_then(|rev| pages.materialize(id, &rev, d, &html)) {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(e) => return unavailable(d, &format!("Couldn't save the definition page: {e:#}")),
     };
@@ -74,12 +71,71 @@ fn item_json(
     };
     let title = unescape_entities(d.title);
     let mut item = json!({"title": title, "subtitle": subtitle, "arg": path, "quicklookurl": path});
-    let mut mods = json!({"alt": {"subtitle": TEXT_VIEW_SUBTITLE}});
     if !pron.is_empty() {
-        mods["cmd"] = json!({"arg": pron, "subtitle": format!("🗣 {pron}")});
+        item["mods"] = json!({"cmd": {"arg": pron, "subtitle": format!("🗣 {pron}")}});
     }
-    item["mods"] = mods;
     item
+}
+
+/// Convert the shared lookup results into one Alfred UI action.
+pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
+    let items = result["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let messages = items.iter().filter(|item| item["valid"] == false).count();
+    let blank = if messages > 0 || items.is_empty() {
+        data.and_then(|data| blank_page(data).ok()).map_or_else(
+            || "about:blank".into(),
+            |path| path.to_string_lossy().into_owned(),
+        )
+    } else {
+        "about:blank".into()
+    };
+    let mut definitions = LIMIT.saturating_sub(messages);
+    let mut rows = Vec::with_capacity(items.len().min(LIMIT));
+    for item in items {
+        if rows.len() == LIMIT {
+            break;
+        }
+        if item["valid"] != false {
+            if definitions == 0 {
+                continue;
+            }
+            definitions -= 1;
+        }
+        let open = item["arg"].as_str().unwrap_or_default();
+        let page = if open.is_empty() {
+            blank.as_str()
+        } else {
+            open
+        };
+        rows.push(json!({
+            "uid": format!("row-{}", rows.len() + 1),
+            "title.text": item["title"],
+            "subtitle.text": item["subtitle"],
+            "page": page,
+            "open": open,
+            "pron": item["mods"]["cmd"]["arg"].as_str().unwrap_or_default()
+        }));
+    }
+    let preview = rows
+        .first()
+        .and_then(|row| row["page"].as_str())
+        .unwrap_or(&blank);
+    let pulse = match result["rerun"].as_u64() {
+        Some(secs) => {
+            json!({"src": "./ui.sh", "args": [query], "intervalmode": "regular", "interval": secs})
+        }
+        None => json!({"interval": 0}),
+    };
+    json!({
+        "update": {"ids": {
+            "results": {"data": {"type": "basic", "src": rows}, "select": "row-1"},
+            "preview": {"src": preview}
+        }},
+        "pulse": pulse
+    })
 }
 
 /// A script-filter result that only shows a message.
@@ -123,17 +179,14 @@ fn unwritable(e: &anyhow::Error) -> Value {
     )
 }
 
-/// `bd search <dict_id> <query>`: one dictionary's own keyword, with the same pairing check,
-/// background repair and preview pane as the combined lookup.
+/// Search one dictionary with the same pairing check and background repair as combined lookup.
 pub fn search_dict(data: &DataDir, wf_dir: &Path, id: &str, q: &str) -> Result<Value> {
-    if !q.is_empty() && is_safe_id(id) {
-        open_extra_pane(data, wf_dir);
-    }
-    search_dict_with(data, id, q, &jobs::spawn, &query::search)
+    search_dict_with(data, wf_dir, id, q, &jobs::spawn, &query::search)
 }
 
 fn search_dict_with(
     data: &DataDir,
+    wf_dir: &Path,
     id: &str,
     q: &str,
     spawn: Spawn<'_>,
@@ -169,7 +222,7 @@ fn search_dict_with(
             "Re-import it with .dict-import",
         ));
     }
-    let (mut result, damaged) = search_all(data, &opened, q, Labels::Hide, search)?;
+    let (mut result, damaged) = search_all(data, wf_dir, &opened, q, Labels::Hide, search)?;
     if damaged {
         attach_repair_notice(&mut result, start_repair(data, spawn), Cause::Damage, None);
     }
@@ -196,6 +249,7 @@ fn order_hits(all: &mut [(usize, Hit)]) {
 /// index turned out damaged (it is then deleted, for the caller to start its rebuild).
 fn search_all(
     data: &DataDir,
+    wf_dir: &Path,
     opened: &[Opened],
     q: &str,
     labels: Labels,
@@ -215,13 +269,14 @@ fn search_all(
     order_hits(&mut all);
     all.truncate(LIMIT);
     let sel = Sel::new()?;
+    let pages = PageCache::new(data, wf_dir);
     let render = |(i, h): &(usize, Hit)| {
         let o = &opened[*i];
         let d = o.index.doc(h.doc);
         render_row(&d, || {
             item_json(
                 &sel,
-                data,
+                &pages,
                 &o.dict.id,
                 &o.pack,
                 &d,
@@ -257,41 +312,6 @@ fn map_rows<T: Sync, R: Send>(
         Some(pool) => pool.install(|| items.par_iter().map(&f).collect()),
         None => items.iter().map(f).collect(),
     }
-}
-
-/// The preview pane is (re)launched at most this often; a pane the user quits comes back on the
-/// first lookup after the window has passed.
-const PANE_EVERY_SECS: u64 = 5;
-
-/// True if the pane should be launched now: no launch within `PANE_EVERY_SECS` per its marker.
-fn pane_due(data: &DataDir) -> bool {
-    !modified_within(&data.file("pane.opened"), PANE_EVERY_SECS)
-}
-
-fn open_extra_pane(data: &DataDir, wf_dir: &Path) {
-    open_pane_with(data, wf_dir, &launch_pane);
-}
-
-/// Launch the pane app, unless one was launched within the window; the marker is written only
-/// when `launch` succeeded.
-fn open_pane_with(data: &DataDir, wf_dir: &Path, launch: &dyn Fn(&Path) -> std::io::Result<()>) {
-    if !pane_due(data) {
-        return;
-    }
-    if launch(&wf_dir.join("AlfredExtraPane.app")).is_ok() {
-        let _ = std::fs::write(data.file("pane.opened"), "");
-    }
-}
-
-fn launch_pane(app: &Path) -> std::io::Result<()> {
-    Command::new("open")
-        .arg("-g")
-        .arg(app)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
 }
 
 /// What a job does when lookup asks for it; replaced in tests so no process starts.
@@ -340,7 +360,6 @@ fn lookup_with(
         );
         (m, false)
     } else {
-        open_extra_pane(data, wf_dir);
         let missing: Vec<Value> = chosen
             .iter()
             .filter(|d| !indexes.iter().any(|o| o.dict == **d) && !broken.contains(d))
@@ -353,7 +372,7 @@ fn lookup_with(
                 Some(indexes.swap_remove(at))
             })
             .collect();
-        let (mut result, damaged) = search_all(data, &picked, word, Labels::Show, search)?;
+        let (mut result, damaged) = search_all(data, wf_dir, &picked, word, Labels::Show, search)?;
         if let Some(items) = result["items"].as_array_mut() {
             items.extend(missing);
         }
@@ -565,6 +584,75 @@ mod tests {
     const HELLO: &[u8] = br#"<d:entry d:title="word">hello</d:entry>"#;
 
     #[test]
+    fn ui_rows_keep_the_result_actions_and_start_the_preview() {
+        let out = ui_action(
+            None,
+            "word",
+            &json!({"items": [{
+                "title": "word",
+                "subtitle": "[D] a definition",
+                "arg": "/a path/w.html",
+                "mods": {"cmd": {"arg": "wɜrd"}}
+            }]}),
+        );
+        let ids = &out["update"]["ids"];
+        assert_eq!(
+            ids["results"]["data"],
+            json!({"type": "basic", "src": [{
+                "uid": "row-1",
+                "title.text": "word",
+                "subtitle.text": "[D] a definition",
+                "page": "/a path/w.html",
+                "open": "/a path/w.html",
+                "pron": "wɜrd"
+            }]}),
+        );
+        assert_eq!(ids["results"]["select"], "row-1");
+        assert_eq!(ids["preview"]["src"], "/a path/w.html");
+        assert_eq!(out["pulse"], json!({"interval": 0}));
+    }
+
+    #[test]
+    fn ui_messages_show_a_blank_page_and_rerun_the_original_query() {
+        let data = temp();
+        let query = "--a \"quoted\" query";
+        let out = ui_action(Some(&data), query, &message_rerun("Waiting", "Progress", 2));
+        let ids = &out["update"]["ids"];
+        let row = &ids["results"]["data"]["src"][0];
+        assert_eq!(row["title.text"], "Waiting");
+        assert_eq!(row["subtitle.text"], "Progress");
+        assert_eq!(row["open"], "");
+        assert_eq!(row["pron"], "");
+        assert_eq!(ids["preview"]["src"], row["page"]);
+        let page = Path::new(row["page"].as_str().unwrap());
+        assert!(page.starts_with(data.cache()));
+        assert!(std::fs::read_to_string(page)
+            .unwrap()
+            .contains("<body></body>"));
+        assert_eq!(
+            out["pulse"],
+            json!({"src": "./ui.sh", "args": [query], "intervalmode": "regular", "interval": 2}),
+        );
+
+        let out = ui_action(None, query, &message("Error", "Data folder unavailable"));
+        assert_eq!(out["update"]["ids"]["preview"]["src"], "about:blank");
+        assert_eq!(out["pulse"], json!({"interval": 0}));
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn ui_keeps_repair_messages_within_the_row_limit() {
+        let mut items = vec![json!({"title": "word", "arg": "/word.html"}); LIMIT];
+        items.push(json!({"title": "Index repair", "valid": false}));
+        let out = ui_action(None, "word", &json!({"items": items}));
+        let rows = out["update"]["ids"]["results"]["data"]["src"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), LIMIT);
+        assert_eq!(rows[LIMIT - 1]["title.text"], "Index repair");
+    }
+
+    #[test]
     fn index_ok_checks_the_recorded_pack_length() {
         let data = temp();
         std::fs::create_dir_all(data.dict_dir("d")).unwrap();
@@ -586,68 +674,35 @@ mod tests {
     }
 
     #[test]
-    fn every_result_offers_the_text_view_on_option() {
+    fn script_filter_rows_keep_quicklook_and_pronunciation_without_option_return() {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
         let v = item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d1",
             &pack,
             &ix.doc(0),
             &ix.shown(0),
             None,
         );
-        assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
-        assert!(
-            v["mods"]["alt"].get("arg").is_none(),
-            "keeps the page path as its arg"
-        );
+        assert!(v["mods"].get("alt").is_none());
+        assert_eq!(v["quicklookurl"], v["arg"]);
         let ipa =
             r#"<d:entry d:title="word"><span d:prn="IPA" class="ph t_IPA">wɜrd</span></d:entry>"#
                 .as_bytes();
         let (ix, pack) = one_doc(&data, "d2", Some(ipa));
         let v = item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d2",
             &pack,
             &ix.doc(0),
             &ix.shown(0),
             None,
         );
-        assert_eq!(v["mods"]["alt"]["subtitle"], TEXT_VIEW_SUBTITLE);
+        assert!(v["mods"].get("alt").is_none());
         assert_eq!(v["mods"]["cmd"]["arg"], "wɜrd");
-        std::fs::remove_dir_all(data.path()).unwrap();
-    }
-
-    #[test]
-    fn text_view_reads_cached_pages_only() {
-        let data = temp();
-        let (ix, pack) = one_doc(&data, "d1", Some(br#"<d:entry d:title="word"><span class="hg">word</span><span class="se2">one</span></d:entry>"#));
-        let v = item_json(
-            &Sel::new().unwrap(),
-            &data,
-            "d1",
-            &pack,
-            &ix.doc(0),
-            &ix.shown(0),
-            None,
-        );
-        let page = Path::new(v["arg"].as_str().unwrap());
-        assert_eq!(text_view(&data, page).unwrap(), "word\none\n");
-        let outside = data.file("outside.html");
-        std::fs::write(&outside, "secret").unwrap();
-        assert!(text_view(&data, &outside).is_err());
-        let sneaky = data.cache().join("d1/../../outside.html");
-        assert!(text_view(&data, &sneaky).is_err());
-        let notes = data.cache_of("d1").join("notes.txt");
-        std::fs::write(&notes, "text").unwrap();
-        assert!(text_view(&data, &notes).is_err());
-        let gone = page_path(&data, "d1", &pack_rev(&pack).unwrap(), "n9.html");
-        assert!(text_view(&data, &gone)
-            .unwrap()
-            .contains("run the lookup again"));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
@@ -657,7 +712,7 @@ mod tests {
         let (ix, pack) = one_doc(&data, "d1", None);
         let v = item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d1",
             &pack,
             &ix.doc(0),
@@ -676,7 +731,7 @@ mod tests {
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
         let v = item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d1",
             &pack,
             &ix.doc(0),
@@ -698,7 +753,7 @@ mod tests {
         std::fs::write(&path, "<html><body></body></html>").unwrap();
         item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d1",
             &pack,
             &ix.doc(0),
@@ -720,7 +775,7 @@ mod tests {
         );
         let v = item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d1",
             &pack,
             &ix.doc(0),
@@ -747,7 +802,7 @@ mod tests {
         pack_and_index(&data, "d", sense("other sense")).unwrap();
         let v = item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d",
             &p.pack,
             &p.index.doc(0),
@@ -766,7 +821,7 @@ mod tests {
         std::fs::write(data.cache(), "a file where the cache folder goes").unwrap();
         let v = item_json(
             &Sel::new().unwrap(),
-            &data,
+            &PageCache::new(&data, data.path()),
             "d1",
             &pack,
             &ix.doc(0),
@@ -813,7 +868,7 @@ mod tests {
             )],
         )
         .unwrap();
-        let v = search_dict_with(&data, "good", "word", &spawn, &panics).unwrap();
+        let v = search_dict_with(&data, &data.file("wf"), "good", "word", &spawn, &panics).unwrap();
         assert_eq!(titles(&v), [DAMAGED.0]);
         assert_eq!(*started.borrow(), [Job::Migrate, Job::Migrate]);
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -823,7 +878,9 @@ mod tests {
     fn reuse_refreshes_the_cache_mtime() {
         let data = temp();
         let (ix, _pack) = one_doc(&data, "d1", None);
-        let path = materialize(&data, "d1", "r1", &ix.doc(0), b"x").unwrap();
+        let path = PageCache::new(&data, data.path())
+            .materialize("d1", "r1", &ix.doc(0), b"x")
+            .unwrap();
         let old = SystemTime::now() - Duration::from_secs(10 * 86400);
         std::fs::File::options()
             .write(true)
@@ -832,7 +889,9 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(!modified_within(&path, 3600));
-        materialize(&data, "d1", "r1", &ix.doc(0), b"x").unwrap();
+        PageCache::new(&data, data.path())
+            .materialize("d1", "r1", &ix.doc(0), b"x")
+            .unwrap();
         assert!(modified_within(&path, 3600));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -963,20 +1022,52 @@ mod tests {
         let data = data_with_good_dict();
         let started = RefCell::new(vec![]);
         let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
-        let v = search_dict_with(&data, "good", "word", &spawn, &query::search).unwrap();
+        let v = search_dict_with(
+            &data,
+            &data.file("wf"),
+            "good",
+            "word",
+            &spawn,
+            &query::search,
+        )
+        .unwrap();
         assert_eq!(titles(&v), ["word"]);
         assert!(started.borrow().is_empty());
         let mut pack = std::fs::read(data.pack("good")).unwrap();
         pack.push(0);
         std::fs::write(data.pack("good"), pack).unwrap();
-        let v = search_dict_with(&data, "good", "word", &spawn, &query::search).unwrap();
+        let v = search_dict_with(
+            &data,
+            &data.file("wf"),
+            "good",
+            "word",
+            &spawn,
+            &query::search,
+        )
+        .unwrap();
         assert!(titles(&v)[0].starts_with("Upgrading"));
         assert_eq!(v["rerun"], 2);
         assert_eq!(*started.borrow(), [Job::Migrate]);
-        let v = search_dict_with(&data, "never-imported", "word", &spawn, &query::search).unwrap();
+        let v = search_dict_with(
+            &data,
+            &data.file("wf"),
+            "never-imported",
+            "word",
+            &spawn,
+            &query::search,
+        )
+        .unwrap();
         assert!(titles(&v)[0].contains("not imported"), "{v}");
         register_dict(&data, "Gone", "gone").unwrap();
-        let v = search_dict_with(&data, "gone", "word", &spawn, &query::search).unwrap();
+        let v = search_dict_with(
+            &data,
+            &data.file("wf"),
+            "gone",
+            "word",
+            &spawn,
+            &query::search,
+        )
+        .unwrap();
         assert!(titles(&v)[0].contains("missing"));
         assert_eq!(
             *started.borrow(),
@@ -985,7 +1076,10 @@ mod tests {
         );
         // an id that is a path never reaches the filesystem, so no repair starts outside the folder
         for bad in ["../good", "/tmp", ".."] {
-            assert!(search_dict_with(&data, bad, "word", &spawn, &query::search).is_err());
+            assert!(
+                search_dict_with(&data, &data.file("wf"), bad, "word", &spawn, &query::search)
+                    .is_err()
+            );
         }
         assert_eq!(*started.borrow(), [Job::Migrate]);
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -1221,13 +1315,14 @@ mod tests {
         pack_and_index(&data, "d", vec![("word".into(), vec![ipa.into()])]).unwrap();
         let p = open_paired(&data, "d").unwrap();
         let sel = Sel::new().unwrap();
+        let pages = PageCache::new(&data, data.path());
         let (d, shown) = (p.index.doc(0), p.index.shown(0));
         assert_eq!(
             (shown.subtitle, shown.pron),
             (item::display(&sel, ipa).0.as_str(), "wɜrd"),
             "the index holds the line display() derives"
         );
-        let row = item_json(&sel, &data, "d", &p.pack, &d, &shown, Some("D"));
+        let row = item_json(&sel, &pages, "d", &p.pack, &d, &shown, Some("D"));
         // the same row as one rendered from the definition alone (no precomputed line)
         let none = ShownView {
             hash: 0,
@@ -1235,7 +1330,7 @@ mod tests {
             pron: "",
         };
         assert_eq!(
-            item_json(&sel, &data, "d", &p.pack, &d, &none, Some("D")),
+            item_json(&sel, &pages, "d", &p.pack, &d, &none, Some("D")),
             row
         );
         assert_eq!(row["mods"]["cmd"]["arg"], "wɜrd");
@@ -1247,13 +1342,14 @@ mod tests {
         let data = temp();
         let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
         let sel = Sel::new().unwrap();
+        let pages = PageCache::new(&data, data.path());
         // a line recorded for a definition the pack does not hold
         let wrong = ShownView {
             hash: content_hash(b"other"),
             subtitle: "stale line",
             pron: "stale",
         };
-        let v = item_json(&sel, &data, "d1", &pack, &ix.doc(0), &wrong, None);
+        let v = item_json(&sel, &pages, "d1", &pack, &ix.doc(0), &wrong, None);
         assert_eq!(v["subtitle"], "hello");
         assert!(v["mods"].get("cmd").is_none());
         // the line is used once it is the one for these bytes
@@ -1265,61 +1361,10 @@ mod tests {
             subtitle: "stale linf",
             ..right
         };
-        let v = item_json(&sel, &data, "d1", &pack, &ix.doc(0), &damaged, None);
+        let v = item_json(&sel, &pages, "d1", &pack, &ix.doc(0), &damaged, None);
         assert_eq!(v["subtitle"], "hello", "a damaged stored line is not shown");
-        let v = item_json(&sel, &data, "d1", &pack, &ix.doc(0), &right, None);
+        let v = item_json(&sel, &pages, "d1", &pack, &ix.doc(0), &right, None);
         assert_eq!(v["subtitle"], "stale line");
-        std::fs::remove_dir_all(data.path()).unwrap();
-    }
-
-    #[test]
-    fn the_preview_pane_is_launched_at_most_every_few_seconds() {
-        let data = temp();
-        assert!(pane_due(&data), "never launched");
-        std::fs::write(data.file("pane.opened"), "").unwrap();
-        assert!(!pane_due(&data), "just launched");
-        let old = SystemTime::now() - Duration::from_secs(PANE_EVERY_SECS + 1);
-        std::fs::File::options()
-            .write(true)
-            .open(data.file("pane.opened"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        assert!(
-            pane_due(&data),
-            "a quit pane comes back once the window has passed"
-        );
-        std::fs::remove_dir_all(data.path()).unwrap();
-    }
-
-    #[test]
-    fn the_pane_launcher_is_skipped_inside_the_window_and_a_failed_launch_leaves_no_marker() {
-        let data = temp();
-        let wf = data.file("wf");
-        let calls = RefCell::new(vec![]);
-        let fails = |app: &Path| {
-            calls.borrow_mut().push(app.to_path_buf());
-            Err(std::io::Error::other("no such app"))
-        };
-        open_pane_with(&data, &wf, &fails);
-        assert_eq!(calls.borrow().len(), 1, "launched when due");
-        assert!(
-            !data.file("pane.opened").exists(),
-            "a failed launch is retried"
-        );
-        let works = |app: &Path| {
-            calls.borrow_mut().push(app.to_path_buf());
-            Ok(())
-        };
-        open_pane_with(&data, &wf, &works);
-        assert_eq!(calls.borrow()[1], wf.join("AlfredExtraPane.app"));
-        assert!(data.file("pane.opened").exists(), "marker after a launch");
-        open_pane_with(&data, &wf, &works);
-        assert_eq!(
-            calls.borrow().len(),
-            2,
-            "not launched again inside the window"
-        );
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

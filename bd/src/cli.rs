@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: bd <import|search|lookup|setup|list-unimported|prepare-workflow|migrate|text-view|factory-reset|package|upgrade|say-ipa|version> ...";
+const USAGE: &str = "usage: bd <import|search|lookup|ui|setup|list-unimported|prepare-workflow|migrate|factory-reset|package|upgrade|say-ipa|version> ...";
 
 /// One parsed `bd` invocation. A missing `data` means the workflow's default data folder.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,9 +39,8 @@ enum Command {
         query: String,
         data: Option<PathBuf>,
     },
-    TextView {
-        page: PathBuf,
-        data: Option<PathBuf>,
+    Ui {
+        query: String,
     },
     FactoryReset {
         data: Option<PathBuf>,
@@ -126,8 +125,8 @@ fn parse(args: Vec<String>) -> Result<Command> {
     let Some(cmd) = args.next() else {
         bail!(USAGE);
     };
-    // lookup and search take the user's raw text, which may begin with dashes
-    let free_text = matches!(cmd.as_str(), "lookup" | "search");
+    // Search commands take raw query text, which may begin with dashes.
+    let free_text = matches!(cmd.as_str(), "lookup" | "search" | "ui");
     let takes = |names: &[&str]| names.contains(&cmd.as_str());
     let keep_backup = takes(&["migrate", "upgrade"]) && args.flag("--keep-backup");
     let migrate_after = !(takes(&["upgrade"]) && args.flag("--no-migrate"));
@@ -171,9 +170,8 @@ fn parse(args: Vec<String>) -> Result<Command> {
             query: args.next().unwrap_or_default(),
             data: args.data(),
         },
-        "text-view" => Command::TextView {
-            page: args.required("bd text-view <cached page.html>")?.into(),
-            data: args.data(),
+        "ui" => Command::Ui {
+            query: args.next().unwrap_or_default(),
         },
         "factory-reset" => Command::FactoryReset { data: args.data() },
         "package" => {
@@ -261,19 +259,28 @@ fn execute(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Search { id, query, data } => {
-            show_and_prune(data_dir(data, &wf_dir), |data| {
+            show_and_prune(data_dir(data, &wf_dir), None, |data| {
                 lookup::search_dict(data, &wf_dir, &id, &query)
             });
             Ok(())
         }
         Command::Lookup { query, data } => {
-            show_and_prune(data_dir(data, &wf_dir), |data| {
+            show_and_prune(data_dir(data, &wf_dir), None, |data| {
                 lookup::lookup(data, &wf_dir, &query)
             });
             Ok(())
         }
-        Command::TextView { page, data } => {
-            print!("{}", lookup::text_view(&data_dir(data, &wf_dir)?, &page)?);
+        Command::Ui { query } => {
+            let id = std::env::var("dict_id").unwrap_or_default();
+            let data = data_dir(None, &wf_dir)
+                .and_then(|data| DataDir::new(std::path::absolute(data.path())?));
+            show_and_prune(data, Some(&query), |data| {
+                if id.is_empty() {
+                    lookup::lookup(data, &wf_dir, &query)
+                } else {
+                    lookup::search_dict(data, &wf_dir, &id, &query)
+                }
+            });
             Ok(())
         }
         Command::FactoryReset { data } => {
@@ -330,13 +337,19 @@ fn execute(command: Command) -> Result<()> {
     }
 }
 
-/// Print a search's script-filter output, then drop old rendered pages.
+/// Print search output for the caller and then prune old rendered pages.
 fn show_and_prune(
     data: Result<DataDir>,
+    ui_query: Option<&str>,
     search: impl FnOnce(&DataDir) -> Result<serde_json::Value>,
 ) {
     let opened = data.as_ref().ok().cloned();
-    println!("{}", script_filter(data, search));
+    let result = script_filter(data, search);
+    if let Some(query) = ui_query {
+        println!("{}", lookup::ui_action(opened.as_ref(), query, &result));
+    } else {
+        println!("{result}");
+    }
     if let Some(data) = opened {
         lookup::prune_cache(&data);
     }
@@ -522,6 +535,24 @@ mod tests {
     }
 
     #[test]
+    fn ui_takes_one_raw_query() {
+        for query in ["", "--data", "-word", " d: word "] {
+            assert_eq!(
+                parsed(&["ui", query]).unwrap(),
+                Command::Ui {
+                    query: query.into()
+                }
+            );
+        }
+        assert!(parsed(&["ui", "word", "extra"]).is_err());
+    }
+
+    #[test]
+    fn the_removed_text_view_is_not_a_subcommand() {
+        assert!(parsed(&["text-view", "/p.html"]).is_err());
+    }
+
+    #[test]
     fn an_empty_data_argument_means_the_default_folder() {
         assert_eq!(
             parsed(&["lookup", "word", ""]).unwrap(),
@@ -558,7 +589,6 @@ mod tests {
         assert!(parsed(&["upgrade", ".", "/wf", "extra"]).is_err());
         assert!(parsed(&["lookup", "word", "/d", "extra"]).is_err());
         assert!(parsed(&["version", "x"]).is_err());
-        assert!(parsed(&["text-view", "/p.html", "--bad"]).is_err());
         assert!(parsed(&["search", "id", "--q", "/d"]).is_ok());
     }
 
