@@ -314,11 +314,19 @@ mod tests {
     fn curl_reads_the_url_from_its_config_and_reports_failure() {
         let from = scratch("from");
         let to = from.with_extension("out");
-        download(CURL, &format!("file://{}", from.display()), &to).unwrap();
+        let path = from
+            .to_str()
+            .unwrap()
+            .split('/')
+            .map(uri_encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!("file://{path}");
+        download(CURL, &url, &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"audio");
         std::fs::remove_file(&from).unwrap();
         std::fs::remove_file(&to).unwrap();
-        assert!(download(CURL, &format!("file://{}", from.display()), &to).is_err());
+        assert!(download(CURL, &url, &to).is_err());
     }
 
     #[test]

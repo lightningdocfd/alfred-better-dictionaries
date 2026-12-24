@@ -54,7 +54,7 @@ def first(name, title, text):
     result = response(name)
     assert result["pulse"]["interval"] == 0, result
     row = result["update"]["ids"]["results"]["data"]["src"][0]
-    assert row["title"]["text"] == title and text in row["subtitle"]["text"], row
+    assert row["title.text"] == title and text in row["subtitle.text"], row
     assert title in pathlib.Path(row["page"]).read_text(), row
     assert title in pathlib.Path(row["open"]).read_text(), row
 

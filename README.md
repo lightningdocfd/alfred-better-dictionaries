@@ -11,7 +11,7 @@ Better search and live previews for built-in macOS dictionaries.
 
 ### Rebuilt in Rust
 This fork replaces the original Python + Meilisearch backend with `bd`, a
-single native Rust binary (v0.11.0, source in `bd/`). The Alfred 6 lookup UI
+single native Rust binary (v0.12.0, source in `bd/`). The Alfred 6 lookup UI
 shows the search field, results, and live definition preview in one window.
 
 **How it is built.** `bd` handles imports, search, first-run setup, upgrades,
@@ -149,7 +149,9 @@ setup or upgrade is still running (a notification says so), and restores the
 original workflow (keeping the current one as `info.plist.bkp`) before deleting
 anything. The original copy (`info.plist.orig`) must belong to this workflow
 and contain runnable lookup and reset objects with their required connections.
-Setup saves the backup under the same lock that upgrade uses to patch it.
+Setup saves the backup under the same lock that upgrade uses to patch it. If
+you import the new workflow over an older version, setup refreshes a backup
+that depends on retired workflow files.
 
 
 ### Notes and Warnings
@@ -192,20 +194,17 @@ Setup saves the backup under the same lock that upgrade uses to patch it.
    (`<dict>/defs.pack`) next to its search index (`<dict>/index.bin`); the
    HTML that Alfred previews is generated on demand for the few results
    shown and cached under `cache/`, in a folder per version of the pack, so a
-   re-import never changes a page already shown (pruned after two days
-   unused and capped at 50 MB). Definition pages embed the workflow's
+   re-import never changes a page already shown. Pruning removes pages unused
+   for two days, then trims toward 50 MB while keeping pages used in the last
+   minute. Definition pages embed the workflow's
    `dict-entry.css` when present. Lookup refreshes a cached page when its
    definition or stylesheet changes.
 
 ### Building and upgrading without re-importing
 You need only Rust (`rustup`, version pinned in `bd/rust-toolchain.toml`) and the Xcode Command Line Tools (on an Intel Mac,
 also `rustup target add aarch64-apple-darwin`). `./build.sh`
-makes `Better Dictionaries.arm64.alfredworkflow`. It rebuilds the preview pane
-from a pinned download whose SHA-256 it checks every time: restores the Sparkle
-framework's symlinks, keeps only the arm64 code, strips local symbols, gives the
-updater a dead feed and an unused key so it cannot install anything (an update
-would undo the Alfred 6 patch) and re-signs the whole app. Each release also
-publishes the workflow's `.sha256`.
+makes `Better Dictionaries.arm64.alfredworkflow` with the arm64 `bd` and
+`lookup.alfredui/`. Each release also publishes the workflow's `.sha256`.
 
 To upgrade an installed workflow without a checkout, unzip the new
 `.alfredworkflow` and run its `bd`: `bd upgrade <unzipped folder> <installed
@@ -218,9 +217,11 @@ workflow folder if it isn't found automatically). Your imported
 dictionaries, keywords and hotkeys are kept, and no re-import from the
 macOS dictionary files is needed.
 
-It builds `bd`, patches the installed workflow's scripts, builds the new
-search index from your existing dictionaries, then deletes the old
-Meilisearch server and database and any leftover Python/`uv` files
+It builds `bd`, installs the lookup UI, and patches `info.plist.orig` before
+the live `info.plist`. Existing stock lookup and dictionary search filters
+become keywords that launch the UI. If you are upgrading from the old
+Meilisearch layout, it builds the search index from your existing dictionaries,
+then deletes the old Meilisearch server and database and any leftover Python/`uv` files
 (`--keep-backup` keeps the database; `--no-migrate` lets the first `lookup`
 do the conversion in the background, still honouring `--keep-backup`).
 Migration imports the readable old HTML pages, logs page read errors in

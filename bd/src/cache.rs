@@ -2,7 +2,9 @@
 use crate::index::DocView;
 use crate::pack::{read_from_pack, title_of};
 use crate::sanitize;
-use crate::store::{modified_within, write_atomic_with, DataDir, Durability};
+use crate::store::{
+    lock_shared, modified_within, try_lock_exclusive, write_atomic_with, DataDir, Durability,
+};
 use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::Write;
@@ -18,6 +20,10 @@ const MAX_AGE: Duration = Duration::from_secs(2 * 86400);
 
 /// Beyond this total, the pages unused longest are dropped first.
 const MAX_BYTES: u64 = 50 << 20;
+
+const MIN_AGE: Duration = Duration::from_secs(60);
+
+const CACHE_LOCK: &str = "cache.lock";
 
 /// The pruning pass runs at most this often.
 const PRUNE_EVERY_SECS: u64 = 3600;
@@ -88,30 +94,29 @@ fn page_matches(page: &[u8], head: &[u8], body: &[u8]) -> bool {
 }
 
 /// Reuse exact matches and refresh their mtime for pruning.
-fn save_page(path: &Path, head: &[u8], body: &[u8]) -> Result<()> {
+fn save_page(data: &DataDir, path: &Path, head: &[u8], body: &[u8]) -> Result<()> {
+    let _pruning = lock_shared(&data.file(CACHE_LOCK))?;
     let size = (head.len() + body.len() + PAGE_TAIL.len()) as u64;
     if std::fs::metadata(path).is_ok_and(|m| m.len() == size)
         && std::fs::read(path).is_ok_and(|page| page_matches(&page, head, body))
+        && File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(SystemTime::now()))
+            .is_ok()
     {
-        if let Ok(f) = File::options().write(true).open(path) {
-            let _ = f.set_modified(SystemTime::now());
-        }
         return Ok(());
     }
     let dir = path
         .parent()
         .context("the cached page has no parent folder")?;
-    let write = || {
-        std::fs::create_dir_all(dir)?;
-        write_atomic_with(path, Durability::Buffered, |o| {
-            o.write_all(head)?;
-            o.write_all(body)?;
-            o.write_all(PAGE_TAIL)?;
-            Ok(())
-        })
-    };
-    // A prune can remove the empty folder between its creation and the write.
-    write().or_else(|_| write())
+    std::fs::create_dir_all(dir)?;
+    write_atomic_with(path, Durability::Buffered, |o| {
+        o.write_all(head)?;
+        o.write_all(body)?;
+        o.write_all(PAGE_TAIL)?;
+        Ok(())
+    })
 }
 
 /// The cached pages and shared HTML head for one lookup.
@@ -147,7 +152,7 @@ impl<'a> PageCache<'a> {
         }
         let path = page_path(self.data, id, rev, d.name);
         let body = sanitize::sanitize(html);
-        save_page(&path, &self.head, body.as_bytes())?;
+        save_page(self.data, &path, &self.head, body.as_bytes())?;
         Ok(path)
     }
 }
@@ -155,16 +160,20 @@ impl<'a> PageCache<'a> {
 /// A blank preview for rows without a definition.
 pub fn blank_page(data: &DataDir) -> Result<PathBuf> {
     let path = data.cache().join("blank.html");
-    save_page(&path, &[PAGE_START, BODY_START].concat(), b"")?;
+    save_page(data, &path, &[PAGE_START, BODY_START].concat(), b"")?;
     Ok(path)
 }
 
-/// Drop cached HTML unused for [`MAX_AGE`] (regenerated on demand), then the longest unused
-/// beyond [`MAX_BYTES`], and folders (such as those of replaced pack revisions) left empty that
-/// long. A marker file keeps the directory walk to at most once per [`PRUNE_EVERY_SECS`].
+/// Drop expired pages and empty folders, then trim older pages toward the size limit.
 pub fn prune(data: &DataDir) {
     let marker = data.cache().join(".pruned");
     if modified_within(&marker, PRUNE_EVERY_SECS) || !data.cache().is_dir() {
+        return;
+    }
+    let Ok(Some(_pruning)) = try_lock_exclusive(&data.file(CACHE_LOCK)) else {
+        return;
+    };
+    if modified_within(&marker, PRUNE_EVERY_SECS) {
         return;
     }
     let walk = walkdir::WalkDir::new(data.cache())
@@ -196,13 +205,13 @@ pub fn prune(data: &DataDir) {
     let _ = std::fs::write(&marker, "");
 }
 
-/// Remove the oldest of `pages` (time, size, path) until the rest total at most `limit`.
+/// Trim the oldest pages toward the size limit while keeping recently used pages.
 fn trim(mut pages: Vec<(SystemTime, u64, PathBuf)>, limit: u64) {
     pages.sort_unstable_by(|a, b| b.cmp(a));
     let mut total = 0;
-    for (_, size, path) in pages {
+    for (used, size, path) in pages {
         total += size;
-        if total > limit {
+        if total > limit && used.elapsed().unwrap_or_default() >= MIN_AGE {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -347,6 +356,33 @@ mod tests {
         }
         prune(&data);
         assert!(page(0).exists() && page(1).exists() && !page(2).exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_recent_pages_even_when_they_exceed_the_cache_limit() {
+        let data = tmp();
+        let page = |name| data.cache().join(name);
+        std::fs::create_dir_all(data.cache()).unwrap();
+        for name in ["recent.html", "older.html"] {
+            File::create(page(name))
+                .unwrap()
+                .set_len(MAX_BYTES)
+                .unwrap();
+        }
+        let recent = page("recent.html");
+        let older = page("older.html");
+        set_age(&older, 1);
+        File::options()
+            .write(true)
+            .open(&recent)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(30))
+            .unwrap();
+        let blank = blank_page(&data).unwrap();
+        prune(&data);
+        assert!(recent.is_file() && blank.is_file());
+        assert!(!older.exists());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

@@ -259,13 +259,13 @@ fn execute(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Search { id, query, data } => {
-            show_and_prune(data_dir(data, &wf_dir), None, |data| {
+            show_and_prune(data_dir(data, &wf_dir), false, |data| {
                 lookup::search_dict(data, &wf_dir, &id, &query)
             });
             Ok(())
         }
         Command::Lookup { query, data } => {
-            show_and_prune(data_dir(data, &wf_dir), None, |data| {
+            show_and_prune(data_dir(data, &wf_dir), false, |data| {
                 lookup::lookup(data, &wf_dir, &query)
             });
             Ok(())
@@ -274,7 +274,7 @@ fn execute(command: Command) -> Result<()> {
             let id = std::env::var("dict_id").unwrap_or_default();
             let data = data_dir(None, &wf_dir)
                 .and_then(|data| DataDir::new(std::path::absolute(data.path())?));
-            show_and_prune(data, Some(&query), |data| {
+            show_and_prune(data, true, |data| {
                 if id.is_empty() {
                     lookup::lookup(data, &wf_dir, &query)
                 } else {
@@ -340,13 +340,13 @@ fn execute(command: Command) -> Result<()> {
 /// Print search output for the caller and then prune old rendered pages.
 fn show_and_prune(
     data: Result<DataDir>,
-    ui_query: Option<&str>,
+    ui: bool,
     search: impl FnOnce(&DataDir) -> Result<serde_json::Value>,
 ) {
     let opened = data.as_ref().ok().cloned();
     let result = script_filter(data, search);
-    if let Some(query) = ui_query {
-        println!("{}", lookup::ui_action(opened.as_ref(), query, &result));
+    if ui {
+        println!("{}", lookup::ui_action(opened.as_ref(), &result));
     } else {
         println!("{result}");
     }
@@ -439,7 +439,8 @@ fn list_unimported(
                     let sub = "Imported, but its search data is unavailable: select to re-import";
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
                 } else if unwired(&id) {
-                    let sub = "Imported, but its keyword is missing: select to add it";
+                    let sub =
+                        "Imported, but its search is missing or disconnected: select to repair it";
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
                 }
             }
@@ -743,6 +744,46 @@ mod tests {
         assert_eq!(Path::new(arg), bundle);
         import::import(&data, &root, Path::new(arg), Objects::Create).unwrap();
         assert!(crate::pack::index_ok(&data, id));
+        assert_eq!(pick()["items"], json!([]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_picker_offers_disconnected_searches_and_reimport_repairs_them_in_place() {
+        let root = std::env::temp_dir().join(format!("bd-picker-wire-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(root.join("data")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("info.plist");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../info.plist"), &path).unwrap();
+        let bundle = root.join("book.dictionary");
+        let id = "example-book";
+        crate::appledict::test_bundle(&bundle, "example.book", "Book", "book");
+        import::import(&data, &root, &bundle, Objects::Create).unwrap();
+        let original = graph::Graph::load(&path).unwrap();
+        let mut disconnected = graph::Graph::load(&path).unwrap();
+        let connections = disconnected
+            .root
+            .get_mut("connections")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap();
+        let (_, argument_edges) = connections
+            .iter_mut()
+            .find(|(uid, edges)| {
+                uid.as_str() != graph::LOOKUP_INPUT
+                    && edges.as_array().unwrap().iter().any(|edge| {
+                        edge.as_dictionary().unwrap()["destinationuid"].as_string()
+                            == Some(graph::LOOKUP_UI)
+                    })
+            })
+            .unwrap();
+        argument_edges.as_array_mut().unwrap().clear();
+        disconnected.save().unwrap();
+        let pick = || list_unimported(&data, &root, vec![bundle.clone()]).unwrap();
+        assert_eq!(pick()["items"][0]["arg"].as_str(), bundle.to_str());
+        assert!(!disconnected.has_search_for(id));
+        import::import(&data, &root, &bundle, Objects::Create).unwrap();
+        assert_eq!(graph::Graph::load(&path).unwrap().root, original.root);
         assert_eq!(pick()["items"], json!([]));
         std::fs::remove_dir_all(root).unwrap();
     }

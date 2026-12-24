@@ -67,12 +67,25 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save the first workflow plist under the same lock used to patch it during upgrade.
+/// Save the workflow plist on first run or replace an obsolete reset backup.
 pub fn save_original(wf_dir: &Path) -> Result<()> {
     let _wf = graph::lock_workflow(wf_dir)?;
+    let live = wf_dir.join("info.plist");
     let original = wf_dir.join("info.plist.orig");
     if !original.is_file() {
-        copy_atomic(&wf_dir.join("info.plist"), &original)?;
+        return copy_atomic(&live, &original);
+    }
+    if let Ok(saved) = graph::Graph::load(&original) {
+        if !saved.has_object(graph::LOOKUP_UI) || references_retired_runtime(&saved.root) {
+            let current = graph::Graph::load(&live)?;
+            if current.has_object(graph::LOOKUP_UI)
+                && saved.root.get("bundleid") == current.root.get("bundleid")
+                && has_required_graph(&current.root) == Some(true)
+                && !references_retired_runtime(&current.root)
+            {
+                copy_atomic(&live, &original)?;
+            }
+        }
     }
     Ok(())
 }
@@ -98,7 +111,13 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
     {
         let _wf = graph::lock_workflow(wf_dir)?;
         let plist = wf_dir.join("info.plist");
-        let restored = checked_original(&original, &env::bundle_id(&plist)?)?;
+        let live = graph::Graph::load(&plist)?;
+        let bundle_id = live
+            .root
+            .get("bundleid")
+            .and_then(Value::as_string)
+            .context("the live plist has no bundleid")?;
+        let restored = checked_original(&original, bundle_id, live.has_object(graph::LOOKUP_UI))?;
         copy_atomic(&plist, &wf_dir.join("info.plist.bkp"))?;
         write_atomic_with(&plist, Durability::Sync, |w| Ok(w.write_all(&restored)?))?;
     }
@@ -106,7 +125,7 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
 }
 
 /// The bytes of the original plist after checking its identity and essential wiring.
-fn checked_original(path: &Path, bundle_id: &str) -> Result<Vec<u8>> {
+fn checked_original(path: &Path, bundle_id: &str, needs_ui: bool) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let damaged = || format!("{} is damaged; nothing was deleted", path.display());
     let value = plist::Value::from_reader(std::io::Cursor::new(&bytes)).with_context(damaged)?;
@@ -116,7 +135,34 @@ fn checked_original(path: &Path, bundle_id: &str) -> Result<Vec<u8>> {
     {
         bail!("{}", damaged());
     }
+    if references_retired_runtime(root) || (needs_ui && !has_lookup_ui(root)) {
+        bail!(
+            "{} is from an older workflow; nothing was deleted",
+            path.display()
+        );
+    }
     Ok(bytes)
+}
+
+fn has_lookup_ui(root: &Dictionary) -> bool {
+    graph::objects(root)
+        .any(|object| object.get("uid").and_then(Value::as_string) == Some(graph::LOOKUP_UI))
+}
+
+fn references_retired_runtime(root: &Dictionary) -> bool {
+    graph::objects(root)
+        .filter_map(|object| object.get("config")?.as_dictionary())
+        .flat_map(|config| {
+            ["script", "scriptfile", "path", "sourcefile", "openwith"]
+                .into_iter()
+                .filter_map(|key| config.get(key)?.as_string())
+        })
+        .flat_map(|value| {
+            value.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        })
+        .any(|word| {
+            matches!(word, "text-view" | "cocoadialog.app") || crate::pkg::OBSOLETE.contains(&word)
+        })
 }
 
 fn has_required_graph(root: &Dictionary) -> Option<bool> {
@@ -351,21 +397,70 @@ mod tests {
                 .unwrap()
                 .retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(uid));
             Value::Dictionary(broken).to_file_xml(&backup).unwrap();
-            assert!(checked_original(&backup, bundle_id).is_err(), "{uid}");
+            assert!(checked_original(&backup, bundle_id, true).is_err(), "{uid}");
         }
-        for bytes in [
-            original(),
-            include_str!("../testdata/info-0.11.0.plist")
-                .replace("mr.pennyworth.betterDicts", bundle_id),
-            include_str!("../testdata/info-before-direct-bd.plist")
-                .replace("mr.pennyworth.betterDicts", bundle_id),
+        std::fs::write(&backup, original()).unwrap();
+        assert_eq!(
+            checked_original(&backup, bundle_id, true).unwrap(),
+            original().as_bytes()
+        );
+        for old in [
+            include_str!("../testdata/info-0.11.0.plist"),
+            include_str!("../testdata/info-before-direct-bd.plist"),
         ] {
-            std::fs::write(&backup, &bytes).unwrap();
-            assert_eq!(
-                checked_original(&backup, bundle_id).unwrap(),
-                bytes.as_bytes()
-            );
+            let old = Value::from_reader_xml(old.as_bytes()).unwrap();
+            assert_eq!(has_required_graph(old.as_dictionary().unwrap()), Some(true));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_replaces_a_stale_original_after_importing_the_new_workflow() {
+        let (root, wf, data) = workflow_with_data("stale-backup");
+        let live = wf.join("info.plist");
+        let backup = wf.join("info.plist.orig");
+        let old = include_str!("../testdata/info-0.11.0.plist")
+            .replace("mr.pennyworth.betterDicts", "com.example.bd");
+        std::fs::write(&backup, old).unwrap();
+        std::fs::write(&live, original()).unwrap();
+        save_original(&wf).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
+        run(&data, &wf).unwrap();
+        assert!(graph::Graph::load(&live)
+            .unwrap()
+            .has_object(graph::LOOKUP_UI));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_rejects_removed_runtime_references_without_deleting_data() {
+        let (root, wf, data) = workflow_with_data("removed-runtime");
+        let live = wf.join("info.plist");
+        let backup = wf.join("info.plist.orig");
+        std::fs::write(&live, original()).unwrap();
+        for script in ["./bd text-view", "open -g ./AlfredExtraPane.app"] {
+            let stale = original().replace("./bd list-unimported", script);
+            assert_ne!(stale, original());
+            std::fs::write(&backup, stale).unwrap();
+            assert!(run(&data, &wf).is_err());
+            assert!(data.file("imported.json").is_file());
+            assert_eq!(std::fs::read_to_string(&live).unwrap(), original());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_refuses_to_roll_the_shared_ui_back_to_a_legacy_graph() {
+        let (root, wf, data) = workflow_with_data("old-graph");
+        let live = wf.join("info.plist");
+        let old = include_str!("../testdata/info-0.11.0.plist")
+            .replace("mr.pennyworth.betterDicts", "com.example.bd")
+            .replace("./bd text-view", "echo legacy");
+        std::fs::write(wf.join("info.plist.orig"), old).unwrap();
+        std::fs::write(&live, original()).unwrap();
+        assert!(run(&data, &wf).is_err());
+        assert!(data.file("imported.json").is_file());
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), original());
         std::fs::remove_dir_all(root).unwrap();
     }
 

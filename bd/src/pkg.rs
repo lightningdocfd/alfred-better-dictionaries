@@ -39,7 +39,7 @@ const BUNDLE_ID: &str = "mr.pennyworth.betterDicts";
 /// later build (an installed workflow also has `info.plist` and `bd`). Not part of the export.
 pub const PACKAGE_MARKER: &str = ".bd-package";
 /// Retired workflow files are removed after migration finishes.
-const OBSOLETE: &[&str] = &[
+pub(crate) const OBSOLETE: &[&str] = &[
     "pyapp",
     "uv",
     "sayipa.py",
@@ -320,9 +320,11 @@ fn find_installed() -> Option<PathBuf> {
     None
 }
 
+const ROUTER_ARGUMENT: &str = "31F0971B-EEAC-47C1-8132-C34467C22DD3";
+
 /// Objects retired by the shared lookup interface.
 const RETIRED_OBJECTS: &[&str] = &[
-    "31F0971B-EEAC-47C1-8132-C34467C22DD3",
+    ROUTER_ARGUMENT,
     graph::ROUTER,
     "144E72F0-97B5-44B6-BFB2-163409B9019B",
     "761778DB-3FD1-4498-9E85-CDE066A12538",
@@ -392,27 +394,42 @@ fn generated_search_id(script: &str) -> Option<&str> {
         .filter(|id| crate::store::is_safe_id(id) && !id.contains(['"', '\n']))
 }
 
+fn inline_script(config: &Dictionary) -> Option<&str> {
+    if config
+        .get("scriptfile")
+        .is_some_and(|file| file.as_string() != Some(""))
+        || config.get("type")?.as_signed_integer()? != 0
+        || config.get("scriptargtype")?.as_signed_integer()? != 1
+    {
+        return None;
+    }
+    config.get("script")?.as_string().map(str::trim_end)
+}
+
 /// Convert the stock lookup or a generated search while preserving its identity and display settings.
 fn convert_search(object: &mut Value) -> Option<(String, Option<String>)> {
     if object_type(object)? != graph::SCRIPT_FILTER {
         return None;
     }
     let uid = uid_of(object)?;
+    if RETIRED_OBJECTS.contains(&uid.as_str()) {
+        return None;
+    }
     let object = object.as_dictionary_mut()?;
     let config = object.get("config")?.as_dictionary()?;
+    let script = inline_script(config)?;
     let dictionary = if uid == graph::LOOKUP_INPUT {
+        if config.get("escaping")?.as_signed_integer()? != 102
+            || !matches!(script,
+                "[ -e .setup-done ] || { ./setup.sh >/dev/null 2>&1 && touch .setup-done; }\nexec ./bd lookup \"$1\""
+                | r#"./lookup.sh "$1""#
+                | r#"cat "$alfred_workflow_data/imported.json""#)
+        {
+            return None;
+        }
         None
     } else {
-        for (key, generated) in [("type", 0), ("scriptargtype", 1)] {
-            if config
-                .get(key)
-                .and_then(Value::as_signed_integer)
-                .is_some_and(|value| value != generated)
-            {
-                return None;
-            }
-        }
-        Some(generated_search_id(config.get("script")?.as_string()?)?.to_owned())
+        Some(generated_search_id(script)?.to_owned())
     };
     let title = config
         .get("title")
@@ -430,6 +447,20 @@ fn convert_search(object: &mut Value) -> Option<(String, Option<String>)> {
     Some((uid, dictionary))
 }
 
+fn default_destination<'a>(conns: &'a Dictionary, uid: &str) -> Option<&'a str> {
+    let mut edges = conns
+        .get(uid)?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_dictionary)
+        .filter(|edge| {
+            !edge.contains_key("sourceoutputuid")
+                && edge.get("modifiers").and_then(Value::as_signed_integer) == Some(0)
+        });
+    let destination = edges.next()?.get("destinationuid")?.as_string()?;
+    edges.next().is_none().then_some(destination)
+}
+
 /// Attach existing search triggers to the shared interface and remove the retired graph.
 fn update_lookup_graph(wf: &mut Graph, release: &Dictionary) -> Result<()> {
     if find_object(release, graph::LOOKUP_UI).is_none() {
@@ -440,7 +471,6 @@ fn update_lookup_graph(wf: &mut Graph, release: &Dictionary) -> Result<()> {
         release,
         &[graph::LOOKUP_UI, graph::LOOKUP_DISPATCH],
     );
-    remove_objects(&mut wf.root, RETIRED_OBJECTS);
     let objects = wf
         .root
         .get_mut("objects")
@@ -474,9 +504,14 @@ fn update_lookup_graph(wf: &mut Graph, release: &Dictionary) -> Result<()> {
             .context("connections")?;
         if let Some(Value::Array(edges)) = conns.get_mut(&uid) {
             edges.retain(|edge| {
-                ![graph::LOOKUP_OPENER, graph::PRONOUNCE]
-                    .iter()
-                    .any(|old| connects_to(edge, old))
+                ![
+                    graph::LOOKUP_OPENER,
+                    graph::PRONOUNCE,
+                    ROUTER_ARGUMENT,
+                    graph::ROUTER,
+                ]
+                .iter()
+                .any(|old| connects_to(edge, old))
             });
         }
         wf.connect(&uid, &target, 0, None)?;
@@ -487,6 +522,17 @@ fn update_lookup_graph(wf: &mut Graph, release: &Dictionary) -> Result<()> {
         .get_mut("connections")
         .and_then(Value::as_dictionary_mut)
         .context("connections")?;
+    // An explicit default route can still select a dictionary through its old junction.
+    let router_target = default_destination(conns, graph::ROUTER)
+        .and_then(|uid| {
+            targets
+                .get(uid)
+                .or_else(|| default_destination(conns, uid).and_then(|dest| targets.get(dest)))
+        })
+        .map_or(graph::LOOKUP_UI, String::as_str)
+        .to_owned();
+    targets.insert(ROUTER_ARGUMENT.into(), router_target.clone());
+    targets.insert(graph::ROUTER.into(), router_target);
     for feeder in feeders {
         let Some(edges) = conns.get_mut(&feeder).and_then(Value::as_array_mut) else {
             continue;
@@ -501,6 +547,7 @@ fn update_lookup_graph(wf: &mut Graph, release: &Dictionary) -> Result<()> {
             }
         }
     }
+    remove_objects(&mut wf.root, RETIRED_OBJECTS);
     Ok(())
 }
 
@@ -630,9 +677,13 @@ fn patch_plist(path: &Path, new: &Value) -> Result<()> {
     update_reset_keyword(&mut wf.root, release);
     if let Some(Value::Array(objects)) = wf.root.get_mut("objects") {
         for object in objects {
-            let Some(latest) = uid_of(object).and_then(|uid| find_object(release, &uid)) else {
+            let Some(uid) = uid_of(object) else { continue };
+            let Some(latest) = find_object(release, &uid) else {
                 continue;
             };
+            if uid == graph::LOOKUP_INPUT && object_type(latest) == Some(graph::KEYWORD) {
+                continue;
+            }
             let (Some(config), Some(new_config)) = (
                 object
                     .as_dictionary_mut()
@@ -741,7 +792,7 @@ pub fn upgrade<T>(
     }
     copy_atomic(&std::env::current_exe()?, &dest.join("bd"))?;
     println!("  installed bd and workflow files");
-    for name in [PLIST, "info.plist.orig"] {
+    for name in ["info.plist.orig", PLIST] {
         let p = dest.join(name);
         if p.exists() {
             let bak = sibling(&p, &format!("pre-{ver}"));
@@ -1150,6 +1201,117 @@ mod tests {
         }
     }
 
+    #[test]
+    fn upgrade_keeps_custom_lookup_scripts_and_their_surviving_edges() {
+        let t = Tmp::new();
+        let path = t.0.join(PLIST);
+        for (key, edit) in [
+            ("script", "exec ./bd lookup custom"),
+            ("scriptfile", "my-lookup.sh"),
+        ] {
+            std::fs::write(&path, V011).unwrap();
+            let mut old = super::Graph::load(&path).unwrap();
+            let lookup = old
+                .root
+                .get_mut("objects")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|o| uid_of(o).as_deref() == Some(super::graph::LOOKUP_INPUT))
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap();
+            lookup
+                .get_mut("config")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap()
+                .insert(key.into(), edit.into());
+            let custom = lookup.clone();
+            let hotkey = old.new_hotkey("custom lookup").unwrap();
+            old.connect(&hotkey, super::graph::LOOKUP_INPUT, 0, None)
+                .unwrap();
+            old.save().unwrap();
+            patch_plist(&path, &read(LATEST)).unwrap();
+            let after = Value::from_file(&path).unwrap();
+            let lookup = super::graph::LOOKUP_INPUT;
+            assert_eq!(
+                super::find_object(after.as_dictionary().unwrap(), lookup),
+                Some(&Value::Dictionary(custom))
+            );
+            assert_eq!(edges(&after, &hotkey, lookup), 1);
+            assert_eq!(edges(&after, lookup, super::graph::LOOKUP_OPENER), 1);
+            assert_eq!(edges(&after, lookup, super::graph::PRONOUNCE), 1);
+            assert_eq!(edges(&after, lookup, REMOVED[6]), 0);
+            assert_eq!(edges(&after, lookup, UI), 0);
+            assert_graph_integrity(&after);
+        }
+    }
+
+    #[test]
+    fn upgrade_rewires_triggers_into_the_two_stage_router_before_removing_it() {
+        let t = Tmp::new();
+        let path = t.0.join(PLIST);
+        for scoped in [false, true] {
+            std::fs::write(&path, BEFORE).unwrap();
+            let mut old = super::Graph::load(&path).unwrap();
+            let lookup = super::graph::LOOKUP_INPUT;
+            let router = super::graph::ROUTER;
+            let input = old
+                .root
+                .get_mut("objects")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|o| uid_of(o).as_deref() == Some(lookup))
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap();
+            input
+                .get_mut("config")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap()
+                .insert(
+                    "script".into(),
+                    r#"cat "$alfred_workflow_data/imported.json""#.into(),
+                );
+            old.connect(lookup, REMOVED[0], 0, None).unwrap();
+            let hotkey = old.new_hotkey("router").unwrap();
+            let fallback = old.new_fallback("router", "Router lookup").unwrap();
+            old.connect(&hotkey, REMOVED[0], 0, None).unwrap();
+            old.connect(&fallback, router, 0, None).unwrap();
+            let mut search = None;
+            if scoped {
+                let junction = old.new_junction().unwrap();
+                let keyword = old
+                    .new_script_filter("Book", &generated_search("book"), "book")
+                    .unwrap();
+                old.connect(router, &junction, 0, None).unwrap();
+                old.connect(&junction, &keyword, 0, None).unwrap();
+                search = Some(keyword);
+            }
+            old.save().unwrap();
+            patch_plist(&path, &read(LATEST)).unwrap();
+            let after = Value::from_file(&path).unwrap();
+            let conns = after.as_dictionary().unwrap()["connections"]
+                .as_dictionary()
+                .unwrap();
+            let target = search.as_ref().map_or(UI, |uid| {
+                conns[uid].as_array().unwrap()[0].as_dictionary().unwrap()["destinationuid"]
+                    .as_string()
+                    .unwrap()
+            });
+            assert_eq!(edges(&after, lookup, UI), 1);
+            for trigger in [hotkey, fallback] {
+                assert_eq!(edges(&after, &trigger, target), 1);
+            }
+            assert_graph_integrity(&after);
+        }
+    }
+
     /// The search script earlier versions generated for an imported dictionary.
     fn generated_search(id: &str) -> String {
         format!("open -g ./AlfredExtraPane.app\n\nquery=\"$1\"\n\n./search.sh \"$query\" \"{id}\"")
@@ -1260,19 +1422,15 @@ mod tests {
     }
 
     #[test]
-    fn a_factory_reset_accepts_the_upgraded_and_the_previous_backup() {
-        for patched in [true, false] {
-            let t = Tmp::new();
-            let backup = t.0.join("info.plist.orig");
-            std::fs::write(&backup, BEFORE).unwrap();
-            if patched {
-                patch_plist(&backup, &read(LATEST)).unwrap();
-            }
-            std::fs::write(t.0.join(PLIST), LATEST).unwrap();
-            let data =
-                crate::store::DataDir::create(t.0.join("Workflow Data").join(BUNDLE_ID)).unwrap();
-            crate::reset::run(&data, &t.0).unwrap();
-        }
+    fn a_factory_reset_accepts_an_upgraded_backup() {
+        let t = Tmp::new();
+        let backup = t.0.join("info.plist.orig");
+        std::fs::write(&backup, BEFORE).unwrap();
+        patch_plist(&backup, &read(LATEST)).unwrap();
+        std::fs::write(t.0.join(PLIST), LATEST).unwrap();
+        let data =
+            crate::store::DataDir::create(t.0.join("Workflow Data").join(BUNDLE_ID)).unwrap();
+        crate::reset::run(&data, &t.0).unwrap();
     }
 
     fn write_program(path: &Path, body: &str) {
@@ -1302,6 +1460,95 @@ mod tests {
                 Some(out)
             })
             .unwrap()
+    }
+
+    fn run_ui(dir: &Path, query: &[&str]) -> std::process::Output {
+        let ui = dir.join("lookup.alfredui");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(
+            ui.join("ui.sh"),
+            include_str!("../../lookup.alfredui/ui.sh"),
+        )
+        .unwrap();
+        let mut args = vec![
+            "-c",
+            "cd lookup.alfredui && exec /bin/bash ./ui.sh \"$@\"",
+            "ui.sh",
+        ];
+        args.extend_from_slice(query);
+        run_bash(dir, &args)
+    }
+
+    #[test]
+    fn the_ui_runs_bd_after_setup_or_marker_failure_with_an_optional_query() {
+        for (setup, query, expected) in [
+            ("exit 1", vec!["retry"], "ui:2:<retry>"),
+            ("exit 0", vec!["a b"], "ui:2:<a b>"),
+            ("exit 0", vec![], "ui:2:<>"),
+        ] {
+            let t = Tmp::new();
+            let bin = t.0.join("path");
+            std::fs::create_dir(&bin).unwrap();
+            write_program(&bin.join("xattr"), "exit 1");
+            write_program(&bin.join("touch"), "exit 1");
+            write_program(&t.0.join("setup.sh"), setup);
+            write_program(&t.0.join("bd"), r#"printf '%s:%s:<%s>\n' "$1" "$#" "$2""#);
+            let out = run_ui(&t.0, &query);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
+            assert!(!t.0.join(".setup-done").exists());
+        }
+    }
+
+    #[test]
+    fn a_missing_or_failing_ui_backend_prints_one_error_row_and_stops_the_pulse() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join(".setup-done"), "").unwrap();
+        std::fs::write(t.0.join(".dequarantined"), "").unwrap();
+        for fails in [false, true] {
+            if fails {
+                write_program(&t.0.join("bd"), "echo partial; exit 1");
+            }
+            let out = run_ui(&t.0, &["query"]);
+            assert!(out.status.success());
+            let action: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let rows = action["update"]["ids"]["results"]["data"]["src"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0]["title.text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()));
+            assert_eq!(rows[0]["open"], "");
+            assert_eq!(action["pulse"], serde_json::json!({"interval": 0}));
+        }
+    }
+
+    #[test]
+    fn the_ui_clears_quarantine_on_bd_even_with_an_existing_marker() {
+        let t = Tmp::new();
+        let bin = t.0.join("path");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(t.0.join(".setup-done"), "").unwrap();
+        std::fs::write(t.0.join(".dequarantined"), "").unwrap();
+        std::fs::write(t.0.join("quarantine"), "").unwrap();
+        write_program(
+            &bin.join("xattr"),
+            r#"
+case "$1" in
+  -p) [ "$2:$3" = "com.apple.quarantine:./bd" ] && [ -f quarantine ] ;;
+  -dr) [ "$2:$3" = "com.apple.quarantine:." ] && rm quarantine ;;
+esac"#,
+        );
+        write_program(&t.0.join("bd"), "test ! -e quarantine && echo ran");
+        let out = run_ui(&t.0, &["query"]);
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ran\n");
+        assert!(!t.0.join("quarantine").exists());
     }
 
     /// Run the script of object `uid` of the shipped plist `times` times, as Alfred would, in a
@@ -1704,6 +1951,19 @@ mod tests {
         let _ro = ReadOnly::new(&dest);
         assert!(patch_plist(&path, &say_plist(false, "2.0")).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn upgrade_leaves_the_live_graph_untouched_if_the_original_cannot_be_patched() {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        std::fs::write(repo.join(PLIST), LATEST).unwrap();
+        let dest = make_installed(&t.0);
+        let live = dest.join(PLIST);
+        std::fs::write(&live, V011).unwrap();
+        std::fs::write(dest.join("info.plist.orig"), "broken plist").unwrap();
+        assert!(upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).is_err());
+        assert_eq!(std::fs::read(&live).unwrap(), V011);
     }
 
     #[test]

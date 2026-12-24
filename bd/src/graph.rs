@@ -79,6 +79,14 @@ fn b(x: bool) -> Value {
     Value::Boolean(x)
 }
 
+pub(crate) fn objects(root: &Dictionary) -> impl Iterator<Item = &Dictionary> {
+    root.get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_dictionary)
+}
+
 impl Graph {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -96,14 +104,18 @@ impl Graph {
         write_plist(&self.path, &Value::Dictionary(self.root.clone()))
     }
 
-    /// Recognize scoped argument objects and script filters from earlier releases.
+    /// Recognize arguments wired to the shared UI and script filters from earlier releases.
     pub fn has_search_for(&self, id: &str) -> bool {
+        if self.has_object(LOOKUP_UI)
+            && self
+                .dictionary_arguments(id)
+                .any(|uid| self.connects_to_ui(uid))
+        {
+            return true;
+        }
         let current = search_script(id);
         let through_shell = format!("\"{id}\"");
-        self.objects().any(|object| {
-            if dictionary_id(object) == Some(id) {
-                return true;
-            }
+        objects(&self.root).any(|object| {
             if object.get("type").and_then(Value::as_string) != Some(SCRIPT_FILTER) {
                 return false;
             }
@@ -118,13 +130,33 @@ impl Graph {
         })
     }
 
-    fn objects(&self) -> impl Iterator<Item = &Dictionary> {
+    fn dictionary_arguments<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
+        objects(&self.root)
+            .filter(move |object| dictionary_id(object) == Some(id))
+            .filter_map(|object| object.get("uid")?.as_string())
+    }
+
+    fn connects_to_ui(&self, uid: &str) -> bool {
         self.root
-            .get("objects")
-            .and_then(Value::as_array)
+            .get("connections")
+            .and_then(Value::as_dictionary)
+            .and_then(|conns| conns.get(uid)?.as_array())
             .into_iter()
             .flatten()
             .filter_map(Value::as_dictionary)
+            .any(|edge| edge.get("destinationuid").and_then(Value::as_string) == Some(LOOKUP_UI))
+    }
+
+    /// Restore an existing dictionary argument's connection to the shared UI.
+    pub fn repair_dictionary_argument(&mut self, id: &str) -> Result<bool> {
+        let existing = self.dictionary_arguments(id).next().map(str::to_owned);
+        let Some(uid) = existing else {
+            return Ok(false);
+        };
+        if !self.connects_to_ui(&uid) {
+            self.connect(&uid, LOOKUP_UI, 0, None)?;
+        }
+        Ok(true)
     }
 
     fn arr(&mut self, key: &str) -> Result<&mut Vec<Value>> {
@@ -177,8 +209,7 @@ impl Graph {
 
     /// Add a scoped argument on the next dictionary row and connect it to the shared UI.
     pub fn add_dictionary_argument(&mut self, id: &str) -> Result<(String, i64)> {
-        let rows = self
-            .objects()
+        let rows = objects(&self.root)
             .filter(|o| dictionary_id(o).is_some())
             .count();
         let y = 750 + 140 * i64::try_from(rows)?;
@@ -251,8 +282,7 @@ impl Graph {
 
     /// True if some object has the id `uid`.
     pub fn has_object(&self, uid: &str) -> bool {
-        self.objects()
-            .any(|o| o.get("uid").and_then(Value::as_string) == Some(uid))
+        objects(&self.root).any(|o| o.get("uid").and_then(Value::as_string) == Some(uid))
     }
 
     pub fn connect(
@@ -337,6 +367,7 @@ mod tests {
             Value::Array(vec![
                 Value::Dictionary(d(vec![
                     ("type", s("alfred.workflow.utility.argument")),
+                    ("uid", s("book-argument")),
                     (
                         "config",
                         Value::Dictionary(d(vec![(
@@ -345,6 +376,7 @@ mod tests {
                         )])),
                     ),
                 ])),
+                Value::Dictionary(d(vec![("uid", s(LOOKUP_UI))])),
                 Value::Dictionary(d(vec![
                     ("type", s("alfred.workflow.input.scriptfilter")),
                     (
@@ -357,6 +389,9 @@ mod tests {
                 ])),
             ]),
         );
+        g.root
+            .insert("connections".into(), Value::Dictionary(Dictionary::new()));
+        g.connect("book-argument", LOOKUP_UI, 0, None).unwrap();
         assert!(g.has_search_for("new-book"));
         assert!(g.has_search_for("old-book"));
         assert!(!g.has_search_for("book"));

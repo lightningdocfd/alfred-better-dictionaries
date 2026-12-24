@@ -5,7 +5,6 @@
 *.bkp
 alfred-dict-server
 wfbuild
-AlfredExtraPane.app
 bd/target
 .DS_Store
 .idea

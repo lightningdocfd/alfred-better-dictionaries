@@ -161,6 +161,14 @@ pub fn lock_exclusive(path: &Path) -> Result<File> {
     Ok(f)
 }
 
+/// Open `path` and take a shared lock, released when the file drops.
+pub fn lock_shared(path: &Path) -> Result<File> {
+    let f = open_lock_file(path)?;
+    f.lock_shared()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(f)
+}
+
 fn open_lock_file(path: &Path) -> Result<File> {
     OpenOptions::new()
         .create(true)
@@ -190,11 +198,7 @@ fn data_lock_path(data: &DataDir) -> PathBuf {
 
 /// Hold the data folder for writing alongside other writers; waits while a factory reset runs.
 pub fn share_data(data: &DataDir) -> Result<File> {
-    let path = data_lock_path(data);
-    let f = open_lock_file(&path)?;
-    f.lock_shared()
-        .with_context(|| format!("locking {}", path.display()))?;
-    Ok(f)
+    lock_shared(&data_lock_path(data))
 }
 
 /// Hold the data folder alone, or `None` while an import or upgrade is writing to it.

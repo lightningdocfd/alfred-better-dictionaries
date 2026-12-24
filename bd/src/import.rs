@@ -112,8 +112,7 @@ fn import_with_paths(
     Ok(format!("{title}: {detail}"))
 }
 
-/// The workflow at `plist` with the dictionary's objects added and not yet saved, or `None` if it
-/// already searches the dictionary.
+/// Prepare the dictionary's graph changes if the workflow has no working search for it.
 fn with_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<Option<Graph>> {
     let mut wf = Graph::load(plist)?;
     if wf.has_search_for(id) {
@@ -123,7 +122,7 @@ fn with_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<Option<Gr
     Ok(Some(wf))
 }
 
-/// Add the keyword, hotkey, fallback and wiring for one dictionary.
+/// Repair the existing argument or add the triggers and wiring for one dictionary.
 fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
     for (uid, what) in [
         (graph::LOOKUP_UI, "lookup interface"),
@@ -134,6 +133,9 @@ fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
                 "the workflow's {what} is missing; reinstall the workflow (imported data is kept)"
             );
         }
+    }
+    if wf.repair_dictionary_argument(id)? {
+        return Ok(());
     }
     let title = format!("search {name}");
     let (argument, y) = wf.add_dictionary_argument(id)?;

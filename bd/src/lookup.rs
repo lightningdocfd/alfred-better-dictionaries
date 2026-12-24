@@ -78,7 +78,7 @@ fn item_json(
 }
 
 /// Convert the shared lookup results into one Alfred UI action.
-pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
+pub fn ui_action(data: Option<&DataDir>, result: &Value) -> Value {
     let items = result["items"]
         .as_array()
         .map(Vec::as_slice)
@@ -125,7 +125,7 @@ pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
         .unwrap_or(&blank);
     let pulse = match result["rerun"].as_u64() {
         Some(secs) => {
-            json!({"src": "./ui.sh", "args": [query], "intervalmode": "regular", "interval": secs})
+            json!({"src": "./ui.sh", "args": ["{value:query.text}"], "intervalmode": "regular", "interval": secs})
         }
         None => json!({"interval": 0}),
     };
@@ -587,7 +587,6 @@ mod tests {
     fn ui_rows_keep_the_result_actions_and_start_the_preview() {
         let out = ui_action(
             None,
-            "word",
             &json!({"items": [{
                 "title": "word",
                 "subtitle": "[D] a definition",
@@ -613,10 +612,9 @@ mod tests {
     }
 
     #[test]
-    fn ui_messages_show_a_blank_page_and_rerun_the_original_query() {
+    fn ui_messages_show_a_blank_page_and_pulse_with_the_current_field_text() {
         let data = temp();
-        let query = "--a \"quoted\" query";
-        let out = ui_action(Some(&data), query, &message_rerun("Waiting", "Progress", 2));
+        let out = ui_action(Some(&data), &message_rerun("Waiting", "Progress", 2));
         let ids = &out["update"]["ids"];
         let row = &ids["results"]["data"]["src"][0];
         assert_eq!(row["title.text"], "Waiting");
@@ -631,10 +629,10 @@ mod tests {
             .contains("<body></body>"));
         assert_eq!(
             out["pulse"],
-            json!({"src": "./ui.sh", "args": [query], "intervalmode": "regular", "interval": 2}),
+            json!({"src": "./ui.sh", "args": ["{value:query.text}"], "intervalmode": "regular", "interval": 2}),
         );
 
-        let out = ui_action(None, query, &message("Error", "Data folder unavailable"));
+        let out = ui_action(None, &message("Error", "Data folder unavailable"));
         assert_eq!(out["update"]["ids"]["preview"]["src"], "about:blank");
         assert_eq!(out["pulse"], json!({"interval": 0}));
         std::fs::remove_dir_all(data.path()).unwrap();
@@ -644,7 +642,7 @@ mod tests {
     fn ui_keeps_repair_messages_within_the_row_limit() {
         let mut items = vec![json!({"title": "word", "arg": "/word.html"}); LIMIT];
         items.push(json!({"title": "Index repair", "valid": false}));
-        let out = ui_action(None, "word", &json!({"items": items}));
+        let out = ui_action(None, &json!({"items": items}));
         let rows = out["update"]["ids"]["results"]["data"]["src"]
             .as_array()
             .unwrap();
