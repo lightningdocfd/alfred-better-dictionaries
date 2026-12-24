@@ -46,7 +46,25 @@ The HTML shown in Alfred's preview is generated on demand for the handful of
 results on screen and cached. That is 929 MB down to 71 MB, and the 480 MB of
 HTML becomes the 33 MB pack, about 15× smaller, with nothing pre-rendered. With
 the thesaurus as well, the data folder is about 83 MB. The workflow itself is a
-3.3 MB download, and `bd` is 2.0 MB.
+1.2 MB download, and `bd` is 2.0 MB.
+
+**Preview (0.12.0).** The separate preview pane app is gone: Alfred 6's own UI now
+shows the results and definition. The download went from 3.3 MB to 1.2 MB (63%
+smaller), and there is no pane process to keep running (it used about 29 MB; the
+preview's web view now runs inside Alfred and was not measured). Speed is
+unchanged from 0.11.0. Measured side by side on one M1 Pro, alternating the two
+builds:
+
+| | 0.11.0 | 0.12.0 |
+|---|---|---|
+| Download | 3.3 MB | 1.2 MB |
+| Import of both built-in dictionaries, median of 5 | 4.18 s | 4.05 s |
+| Warm lookup, overall median | 9.5 ms | 10.1 ms |
+| Empty process, for scale | 4.4 ms | 4.2 ms |
+
+The machine was not idle (load average 5.6–7.2), so these lookups are slower than
+the figures above and differences under about 1 ms are noise. The 0.12.0 lookup
+is `bd ui`, the command the window runs.
 
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
