@@ -32,7 +32,11 @@ fi
 mkdir -p "$T/wfdata"
 touch "$T/wfdata/setup.tried" "$T/wf/.setup-done"
 alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" ui "" |
-  plutil -extract update.ids.results.data.src.0 json -o - -
+  tee "$T/initial.json" | plutil -extract update.ids.results.data.src.0 json -o - -
+(
+  cd "$T/wf/lookup.alfredui"
+  alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" ./ui.sh ' d: "café" '
+) > "$T/changed.json"
 test ! -s "$T/wfdata/setup.tried"
 # import a made-up dictionary (which also adds its keyword to info.plist) and search it
 export alfred_workflow_data="$T/fixture-data" BD_WORKFLOW_DIR="$T/wf"
@@ -45,22 +49,49 @@ touch "$alfred_workflow_data/setup.done" "$alfred_workflow_data/setup.tried"
 dict_id=com-example-betterdict-madeup "$T/wf/bd" ui plonkery > "$T/scoped.json"
 "$T/wf/bd" search com-example-betterdict-madeup plonkery > "$T/legacy.json"
 python3 - "$T" <<'PY'
-import json, pathlib, sys
+import fcntl, json, os, pathlib, subprocess, sys
 
 def response(name):
     return json.loads(pathlib.Path(sys.argv[1], name).read_text())
 
-def first(name, title, text):
+setup_pulse = {
+    "src": "./ui.sh", "args": ["{var:bd_query}"], "intervalmode": "regular", "interval": 1,
+}
+for name, query in [("initial.json", ""), ("changed.json", ' d: "café" ')]:
     result = response(name)
+    assert result["variables"] == {"bd_query": query}, result
+    assert result["pulse"] == setup_pulse, result
+
+def first(name, query, title, text):
+    result = response(name)
+    assert result["variables"] == {"bd_query": query}, result
     assert result["pulse"]["interval"] == 0, result
     row = result["update"]["ids"]["results"]["data"]["src"][0]
     assert row["title.text"] == title and text in row["subtitle.text"], row
     assert title in pathlib.Path(row["page"]).read_text(), row
     assert title in pathlib.Path(row["open"]).read_text(), row
 
-first("exact.json", "glimmerwick", "only shines on Tuesdays")
-first("inflected.json", "snorbit", "fold a map")
-first("scoped.json", "plonkery", "left-handed teaspoons")
+first("exact.json", "glimmerwick", "glimmerwick", "only shines on Tuesdays")
+first("inflected.json", "snorbitted", "snorbit", "fold a map")
+first("scoped.json", "plonkery", "plonkery", "left-handed teaspoons")
 legacy = response("legacy.json")["items"][0]
 assert legacy["title"] == "plonkery" and "left-handed teaspoons" in legacy["subtitle"], legacy
+
+def run_bd(*args, scope=""):
+    bd = pathlib.Path(os.environ["BD_WORKFLOW_DIR"], "bd")
+    return json.loads(subprocess.check_output([bd, *args], env=dict(os.environ, dict_id=scope)))
+
+scopes = [("exact.json", "glimmerwick", ""), ("scoped.json", "plonkery", "com-example-betterdict-madeup")]
+lookup = run_bd("lookup", "glimmerwick")
+with pathlib.Path(os.environ["alfred_workflow_data"], "setup.lock").open("r+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    for name, query, scope in scopes:
+        expected = response(name)
+        expected["pulse"] = setup_pulse
+        result = run_bd("ui", query, scope=scope)
+        assert result == expected, result
+    assert run_bd("lookup", "glimmerwick") == lookup
+for name, query, scope in scopes:
+    result = run_bd("ui", query, scope=scope)
+    assert result == response(name), result
 PY

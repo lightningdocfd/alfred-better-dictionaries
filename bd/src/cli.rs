@@ -259,13 +259,13 @@ fn execute(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Search { id, query, data } => {
-            show_and_prune(data_dir(data, &wf_dir), false, |data| {
+            show_and_prune(data_dir(data, &wf_dir), None, |data| {
                 lookup::search_dict(data, &wf_dir, &id, &query)
             });
             Ok(())
         }
         Command::Lookup { query, data } => {
-            show_and_prune(data_dir(data, &wf_dir), false, |data| {
+            show_and_prune(data_dir(data, &wf_dir), None, |data| {
                 lookup::lookup(data, &wf_dir, &query)
             });
             Ok(())
@@ -274,7 +274,7 @@ fn execute(command: Command) -> Result<()> {
             let id = std::env::var("dict_id").unwrap_or_default();
             let data = data_dir(None, &wf_dir)
                 .and_then(|data| DataDir::new(std::path::absolute(data.path())?));
-            show_and_prune(data, true, |data| {
+            show_and_prune(data, Some(&query), |data| {
                 if id.is_empty() {
                     lookup::lookup(data, &wf_dir, &query)
                 } else {
@@ -340,13 +340,23 @@ fn execute(command: Command) -> Result<()> {
 /// Print search output for the caller and then prune old rendered pages.
 fn show_and_prune(
     data: Result<DataDir>,
-    ui: bool,
+    ui_query: Option<&str>,
     search: impl FnOnce(&DataDir) -> Result<serde_json::Value>,
 ) {
     let opened = data.as_ref().ok().cloned();
-    let result = script_filter(data, search);
-    if ui {
-        println!("{}", lookup::ui_action(opened.as_ref(), &result));
+    let setup_running = || {
+        opened
+            .as_ref()
+            .is_some_and(|data| Job::Setup.is_running(data))
+    };
+    // Keep polling if setup finishes while the search is still using partial results.
+    let setup_was_running = ui_query.is_some() && setup_running();
+    let mut result = script_filter(data, search);
+    if let Some(query) = ui_query {
+        if setup_was_running || setup_running() {
+            result["rerun"] = json!(1);
+        }
+        println!("{}", lookup::ui_action(opened.as_ref(), query, &result));
     } else {
         println!("{result}");
     }

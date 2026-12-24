@@ -1480,6 +1480,20 @@ mod tests {
     }
 
     #[test]
+    fn the_ui_preview_starts_without_a_source() {
+        let ui: serde_json::Value =
+            serde_json::from_str(include_str!("../../lookup.alfredui/ui.json")).unwrap();
+        let preview = ui["window"]["root"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|component| component["id"] == "preview")
+            .unwrap();
+        assert_eq!(preview["type"], "webkitview");
+        assert!(preview.get("src").is_none());
+    }
+
+    #[test]
     fn the_ui_runs_bd_after_setup_or_marker_failure_with_an_optional_query() {
         for (setup, query, expected) in [
             ("exit 1", vec!["retry"], "ui:2:<retry>"),
@@ -1524,6 +1538,8 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| !s.is_empty()));
             assert_eq!(rows[0]["open"], "");
+            assert_eq!(rows[0]["page"], "");
+            assert!(action["update"]["ids"].get("preview").is_none());
             assert_eq!(action["pulse"], serde_json::json!({"interval": 0}));
         }
     }

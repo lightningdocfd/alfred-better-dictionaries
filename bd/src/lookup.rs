@@ -78,19 +78,18 @@ fn item_json(
 }
 
 /// Convert the shared lookup results into one Alfred UI action.
-pub fn ui_action(data: Option<&DataDir>, result: &Value) -> Value {
+pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
     let items = result["items"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     let messages = items.iter().filter(|item| item["valid"] == false).count();
     let blank = if messages > 0 || items.is_empty() {
-        data.and_then(|data| blank_page(data).ok()).map_or_else(
-            || "about:blank".into(),
-            |path| path.to_string_lossy().into_owned(),
-        )
+        data.and_then(|data| blank_page(data).ok())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
     } else {
-        "about:blank".into()
+        String::new()
     };
     let mut definitions = LIMIT.saturating_sub(messages);
     let mut rows = Vec::with_capacity(items.len().min(LIMIT));
@@ -125,15 +124,19 @@ pub fn ui_action(data: Option<&DataDir>, result: &Value) -> Value {
         .unwrap_or(&blank);
     let pulse = match result["rerun"].as_u64() {
         Some(secs) => {
-            json!({"src": "./ui.sh", "args": ["{value:query.text}"], "intervalmode": "regular", "interval": secs})
+            json!({"src": "./ui.sh", "args": ["{var:bd_query}"], "intervalmode": "regular", "interval": secs})
         }
         None => json!({"interval": 0}),
     };
+    let mut ids = json!({
+        "results": {"data": {"type": "basic", "src": rows}, "select": "row-1"}
+    });
+    if !preview.is_empty() {
+        ids["preview"] = json!({"src": preview});
+    }
     json!({
-        "update": {"ids": {
-            "results": {"data": {"type": "basic", "src": rows}, "select": "row-1"},
-            "preview": {"src": preview}
-        }},
+        "variables": {"bd_query": query},
+        "update": {"ids": ids},
         "pulse": pulse
     })
 }
@@ -587,6 +590,7 @@ mod tests {
     fn ui_rows_keep_the_result_actions_and_start_the_preview() {
         let out = ui_action(
             None,
+            "word",
             &json!({"items": [{
                 "title": "word",
                 "subtitle": "[D] a definition",
@@ -612,9 +616,14 @@ mod tests {
     }
 
     #[test]
-    fn ui_messages_show_a_blank_page_and_pulse_with_the_current_field_text() {
+    fn ui_messages_show_a_blank_page_and_pulse_with_the_latest_query() {
         let data = temp();
-        let out = ui_action(Some(&data), &message_rerun("Waiting", "Progress", 2));
+        let out = ui_action(
+            Some(&data),
+            "word",
+            &message_rerun("Waiting", "Progress", 2),
+        );
+        assert_eq!(out["variables"], json!({"bd_query": "word"}));
         let ids = &out["update"]["ids"];
         let row = &ids["results"]["data"]["src"][0];
         assert_eq!(row["title.text"], "Waiting");
@@ -629,11 +638,20 @@ mod tests {
             .contains("<body></body>"));
         assert_eq!(
             out["pulse"],
-            json!({"src": "./ui.sh", "args": ["{value:query.text}"], "intervalmode": "regular", "interval": 2}),
+            json!({"src": "./ui.sh", "args": ["{var:bd_query}"], "intervalmode": "regular", "interval": 2}),
         );
 
-        let out = ui_action(None, &message("Error", "Data folder unavailable"));
-        assert_eq!(out["update"]["ids"]["preview"]["src"], "about:blank");
+        let out = ui_action(
+            None,
+            "new word",
+            &message("Error", "Data folder unavailable"),
+        );
+        assert_eq!(out["variables"], json!({"bd_query": "new word"}));
+        assert_eq!(
+            out["update"]["ids"]["results"]["data"]["src"][0]["page"],
+            ""
+        );
+        assert!(out["update"]["ids"].get("preview").is_none());
         assert_eq!(out["pulse"], json!({"interval": 0}));
         std::fs::remove_dir_all(data.path()).unwrap();
     }
@@ -642,7 +660,7 @@ mod tests {
     fn ui_keeps_repair_messages_within_the_row_limit() {
         let mut items = vec![json!({"title": "word", "arg": "/word.html"}); LIMIT];
         items.push(json!({"title": "Index repair", "valid": false}));
-        let out = ui_action(None, &json!({"items": items}));
+        let out = ui_action(None, "word", &json!({"items": items}));
         let rows = out["update"]["ids"]["results"]["data"]["src"]
             .as_array()
             .unwrap();

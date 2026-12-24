@@ -13,6 +13,6 @@ if action=$(./bd ui "${1:-}") && [ -n "$action" ]; then
   printf '%s\n' "$action"
 else
   cat <<'JSON'
-{"update":{"ids":{"results":{"data":{"type":"basic","src":[{"uid":"row-1","title.text":"Dictionary lookup failed","subtitle.text":"Check that the workflow is installed correctly.","page":"about:blank","open":"","pron":""}]},"select":"row-1"},"preview":{"src":"about:blank"}}},"pulse":{"interval":0}}
+{"update":{"ids":{"results":{"data":{"type":"basic","src":[{"uid":"row-1","title.text":"Dictionary lookup failed","subtitle.text":"Check that the workflow is installed correctly.","page":"","open":"","pron":""}]},"select":"row-1"}}},"pulse":{"interval":0}}
 JSON
 fi

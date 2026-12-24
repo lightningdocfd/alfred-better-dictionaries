@@ -160,7 +160,13 @@ impl<'a> PageCache<'a> {
 /// A blank preview for rows without a definition.
 pub fn blank_page(data: &DataDir) -> Result<PathBuf> {
     let path = data.cache().join("blank.html");
-    save_page(data, &path, &[PAGE_START, BODY_START].concat(), b"")?;
+    let head = [
+        PAGE_START,
+        br#"<meta name="color-scheme" content="light dark">"#,
+        BODY_START,
+    ]
+    .concat();
+    save_page(data, &path, &head, b"")?;
     Ok(path)
 }
 
@@ -246,6 +252,20 @@ mod tests {
         assert!(!page_matches(&page[..head.len() + 2], &head, b"body"));
         assert!(!page_matches(b"", &head, b"body"));
         assert!(!page_matches(&page, &head, b"bo"));
+    }
+
+    #[test]
+    fn an_old_blank_page_is_rewritten_with_the_color_scheme() {
+        let data = tmp();
+        let path = data.cache().join("blank.html");
+        std::fs::create_dir_all(data.cache()).unwrap();
+        std::fs::write(&path, [PAGE_START, BODY_START, PAGE_TAIL].concat()).unwrap();
+
+        assert_eq!(blank_page(&data).unwrap(), path);
+        let page = std::fs::read_to_string(path).unwrap();
+        assert!(page.contains(r#"<meta name="color-scheme" content="light dark"></head>"#));
+        assert!(page.ends_with("<body></body></html>"));
+        std::fs::remove_dir_all(data.path()).unwrap();
     }
 
     #[test]

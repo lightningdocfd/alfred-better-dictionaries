@@ -341,8 +341,7 @@
           },
           "id": "preview",
           "type": "webkitview",
-          "openlinksexternally": "^x-dictionary:",
-          "src": "about:blank"
+          "openlinksexternally": "^x-dictionary:"
         }
       ]
     }
