@@ -19,6 +19,9 @@ fn closer_typo_match_beats_shorter_title() {
 fn missing_letter_typo_counts_one_edit_against_longer_words() {
     let (_d, ix) = build(&[("big government", "", "x"), ("governmental", "", "x")]);
     assert_eq!(titles(&ix, "goverment"), ["governmental", "big government"]);
+    // the last word may still be unfinished, so its typo is counted against the term's beginning
+    let (_d, ix) = build(&[("stringent", "", "x")]);
+    assert_eq!(titles(&ix, "strng"), ["stringent"]);
 }
 
 #[test]
@@ -107,6 +110,12 @@ fn lev() {
     assert_eq!(lev_le(b"abcd", b"badc", 1), None);
     assert_eq!(lev_le(b"abcd", b"badc", 2), Some(2));
     assert_eq!(lev_le(b"abc", b"cba", 1), None);
+    // words of up to 64 letters are compared, longer ones never
+    let long = |n: usize| vec!['a'; n];
+    assert_eq!(lev_le(&long(64), &long(64), 2), Some(0));
+    assert_eq!(lev_le(&long(65), &long(64), 2), None);
+    assert_eq!(lev_le(&long(64), &long(65), 2), None);
+    assert_eq!(lev_le(&long(65), &long(65), 2), None);
 }
 
 #[test]

@@ -296,6 +296,15 @@ fn gunzip_reports_how_many_bytes_the_member_took() {
 }
 
 #[test]
+fn a_block_may_hold_one_definition_of_the_largest_size_and_no_more() {
+    let largest = usize::try_from(MAX_DEFINITION_BYTES).unwrap() + LEN_BYTES;
+    let at_the_limit = gzip(&vec![0; largest]).unwrap();
+    assert_eq!(gunzip_member(&at_the_limit).unwrap().0.len(), largest);
+    let error = gunzip_member(&gzip(&vec![0; largest + 1]).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("larger than"), "{error}");
+}
+
+#[test]
 fn gunzip_rejects_garbage() {
     assert!(gunzip_member(b"not gzip at all").is_err());
 }

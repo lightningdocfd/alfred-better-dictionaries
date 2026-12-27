@@ -1,3 +1,4 @@
+mod tiers;
 mod typos;
 
 use super::*;
