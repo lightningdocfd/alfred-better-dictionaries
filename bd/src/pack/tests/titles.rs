@@ -99,3 +99,13 @@ fn grouping_keeps_first_seen_order_and_drops_untitled_definitions() {
     assert_eq!(titles, ["b", "a"]);
     assert_eq!(groups[0].1.len(), 2);
 }
+
+#[test]
+fn a_title_is_found_after_leading_space_and_after_a_value_ending_in_an_equals_sign() {
+    for defn in [
+        "\n      <d:entry d:title=\"w\">x</d:entry>",
+        "<d:entry id=\"a=\" d:title=\"w\">x</d:entry>",
+    ] {
+        assert_eq!(title_of(defn).as_deref(), Some("w"), "{defn}");
+    }
+}

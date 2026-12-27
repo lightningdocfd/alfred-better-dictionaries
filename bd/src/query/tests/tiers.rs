@@ -112,3 +112,48 @@ fn a_beginning_shared_by_many_titles_finds_the_shortest() {
     let (_d, ix) = build(&docs);
     assert_eq!(ranked(&ix, "s")[0], hit("szz", T_PREFIX));
 }
+
+#[test]
+fn a_typo_in_one_word_is_found_beside_a_short_or_unfinished_one() {
+    // the words too short for typos must still match: whole, or as the start of the last word
+    let (_d, ix) = build(&[
+        ("heart block", "", "x"),
+        ("ice cream", "", "x"),
+        ("aa", "", "x"),
+    ]);
+    assert_eq!(ranked(&ix, "haert bl"), [hit("heart block", T_TYPO)]);
+    assert_eq!(ranked(&ix, "ice craem"), [hit("ice cream", T_TYPO)]);
+    // the first two terms of the index are expanded like any other
+    let (_d, ix) = build(&[("aardvark zeta", "", "one")]);
+    assert_eq!(
+        ranked(&ix, "zeta aard"),
+        [hit("aardvark zeta", T_TITLE_WORDS)]
+    );
+    let (_d, ix) = build(&[("block heart", "", "x")]);
+    assert_eq!(ranked(&ix, "haert bl"), [hit("block heart", T_TYPO)]);
+}
+
+#[test]
+fn a_title_word_that_also_starts_a_form_still_counts_as_a_title_word() {
+    let (_d, ix) = build(&[
+        ("treatment", "treatments", "one"),
+        ("other", "", "atrial"),
+        ("p", "", "q"),
+        ("r", "", "s"),
+    ]);
+    assert_eq!(ranked(&ix, "atrial treatm")[1], hit("treatment", 23));
+}
+
+#[test]
+fn a_part_of_the_query_beats_a_full_list_of_typo_matches() {
+    let longer: Vec<String> = (0..9)
+        .map(|i| format!("atrial flutter fibrillation w{i}"))
+        .collect();
+    let mut docs: Vec<(&str, &str, &str)> = longer.iter().map(|w| (w.as_str(), "", "x")).collect();
+    docs.push(("atrial flutter", "", "x"));
+    let (_d, ix) = build(&docs);
+    assert_eq!(
+        ranked(&ix, "atrial flutter fibrilation")[0],
+        hit("atrial flutter", T_PHRASE + 2)
+    );
+}
