@@ -1,8 +1,8 @@
 //! Writing a dictionary's data: the compressed definition pack and its search index.
 //!
-//! `defs.pack` (version 2) is `BDPACK02`, 8 reserved bytes (zero), then gzip members ("blocks").
-//! A block holds definitions in import order, each as `length u32 LE | bytes`, and is closed
-//! before it would pass [`format::BLOCK_BYTES`]; a larger definition gets a block of its own. So the pack
+//! `defs.pack` (version 2) is `BDPACK02`, 8 reserved bytes (zero), then gzip members ("blocks"). A
+//! block holds definitions in import order, each as `length u32 LE | bytes`, and is closed before
+//! it would pass [`format::BLOCK_BYTES`]; a larger definition gets a block of its own. So the pack
 //! alone still holds every definition and its boundaries. A pack written before version 2 is one
 //! gzip member per definition with no header; [`reindex_from_pack`] rewrites it as version 2.
 mod format;
