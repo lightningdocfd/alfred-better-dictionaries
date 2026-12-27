@@ -20,7 +20,7 @@ fn each_kind_of_match_earns_its_tier() {
         ("mouse", "mice", "a rodent"),
         ("bundle branch block", "", "x"),
         ("sinus", "node", "x"),
-        ("lantern", "", "a lamp with a glass case"),
+        ("lantern", "", "a lamp with a glass casing"),
     ]);
     for (query, title, tier) in [
         ("heart block", "heart block", T_EXACT),
@@ -37,7 +37,7 @@ fn each_kind_of_match_earns_its_tier() {
             T_PHRASE + 3,
         ),
         ("glass lamp", "lantern", T_FULL),
-        ("glass cas", "lantern", T_FULL),
+        ("glass casi", "lantern", T_FULL),
         ("glass lantern", "lantern", T_FULL + 2),
     ] {
         let best = ranked(&ix, query);
@@ -47,7 +47,7 @@ fn each_kind_of_match_earns_its_tier() {
 
 #[test]
 fn a_short_or_function_word_no_entry_uses_does_not_spoil_a_full_match() {
-    let (_d, ix) = build(&[("lantern", "", "a lamp with a glass case")]);
+    let (_d, ix) = build(&[("lantern", "", "a lamp with a glass casing")]);
     for query in ["glass xq lamp", "glass this lamp"] {
         assert_eq!(ranked(&ix, query), [hit("lantern", T_FULL)], "{query}");
     }

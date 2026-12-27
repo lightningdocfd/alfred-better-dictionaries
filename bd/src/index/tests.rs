@@ -99,6 +99,46 @@ fn a_matching_marker_skips_only_the_full_checks() {
 }
 
 #[test]
+fn a_marked_index_whose_table_sizes_disagree_is_still_refused() {
+    let path = tmp("marker-sizes");
+    build(50, &path);
+    let good = std::fs::read(&path).unwrap();
+    // the offset tables of the entries (0) and the result lines (5) grow by one, and the
+    // records they point into (1 and 6) lose a byte
+    for (section, change) in [(0, 8), (1, -1), (5, 8), (6, -1)] {
+        let mut b = good.clone();
+        let at = SECTION_TABLE + section * 16 + 8;
+        let len = i64::from_le_bytes(le_bytes(&b, at)) + change;
+        b[at..at + 8].copy_from_slice(&len.to_le_bytes());
+        std::fs::write(&path, &b).unwrap();
+        let key = marker_key(&std::fs::metadata(&path).unwrap());
+        std::fs::write(marker_path(Path::new(&path)), &key).unwrap();
+        assert!(Index::open(&path).is_err(), "section {section}");
+    }
+    remove_with_marker(&path);
+}
+
+#[test]
+fn a_word_in_over_an_eighth_of_a_large_dictionary_is_left_out() {
+    let path = tmp("common");
+    for (docs, uses, kept) in [(2000, 250, true), (2000, 251, false), (1999, 1999, true)] {
+        let mut b = Builder::new();
+        for i in 0..docs {
+            let mut entry = Prepared::default();
+            if i < uses {
+                entry.full_terms.push("word".into());
+            }
+            b.add(&entry);
+        }
+        b.finish(&path).unwrap();
+        let ix = Index::open(&path).unwrap();
+        let found = ix.full().exact(b"word").is_some();
+        assert_eq!(found, kept, "in {uses} of {docs}");
+    }
+    remove_with_marker(&path);
+}
+
+#[test]
 fn an_index_changed_after_its_validation_is_checked_again() {
     let path = tmp("marker-stale");
     build(50, &path);

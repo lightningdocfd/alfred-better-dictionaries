@@ -34,14 +34,20 @@ fn a_search_becomes_a_keyword_only_if_it_runs_the_script_bd_wrote() {
         graph::KEYWORD,
         "the stock search is converted"
     );
-    // a script file runs instead of the script in the box
-    let own_file = |c: &mut plist::Dictionary| {
-        c.insert("scriptfile".into(), "my-search.sh".into());
-    };
-    assert_eq!(
-        search_type_after_the_patch(&stock, own_file),
-        graph::SCRIPT_FILTER
-    );
+    // a script file in its place, another shell, and the query passed as `{query}`
+    for (key, value) in [
+        ("scriptfile", Value::from("my-search.sh")),
+        ("type", Value::Integer(5.into())),
+        ("scriptargtype", Value::Integer(0.into())),
+    ] {
+        assert_eq!(
+            search_type_after_the_patch(&stock, |c| {
+                c.insert(key.into(), value);
+            }),
+            graph::SCRIPT_FILTER,
+            "{key}"
+        );
+    }
     // neither names a dictionary: a path, and a second quoted argument
     for id in ["../elsewhere", "book\" \"more"] {
         let script = format!("exec ./bd search \"{id}\" \"$1\"");

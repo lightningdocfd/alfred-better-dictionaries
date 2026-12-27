@@ -23,6 +23,8 @@ fn long_titles_get_short_distinct_cache_names() {
     for n in &names {
         assert!(n.len() < 255, "{} bytes", n.len());
     }
+    // the 64-bit FNV-1a hash of the title and its number, worked out apart from this code
+    assert!(entry_name(&"x".repeat(200), 0).ends_with("-099ea722d03c6474.html"));
     assert_ne!(names[0], names[1]);
     assert_ne!(names[0], names[2]);
     assert_eq!(
@@ -74,6 +76,10 @@ fn a_grouped_title_is_written_where_a_page_check_finds_it() {
     );
     let words = group_by_title(vec![plain.clone(), quoted, far]);
     assert_eq!(words[0].1[0], plain, "left as written");
+    assert_eq!(
+        words[1].1[0], r#"<d:entry d:title="alpha" >x</d:entry>"#,
+        "only the attribute is rewritten"
+    );
     for (word, defs) in &words[1..] {
         let head = &defs[0][..defs[0].len().min(4096)];
         assert!(head.contains(&format!("d:title=\"{word}\"")), "{head}");
