@@ -1,0 +1,12 @@
+name: PR checklist
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+permissions: {}
+jobs:
+  pr:
+    name: PR
+    permissions:
+      contents: read
+    # Replace COMMIT_SHA with the full SHA of the commit that added pr-checklist.yml to the .github repository.
+    uses: lightningdocfd/.github/.github/workflows/pr-checklist.yml@dcfc2610e5f52b08ef22b214fbb6fd7a0885f86f
