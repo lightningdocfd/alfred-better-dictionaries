@@ -1,3 +1,5 @@
+mod edited;
+mod files;
 mod graph;
 mod package;
 mod scripts;

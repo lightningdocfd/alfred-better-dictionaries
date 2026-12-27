@@ -73,3 +73,13 @@ fn package_never_empties_the_checkout_or_an_unrelated_folder() {
     package(&repo, &build).unwrap();
     assert!(build.join("bd").is_file() && build.join(PLIST).is_file());
 }
+
+#[test]
+fn package_reports_an_output_folder_it_cannot_clear() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let file = t.0.join("file");
+    std::fs::write(&file, "").unwrap();
+    let error = package(&repo, &file.join("out")).unwrap_err();
+    assert!(error.to_string().starts_with("emptying "), "{error}");
+}

@@ -71,6 +71,54 @@ fn unknown_options_are_rejected() {
 }
 
 #[test]
+fn every_other_subcommand_parses_with_its_options() {
+    let data = || Some(PathBuf::from("/d"));
+    let setup = |background| Command::Setup {
+        data: data(),
+        background,
+    };
+    for (args, want) in [
+        (
+            vec!["import", "/b.dictionary", "/d"],
+            Command::Import {
+                dict: "/b.dictionary".into(),
+                data: data(),
+            },
+        ),
+        (
+            vec!["list-unimported", "/d"],
+            Command::ListUnimported { data: data() },
+        ),
+        (vec!["setup", "/d"], setup(false)),
+        (vec!["setup", "--background", "/d"], setup(true)),
+        (
+            vec!["prepare-workflow"],
+            Command::PrepareWorkflow { no_orig: false },
+        ),
+        (
+            vec!["prepare-workflow", "--no-orig"],
+            Command::PrepareWorkflow { no_orig: true },
+        ),
+        (
+            vec!["factory-reset", "/d"],
+            Command::FactoryReset { data: data() },
+        ),
+        (
+            vec!["package", ".", "/out"],
+            Command::Package {
+                repo: ".".into(),
+                out: "/out".into(),
+            },
+        ),
+    ] {
+        assert_eq!(parsed(&args).unwrap(), want, "{args:?}");
+    }
+    // an option of one subcommand is unknown to the others
+    assert!(parsed(&["setup", "--no-orig"]).is_err());
+    assert!(parsed(&["prepare-workflow", "--background"]).is_err());
+}
+
+#[test]
 fn lookup_text_may_start_with_dashes() {
     assert_eq!(
         parsed(&["lookup", "--weird", "/d"]).unwrap(),

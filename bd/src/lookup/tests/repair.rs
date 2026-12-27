@@ -216,6 +216,38 @@ fn an_unstarted_setup_worker_leaves_the_retry_window_open() {
 }
 
 #[test]
+fn a_failed_setup_says_why_until_it_may_be_tried_again() {
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "disk full\n").unwrap();
+    let tried = data.file("setup.tried");
+    // the fifth attempt just failed
+    std::fs::write(&tried, "5").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(v["items"][0]["subtitle"], "disk full");
+    assert!(started.borrow().is_empty());
+    // two minutes on, it is retried for someone with nothing to search, not for someone who has
+    let earlier = SystemTime::now() - Duration::from_secs(120);
+    File::options()
+        .write(true)
+        .open(&tried)
+        .unwrap()
+        .set_modified(earlier)
+        .unwrap();
+    let other = DictRef {
+        title: "Other".into(),
+        id: "other".into(),
+    };
+    assert!(first_run(&data, &[other], &spawn).is_none());
+    assert!(started.borrow().is_empty(), "the retries back off");
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert!(titles(&v)[0].starts_with("Setting up"));
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
 fn an_older_setup_marker_with_only_the_dictionary_still_retries_setup() {
     let data = temp();
     std::fs::write(data.file("setup.done"), "").unwrap();

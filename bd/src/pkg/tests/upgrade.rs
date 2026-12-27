@@ -135,19 +135,21 @@ fn upgrading_the_checkout_onto_itself_is_refused_and_truncates_nothing() {
 
 #[test]
 fn upgrade_refuses_an_incomplete_ui_before_installing_anything() {
-    let t = Tmp::new();
-    let repo = make_repo(&t.0, "new");
-    let dest = make_installed(&t.0);
-    let before = std::fs::read(dest.join(PLIST)).unwrap();
-    std::fs::remove_file(repo.join("lookup.alfredui/ui.sh")).unwrap();
-    let error = upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap_err();
-    assert!(error.to_string().contains("lookup.alfredui"), "{error}");
-    assert!(!dest.join("bd").exists());
-    assert_eq!(std::fs::read(dest.join(PLIST)).unwrap(), before);
-    assert_eq!(
-        std::fs::read_to_string(dest.join("lookup.alfredui/ui.json")).unwrap(),
-        "old"
-    );
+    for part in ["ui.sh", "ui.json"] {
+        let t = Tmp::new();
+        let repo = make_repo(&t.0, "new");
+        let dest = make_installed(&t.0);
+        let before = std::fs::read(dest.join(PLIST)).unwrap();
+        std::fs::remove_file(repo.join("lookup.alfredui").join(part)).unwrap();
+        let error = upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("lookup.alfredui"), "{error}");
+        assert!(!dest.join("bd").exists());
+        assert_eq!(std::fs::read(dest.join(PLIST)).unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("lookup.alfredui/ui.json")).unwrap(),
+            "old"
+        );
+    }
 }
 
 #[test]
@@ -359,20 +361,4 @@ fn an_edited_stylesheet_is_kept_as_a_backup() {
     let read = |n: &str| std::fs::read_to_string(dest.join(n)).unwrap();
     assert_eq!(read("dict-entry.css.pre-2.0"), "my colours");
     assert_eq!(read("dict-entry.css.pre-2.0-2"), "my new colours");
-}
-
-#[test]
-fn a_retry_after_a_stop_between_the_renames_keeps_the_installed_ui() {
-    let root = std::env::temp_dir().join(format!("bd-repl-{}", uuid::Uuid::new_v4()));
-    let to = root.join("lookup.alfredui");
-    let old = root.join("lookup.alfredui.old");
-    std::fs::create_dir_all(&old).unwrap();
-    std::fs::write(old.join("bin"), "installed").unwrap();
-    // A failed retry leaves the recovered UI in place.
-    assert!(replace_dir(&root.join("missing.alfredui"), &to).is_err());
-    assert_eq!(
-        std::fs::read_to_string(to.join("bin")).unwrap(),
-        "installed"
-    );
-    std::fs::remove_dir_all(&root).unwrap();
 }

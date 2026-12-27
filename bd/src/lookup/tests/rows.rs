@@ -100,6 +100,17 @@ fn ui_never_shows_more_rows_than_the_limit_even_of_messages() {
 }
 
 #[test]
+fn ui_writes_the_blank_page_only_for_a_row_without_one() {
+    let data = temp();
+    let items = json!({"items": [{"title": "word", "arg": "/word.html"}]});
+    ui_action(Some(&data), "word", &items);
+    assert!(!data.cache().join("blank.html").exists());
+    ui_action(Some(&data), "zzz", &json!({"items": []}));
+    assert!(data.cache().join("blank.html").exists());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
 fn script_filter_rows_keep_quicklook_and_pronunciation_without_option_return() {
     let data = temp();
     let (ix, pack) = one_doc(&data, "d1", Some(HELLO));

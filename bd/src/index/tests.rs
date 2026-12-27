@@ -200,6 +200,12 @@ fn result_lines_round_trip_and_their_table_is_checked() {
         b[at..at + 8].copy_from_slice(&one);
     })
     .is_err());
+    // a record too short to hold its fields is refused
+    assert!(open_patched("shownmin", |b| {
+        let at = sec(b, 5).0 + 8;
+        b[at..at + 8].copy_from_slice(&9u64.to_le_bytes());
+    })
+    .is_err());
     // a table that does not end at the end of the records is refused
     assert!(open_patched("shownend", |b| {
         let at = SECTION_TABLE + 6 * 16 + 8;
@@ -223,6 +229,24 @@ fn open_accepts_a_good_index() {
     assert_eq!(ix.n, 50);
     assert_eq!(ix.head().n, 50);
     assert!(ix.full().exact(b"def7").is_some());
+}
+
+#[test]
+fn open_refuses_a_file_cut_short_anywhere_in_its_header() {
+    let path = tmp("cut");
+    build(3, &path);
+    let whole = std::fs::read(&path).unwrap();
+    for len in [0, 1, 7, 8, 12, SECTION_TABLE, HEADER_LEN - 1, HEADER_LEN] {
+        std::fs::write(&path, &whole[..len]).unwrap();
+        assert!(Index::open(&path).is_err(), "{len} bytes");
+    }
+    remove_with_marker(&path);
+}
+
+#[test]
+fn the_largest_doc_id_fits_a_head_posting() {
+    let posting = u64::from(MAX_DOCS) << 1 | 1;
+    assert_eq!(posting, u64::from(u32::MAX));
 }
 
 #[test]
@@ -388,6 +412,12 @@ fn varints_round_trip_the_whole_u64_range() {
         let mut pos = 0;
         assert_eq!(read_varint(&buf, &mut pos), v);
         assert_eq!(buf[pos], 0x2a, "{v} left the reader mid-varint");
+    }
+    // one cut short by the end of the bytes ends there
+    for (cut, value) in [(&[][..], 0), (&[0x85], 5)] {
+        let mut pos = 0;
+        assert_eq!(read_varint(cut, &mut pos), value);
+        assert_eq!(pos, cut.len());
     }
 }
 
