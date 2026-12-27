@@ -324,3 +324,17 @@ fn an_index_of_the_previous_format_is_rebuilt_not_refused() {
     );
     std::fs::remove_dir_all(data.path()).unwrap();
 }
+
+#[test]
+fn an_oversized_definition_in_an_old_pack_is_refused() {
+    let data = tmp_data("oldbig");
+    std::fs::create_dir_all(data.dict_dir("d")).unwrap();
+    let size = usize::try_from(MAX_DEFINITION_BYTES).unwrap() + 1;
+    let pack = gzip(&vec![b'x'; size]).unwrap();
+    std::fs::write(data.pack("d"), &pack).unwrap();
+    let error = reindex_from_pack(&data, "d").unwrap_err();
+    assert!(error.to_string().contains("larger than"), "{error}");
+    assert_eq!(std::fs::read(data.pack("d")).unwrap(), pack);
+    assert!(!data.index("d").exists());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}

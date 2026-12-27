@@ -296,6 +296,22 @@ fn gunzip_reports_how_many_bytes_the_member_took() {
 }
 
 #[test]
+fn a_block_is_filled_to_its_size_and_not_past_it() {
+    for (spare, shared) in [(0, true), (1, false)] {
+        let data = tmp_data("fill");
+        let first = defn("a", 0);
+        let mut second = defn("b", 0);
+        let room = BLOCK_BYTES + spare - 2 * LEN_BYTES - first.len() - second.len();
+        second.push_str(&" ".repeat(room));
+        let words = vec![("a".into(), vec![first]), ("b".into(), vec![second])];
+        pack_and_index(&data, "d", words).unwrap();
+        let ix = index::Index::open(data.index("d")).unwrap();
+        assert_eq!(ix.doc(0).off == ix.doc(1).off, shared, "{spare} bytes over");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+}
+
+#[test]
 fn a_block_may_hold_one_definition_of_the_largest_size_and_no_more() {
     let largest = usize::try_from(MAX_DEFINITION_BYTES).unwrap() + LEN_BYTES;
     let at_the_limit = gzip(&vec![0; largest]).unwrap();
