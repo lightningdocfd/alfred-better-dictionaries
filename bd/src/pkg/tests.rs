@@ -46,9 +46,12 @@ fn assert_graph_integrity(wf: &Value) {
     for removed in REMOVED {
         assert!(!uids.contains(*removed), "{removed}");
     }
-    for uid in root["uidata"].as_dictionary().unwrap().keys() {
-        assert!(uids.contains(uid), "dangling uidata: {uid}");
-    }
+    let positions = root["uidata"].as_dictionary().unwrap();
+    let dangling: Vec<_> = positions.keys().filter(|k| !uids.contains(*k)).collect();
+    assert!(
+        dangling.is_empty(),
+        "canvas positions of no object: {dangling:?}"
+    );
     for (src, edges) in root["connections"].as_dictionary().unwrap() {
         assert!(uids.contains(src), "dangling source: {src}");
         for edge in edges.as_array().unwrap() {

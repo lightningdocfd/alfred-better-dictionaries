@@ -384,20 +384,21 @@ mod tests {
                 .iter()
                 .any(|o| o.as_dictionary().unwrap()["uid"].as_string() == Some(wanted))
         };
-        for uid in [
-            "5A9E0001-0000-4000-8000-000000000001",
-            "5A9E0002-0000-4000-8000-000000000002",
+        for (part, id) in [
+            ("lookup UI", "5A9E0001-0000-4000-8000-000000000001"),
+            ("dispatcher", "5A9E0002-0000-4000-8000-000000000002"),
         ] {
-            assert!(has(uid));
+            assert!(has(id));
             let mut broken = graph.clone();
             broken
                 .get_mut("objects")
                 .unwrap()
                 .as_array_mut()
                 .unwrap()
-                .retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(uid));
+                .retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(id));
             Value::Dictionary(broken).to_file_xml(&backup).unwrap();
-            assert!(checked_original(&backup, bundle_id, true).is_err(), "{uid}");
+            let checked = checked_original(&backup, bundle_id, true);
+            assert!(checked.is_err(), "accepted without the {part}");
         }
         std::fs::write(&backup, original()).unwrap();
         assert_eq!(
