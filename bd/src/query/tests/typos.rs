@@ -47,6 +47,25 @@ fn typo_with_an_extra_letter_mid_word_finds_the_longer_term() {
 }
 
 #[test]
+fn the_typo_budget_grows_with_the_length_of_the_word() {
+    let words = ["abcd", "abcde", "abcdefgh", "abcdefghi"];
+    let docs: Vec<(&str, &str, &str)> = words.iter().map(|w| (*w, "", "x")).collect();
+    let (_d, ix) = build(&docs);
+    let head = ix.head();
+    let near = |q: &str| -> Vec<&[u8]> {
+        let found = fuzzy_terms(&head, q, false);
+        found.into_iter().map(|i| head.term(i)).collect()
+    };
+    assert!(near("abxd").is_empty(), "4 letters: no typos");
+    assert_eq!(near("abxde"), [b"abcde"], "5 letters: one");
+    assert!(near("abxxe").is_empty(), "5 letters: not two");
+    assert_eq!(near("abxdefgh"), [b"abcdefgh"], "8 letters: one");
+    assert!(near("abxdexgh").is_empty(), "8 letters: not two");
+    assert_eq!(near("abxdexghi"), [b"abcdefghi"], "9 letters: two");
+    assert!(near("abxdexgxi").is_empty(), "9 letters: not three");
+}
+
+#[test]
 fn expansion_cap_keeps_the_nearest_terms() {
     // 400 terms one edit away that sort before the zero-edit term "stoneware"
     let mut titles_: Vec<String> = (0..400)

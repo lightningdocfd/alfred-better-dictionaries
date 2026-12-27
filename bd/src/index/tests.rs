@@ -243,6 +243,13 @@ fn open_rejects_corrupt_term_sections() {
         b[at1..at1 + 8].copy_from_slice(&5u64.to_le_bytes());
     })
     .is_err());
+    // term_off[1] of the head section passes term_off[2], though both lie inside the term bytes
+    assert!(open_patched("termorder", |b| {
+        let at = sec(b, 3).0 + 4;
+        let third = b[at + 3 * 4..at + 4 * 4].to_vec();
+        b[at + 4..at + 2 * 4].copy_from_slice(&third);
+    })
+    .is_err());
     // the head section is cut short
     assert!(open_patched("short", |b| {
         let at = SECTION_TABLE + 3 * 16 + 8;

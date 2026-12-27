@@ -43,6 +43,10 @@ fn one_broken_index_does_not_block_the_healthy_dictionaries() {
     let t = titles(&v);
     assert_eq!(t[0], "word", "results come first");
     assert!(t[1].starts_with("Upgrading your dictionaries"));
+    assert!(
+        v.get("rerun").is_none(),
+        "a refresh would redraw the results being read"
+    );
     assert_eq!(*started.borrow(), [Job::Migrate]);
     std::fs::remove_dir_all(data.path()).unwrap();
 }

@@ -90,6 +90,16 @@ fn ui_keeps_repair_messages_within_the_row_limit() {
 }
 
 #[test]
+fn ui_never_shows_more_rows_than_the_limit_even_of_messages() {
+    let items = vec![json!({"title": "files are missing", "valid": false}); LIMIT + 3];
+    let out = ui_action(None, "word", &json!({"items": items}));
+    let rows = out["update"]["ids"]["results"]["data"]["src"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), LIMIT);
+}
+
+#[test]
 fn script_filter_rows_keep_quicklook_and_pronunciation_without_option_return() {
     let data = temp();
     let (ix, pack) = one_doc(&data, "d1", Some(HELLO));
