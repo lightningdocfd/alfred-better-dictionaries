@@ -1,0 +1,156 @@
+//! The rows and messages of a result: script-filter items, and the Alfred UI action made of them.
+use super::LIMIT;
+use crate::cache::{blank_page, pack_rev, read_definition, PageCache};
+use crate::dict;
+use crate::index::{DocView, ShownView};
+use crate::item::{self, Sel};
+use crate::store::{DataDir, DictRef};
+use crate::text::{content_hash, unescape_entities};
+use serde_json::{json, Value};
+use std::fs::File;
+
+/// A result row for an entry whose definition cannot be offered, saying why.
+fn unavailable(d: &DocView<'_>, why: &str) -> Value {
+    json!({"title": unescape_entities(d.title), "subtitle": why, "valid": false})
+}
+
+pub(super) fn item_json(
+    sel: &Sel,
+    pages: &PageCache<'_>,
+    id: &str,
+    pack: &File,
+    d: &DocView<'_>,
+    shown: &ShownView<'_>,
+    label: Option<&str>,
+) -> Value {
+    let Ok(html) = read_definition(pack, d) else {
+        return unavailable(d, "Definition unavailable (try again)");
+    };
+    // without its page Alfred has nothing current to preview or open
+    let path = match pack_rev(pack).and_then(|rev| pages.materialize(id, &rev, d, &html)) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => return unavailable(d, &format!("Couldn't save the definition page: {e:#}")),
+    };
+    // the index's precomputed line, unless it was derived from other bytes or is itself damaged
+    let (sub, pron) = if shown.hash == item::seal(content_hash(&html), shown.subtitle, shown.pron) {
+        (shown.subtitle.to_string(), shown.pron.to_string())
+    } else {
+        item::display(sel, &String::from_utf8_lossy(&html))
+    };
+    let subtitle = match label {
+        Some(l) => format!("[{l}] {sub}"),
+        None => sub,
+    };
+    let title = unescape_entities(d.title);
+    let mut item = json!({"title": title, "subtitle": subtitle, "arg": path, "quicklookurl": path});
+    if !pron.is_empty() {
+        item["mods"] = json!({"cmd": {"arg": pron, "subtitle": format!("🗣 {pron}")}});
+    }
+    item
+}
+
+/// Convert the shared lookup results into one Alfred UI action.
+pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
+    let items = result["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let messages = items.iter().filter(|item| item["valid"] == false).count();
+    let blank = if messages > 0 || items.is_empty() {
+        data.and_then(|data| blank_page(data).ok())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut definitions = LIMIT.saturating_sub(messages);
+    let mut rows = Vec::with_capacity(items.len().min(LIMIT));
+    for item in items {
+        if rows.len() == LIMIT {
+            break;
+        }
+        if item["valid"] != false {
+            if definitions == 0 {
+                continue;
+            }
+            definitions -= 1;
+        }
+        let open = item["arg"].as_str().unwrap_or_default();
+        let page = if open.is_empty() {
+            blank.as_str()
+        } else {
+            open
+        };
+        rows.push(json!({
+            "uid": format!("row-{}", rows.len() + 1),
+            "title.text": item["title"],
+            "subtitle.text": item["subtitle"],
+            "page": page,
+            "open": open,
+            "pron": item["mods"]["cmd"]["arg"].as_str().unwrap_or_default()
+        }));
+    }
+    let preview = rows
+        .first()
+        .and_then(|row| row["page"].as_str())
+        .unwrap_or(&blank);
+    let pulse = match result["rerun"].as_u64() {
+        Some(secs) => {
+            json!({"src": "./ui.sh", "args": ["{var:bd_query}"], "intervalmode": "regular", "interval": secs})
+        }
+        None => json!({"interval": 0}),
+    };
+    let mut ids = json!({
+        "results": {"data": {"type": "basic", "src": rows}, "select": "row-1"}
+    });
+    if !preview.is_empty() {
+        ids["preview"] = json!({"src": preview});
+    }
+    json!({
+        "variables": {"bd_query": query},
+        "update": {"ids": ids},
+        "pulse": pulse
+    })
+}
+
+/// A script-filter result that only shows a message.
+pub(super) fn message(title: &str, subtitle: &str) -> Value {
+    json!({"items": [{"title": title, "subtitle": subtitle, "valid": false}]})
+}
+
+/// A message that asks Alfred to run the script filter again in `secs` seconds.
+pub(super) fn message_rerun(title: &str, subtitle: &str, secs: u8) -> Value {
+    let mut v = message(title, subtitle);
+    v["rerun"] = json!(secs);
+    v
+}
+
+/// Run `f`, turning a panic (a corrupt index) into `None`.
+pub(super) fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+}
+
+/// The row `render` builds for entry `d`, or an "unavailable" row if rendering panics, so a hit
+/// never vanishes silently.
+pub(super) fn render_row(d: &DocView<'_>, render: impl FnOnce() -> Value) -> Value {
+    guarded(render).unwrap_or_else(|| unavailable(d, "This definition could not be shown"))
+}
+
+/// The message shown when lock files cannot be created in the data folder.
+pub(super) fn unwritable(e: &anyhow::Error) -> Value {
+    message(
+        "The workflow data folder is not writable",
+        &format!("{e:#}"),
+    )
+}
+
+/// The row for a registered dictionary that has no data to search or rebuild from.
+pub(super) fn missing_row(d: &DictRef) -> Value {
+    let how = if dict::is_builtin(&d.id) {
+        "It is set up again when macOS has it; .dict-import also re-imports it"
+    } else {
+        "Re-import it with .dict-import"
+    };
+    let title = format!("{}: files are missing", d.title);
+    json!({"title": title, "subtitle": how, "valid": false})
+}

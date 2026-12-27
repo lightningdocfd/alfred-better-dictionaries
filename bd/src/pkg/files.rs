@@ -1,0 +1,105 @@
+//! Installing files and folders into a workflow, and backing up the ones they replace.
+use crate::store::{copy_atomic, sibling};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+
+/// Copy a file or directory tree, recreating symlinks rather than following them.
+pub(super) fn copy_recursive(from: &Path, to: &Path) -> Result<()> {
+    let meta =
+        std::fs::symlink_metadata(from).with_context(|| format!("reading {}", from.display()))?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(from)?;
+        std::os::unix::fs::symlink(target, to)
+            .with_context(|| format!("linking {}", to.display()))?;
+    } else if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            copy_recursive(&e.path(), &to.join(e.file_name()))?;
+        }
+    } else {
+        std::fs::copy(from, to).with_context(|| format!("copying {}", from.display()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stage the complete directory beside its destination before publishing it.
+pub(super) fn replace_dir(from: &Path, to: &Path) -> Result<()> {
+    let new = sibling(to, "new");
+    let old = sibling(to, "old");
+    // Recover the prior copy if an earlier attempt stopped between renames.
+    if std::fs::symlink_metadata(to).is_err() && std::fs::symlink_metadata(&old).is_ok() {
+        std::fs::rename(&old, to).with_context(|| format!("restoring {}", to.display()))?;
+    }
+    remove_entry(&new)?;
+    remove_entry(&old)?;
+    let install = || -> Result<()> {
+        copy_recursive(from, &new)?;
+        if std::fs::symlink_metadata(to).is_ok() {
+            swap_dir(&new, to, &old)?;
+        } else {
+            std::fs::rename(&new, to)?;
+        }
+        Ok(())
+    };
+    let result = install().with_context(|| format!("installing {}", to.display()));
+    let cleanup = remove_entry(&new);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn swap_dir(new: &Path, to: &Path, _old: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let new = std::ffi::CString::new(new.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: Both paths are valid NUL-terminated strings.
+    let status = unsafe { libc::renamex_np(new.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
+    std::fs::rename(to, old)?;
+    if let Err(e) = std::fs::rename(new, to) {
+        let _ = std::fs::rename(old, to);
+        return Err(e);
+    }
+    remove_entry(old)
+}
+
+/// Copy `file` to `<file>.<tag>`, or to `<file>.<tag>-2`, `-3`, … when an earlier backup with
+/// other contents holds that name; a backup with the same contents is reused. Returns its path.
+pub(super) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
+    let current = std::fs::read(file)?;
+    for n in 1..=1000u32 {
+        let name = if n == 1 {
+            tag.to_string()
+        } else {
+            format!("{tag}-{n}")
+        };
+        let bak = sibling(file, &name);
+        if !bak.exists() {
+            copy_atomic(file, &bak)?;
+            return Ok(bak);
+        }
+        if std::fs::read(&bak)? == current {
+            return Ok(bak);
+        }
+    }
+    bail!("no free backup name for {}", file.display())
+}

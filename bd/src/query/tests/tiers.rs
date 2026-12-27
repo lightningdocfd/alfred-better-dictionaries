@@ -1,0 +1,159 @@
+//! The tier each kind of match earns, as the table in the query module gives them.
+use super::*;
+
+/// The titles found for `q` with their tiers, best first.
+fn ranked(ix: &Index, q: &str) -> Vec<(String, u64)> {
+    search(ix, q, 9)
+        .iter()
+        .map(|h| (ix.doc(h.doc).title.to_string(), tier_of(h.key)))
+        .collect()
+}
+
+fn hit(title: &str, tier: u64) -> (String, u64) {
+    (title.to_string(), tier)
+}
+
+#[test]
+fn each_kind_of_match_earns_its_tier() {
+    let (_d, ix) = build(&[
+        ("heart block", "", "a delay"),
+        ("mouse", "mice", "a rodent"),
+        ("bundle branch block", "", "x"),
+        ("sinus", "node", "x"),
+        ("lantern", "", "a lamp with a glass casing"),
+    ]);
+    for (query, title, tier) in [
+        ("heart block", "heart block", T_EXACT),
+        ("mice", "mouse", T_FORM),
+        ("heart bl", "heart block", T_PREFIX),
+        ("block heart", "heart block", T_TITLE_WORDS),
+        ("block bran", "bundle branch block", T_TITLE_WORDS),
+        ("sinus node", "sinus", T_HEAD_WORDS),
+        ("node sin", "sinus", T_HEAD_WORDS),
+        ("lantren", "lantern", T_TYPO),
+        ("heart block therapy", "heart block", T_PHRASE + 2),
+        (
+            "bundle branch block therapy",
+            "bundle branch block",
+            T_PHRASE + 3,
+        ),
+        ("glass lamp", "lantern", T_FULL),
+        ("glass casi", "lantern", T_FULL),
+        ("glass lantern", "lantern", T_FULL + 2),
+    ] {
+        let best = ranked(&ix, query);
+        assert_eq!(best.first(), Some(&hit(title, tier)), "{query}: {best:?}");
+    }
+}
+
+#[test]
+fn a_short_or_function_word_no_entry_uses_does_not_spoil_a_full_match() {
+    let (_d, ix) = build(&[("lantern", "", "a lamp with a glass casing")]);
+    for query in ["glass xq lamp", "glass this lamp"] {
+        assert_eq!(ranked(&ix, query), [hit("lantern", T_FULL)], "{query}");
+    }
+    // a longer unknown word leaves only a partial match
+    let partial = ranked(&ix, "glass xqzzy lamp");
+    assert!(partial[0].1 < T_FULL, "{partial:?}");
+}
+
+#[test]
+fn partial_matches_are_scored_by_rarity_place_and_exactness() {
+    let (_d, ix) = build(&[
+        ("alpha", "", "one"),
+        ("second", "", "mentions alpha"),
+        ("fourth", "", "mentions alpha"),
+        ("third", "", "mentions beta"),
+        ("fifth", "", "mentions beta"),
+        ("sixth", "", "mentions betamax"),
+        ("other", "", "nothing"),
+    ]);
+    // weights: alpha ln(8/4) + 0.1, being in three of the seven entries, and beta ln(8/3) + 0.1,
+    // being in two; doubled in a title, 0.4 of it for a mere beginning; the tier is 20 plus 19
+    // times the share of twice the sum of the weights
+    assert_eq!(
+        ranked(&ix, "alpha beta"),
+        [
+            hit("alpha", 28),
+            hit("third", 25),
+            hit("fifth", 25),
+            hit("second", 24),
+            hit("fourth", 24),
+            hit("sixth", 22)
+        ]
+    );
+}
+
+#[test]
+fn every_entry_of_a_title_is_found_whatever_the_route() {
+    let (_d, ix) = build(&[
+        ("heart block", "", "one"),
+        ("heart block", "", "two"),
+        ("heart failure", "", "three"),
+    ]);
+    assert_eq!(
+        ranked(&ix, "heart block")[..2],
+        vec![hit("heart block", T_EXACT); 2]
+    );
+    assert_eq!(
+        ranked(&ix, "heart block therapy")[..2],
+        vec![hit("heart block", T_PHRASE + 2); 2]
+    );
+}
+
+#[test]
+fn a_beginning_shared_by_many_titles_finds_the_shortest() {
+    // more titles than a prefix is expanded to, the shortest of them last in term order
+    let mut words: Vec<String> = (0..TERM_EXPANSION_CAP + 50)
+        .map(|i| format!("saa{i:04}"))
+        .collect();
+    words.push("szz".into());
+    let docs: Vec<(&str, &str, &str)> = words.iter().map(|w| (w.as_str(), "", "x")).collect();
+    let (_d, ix) = build(&docs);
+    assert_eq!(ranked(&ix, "s")[0], hit("szz", T_PREFIX));
+}
+
+#[test]
+fn a_typo_in_one_word_is_found_beside_a_short_or_unfinished_one() {
+    // the words too short for typos must still match: whole, or as the start of the last word
+    let (_d, ix) = build(&[
+        ("heart block", "", "x"),
+        ("ice cream", "", "x"),
+        ("aa", "", "x"),
+    ]);
+    assert_eq!(ranked(&ix, "haert bl"), [hit("heart block", T_TYPO)]);
+    assert_eq!(ranked(&ix, "ice craem"), [hit("ice cream", T_TYPO)]);
+    // the first two terms of the index are expanded like any other
+    let (_d, ix) = build(&[("aardvark zeta", "", "one")]);
+    assert_eq!(
+        ranked(&ix, "zeta aard"),
+        [hit("aardvark zeta", T_TITLE_WORDS)]
+    );
+    let (_d, ix) = build(&[("block heart", "", "x")]);
+    assert_eq!(ranked(&ix, "haert bl"), [hit("block heart", T_TYPO)]);
+}
+
+#[test]
+fn a_title_word_that_also_starts_a_form_still_counts_as_a_title_word() {
+    let (_d, ix) = build(&[
+        ("treatment", "treatments", "one"),
+        ("other", "", "atrial"),
+        ("p", "", "q"),
+        ("r", "", "s"),
+    ]);
+    assert_eq!(ranked(&ix, "atrial treatm")[1], hit("treatment", 23));
+}
+
+#[test]
+fn a_part_of_the_query_beats_a_full_list_of_typo_matches() {
+    let longer: Vec<String> = (0..9)
+        .map(|i| format!("atrial flutter fibrillation w{i}"))
+        .collect();
+    let mut docs: Vec<(&str, &str, &str)> = longer.iter().map(|w| (w.as_str(), "", "x")).collect();
+    docs.push(("atrial flutter", "", "x"));
+    let (_d, ix) = build(&docs);
+    assert_eq!(
+        ranked(&ix, "atrial flutter fibrilation")[0],
+        hit("atrial flutter", T_PHRASE + 2)
+    );
+}

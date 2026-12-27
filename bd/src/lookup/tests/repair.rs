@@ -1,0 +1,362 @@
+//! First-run setup and the rebuild of indexes that do not open or turn out damaged.
+use super::*;
+use crate::lookup::repair::{DAMAGED, STATUS_FRESH_SECS};
+use crate::retry::MIGRATE_RETRY_SECS;
+
+#[test]
+fn an_index_found_damaged_while_searching_is_rebuilt_at_once() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    let data = data_with_good_dict();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &panics).unwrap();
+    assert_eq!(titles(&v), [DAMAGED.0]);
+    assert!(!data.index("good").exists(), "the damaged index is deleted");
+    assert_eq!(
+        *started.borrow(),
+        [Job::Migrate],
+        "and its rebuild starts now"
+    );
+    // a dictionary keyword does the same
+    pack_and_index(
+        &data,
+        "good",
+        vec![(
+            "word".into(),
+            vec![String::from_utf8(HELLO.into()).unwrap()],
+        )],
+    )
+    .unwrap();
+    let v = search_dict_with(&data, &data.file("wf"), "good", "word", &spawn, &panics).unwrap();
+    assert_eq!(titles(&v), [DAMAGED.0]);
+    assert_eq!(*started.borrow(), [Job::Migrate, Job::Migrate]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn one_broken_index_does_not_block_the_healthy_dictionaries() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    let t = titles(&v);
+    assert_eq!(t[0], "word", "results come first");
+    assert!(t[1].starts_with("Upgrading your dictionaries"));
+    assert!(
+        v.get("rerun").is_none(),
+        "a refresh would redraw the results being read"
+    );
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_index_that_no_longer_matches_its_pack_is_rebuilt() {
+    let data = data_with_good_dict();
+    let mut pack = std::fs::read(data.pack("good")).unwrap();
+    pack.push(0);
+    std::fs::write(data.pack("good"), pack).unwrap();
+    assert!(!index_ok(&data, "good"));
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(titles(&v)[0].starts_with("Upgrading"));
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_dictionary_keyword_repairs_a_mismatched_index_like_lookup_does() {
+    let data = data_with_good_dict();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = search_dict_with(
+        &data,
+        &data.file("wf"),
+        "good",
+        "word",
+        &spawn,
+        &query::search,
+    )
+    .unwrap();
+    assert_eq!(titles(&v), ["word"]);
+    assert!(started.borrow().is_empty());
+    let mut pack = std::fs::read(data.pack("good")).unwrap();
+    pack.push(0);
+    std::fs::write(data.pack("good"), pack).unwrap();
+    let v = search_dict_with(
+        &data,
+        &data.file("wf"),
+        "good",
+        "word",
+        &spawn,
+        &query::search,
+    )
+    .unwrap();
+    assert!(titles(&v)[0].starts_with("Upgrading"));
+    assert_eq!(v["rerun"], 2);
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    let v = search_dict_with(
+        &data,
+        &data.file("wf"),
+        "never-imported",
+        "word",
+        &spawn,
+        &query::search,
+    )
+    .unwrap();
+    assert!(titles(&v)[0].contains("not imported"), "{v}");
+    register_dict(&data, "Gone", "gone").unwrap();
+    let v = search_dict_with(
+        &data,
+        &data.file("wf"),
+        "gone",
+        "word",
+        &spawn,
+        &query::search,
+    )
+    .unwrap();
+    assert!(titles(&v)[0].contains("missing"));
+    assert_eq!(
+        *started.borrow(),
+        [Job::Migrate],
+        "nothing to repair for either"
+    );
+    // an id that is a path never reaches the filesystem, so no repair starts outside the folder
+    for bad in ["../good", "/tmp", ".."] {
+        assert!(
+            search_dict_with(&data, &data.file("wf"), bad, "word", &spawn, &query::search).is_err()
+        );
+    }
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_damaged_index_is_left_to_the_writer_holding_its_dictionary() {
+    let data = data_with_good_dict();
+    let ix = Index::open(data.index("good")).unwrap();
+    let held = crate::store::lock_exclusive(&data.dict_lock("good")).unwrap();
+    discard_index(&data, "good", &ix);
+    assert!(data.index("good").exists(), "an import is replacing it");
+    drop(held);
+    discard_index(&data, "good", &ix);
+    assert!(!data.index("good").exists());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_new_index_published_since_the_damaged_one_was_opened_is_kept() {
+    let data = data_with_good_dict();
+    let old = Index::open(data.index("good")).unwrap();
+    let fresh = data.file("fresh.bin");
+    std::fs::copy(data.index("good"), &fresh).unwrap();
+    std::fs::rename(&fresh, data.index("good")).unwrap();
+    discard_index(&data, "good", &old);
+    assert!(data.index("good").exists(), "the writer's new index stays");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_recent_upgrade_failure_is_shown_not_retried() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    std::fs::write(Job::Migrate.failed_path(&data), "disk full").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(v["items"][1]["subtitle"]
+        .as_str()
+        .unwrap()
+        .contains("disk full"));
+    assert!(started.borrow().is_empty());
+    // later the failure marker is old: retry
+    let old = SystemTime::now() - Duration::from_secs(MIGRATE_RETRY_SECS + 60);
+    std::fs::File::options()
+        .write(true)
+        .open(Job::Migrate.failed_path(&data))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let retried = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| retried.borrow_mut().push(job);
+    lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert_eq!(*retried.borrow(), [Job::Migrate]);
+    assert!(v["items"][1]["subtitle"]
+        .as_str()
+        .unwrap()
+        .contains(".dict-import"));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn with_only_broken_dictionaries_the_notice_stands_alone_and_reruns() {
+    let data = temp();
+    add_broken_dict(&data);
+    std::fs::write(data.file("setup.done"), "").unwrap();
+    let spawn = |_: &DataDir, _: Job| {};
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert_eq!(v["rerun"], 2);
+    assert!(titles(&v).iter().any(|t| t.starts_with("Upgrading")));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_unstarted_setup_worker_leaves_the_retry_window_open() {
+    let data = temp();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(titles(&v)[0].starts_with("Setting up"));
+    lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert_eq!(*started.borrow(), [Job::Setup; 2]);
+    assert!(!data.file("setup.tried").exists());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_failed_setup_says_why_until_it_may_be_tried_again() {
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "disk full\n").unwrap();
+    let tried = data.file("setup.tried");
+    // the fifth attempt just failed
+    std::fs::write(&tried, "5").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(v["items"][0]["subtitle"], "disk full");
+    assert!(started.borrow().is_empty());
+    // two minutes on, it is retried for someone with nothing to search, not for someone who has
+    let earlier = SystemTime::now() - Duration::from_secs(120);
+    File::options()
+        .write(true)
+        .open(&tried)
+        .unwrap()
+        .set_modified(earlier)
+        .unwrap();
+    let other = DictRef {
+        title: "Other".into(),
+        id: "other".into(),
+    };
+    assert!(first_run(&data, &[other], &spawn).is_none());
+    assert!(started.borrow().is_empty(), "the retries back off");
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert!(titles(&v)[0].starts_with("Setting up"));
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_older_setup_marker_with_only_the_dictionary_still_retries_setup() {
+    let data = temp();
+    std::fs::write(data.file("setup.done"), "").unwrap();
+    let dict = |id: &str| DictRef {
+        title: id.into(),
+        id: id.into(),
+    };
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let noad = [dict("com-apple-dictionary-NOAD")];
+    for id in ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"] {
+        std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+        std::fs::write(data.pack(id), "").unwrap();
+    }
+    assert!(first_run(&data, &noad, &spawn).is_none());
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    let both = [noad[0].clone(), dict("com-apple-dictionary-OAWT")];
+    first_run(&data, &both, &spawn);
+    assert_eq!(started.borrow().len(), 1, "both imported: setup is done");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_registered_dictionary_without_files_gets_a_row_and_setup_runs_again() {
+    let data = data_with_good_dict();
+    std::fs::write(data.file("setup.done"), "").unwrap();
+    register_dict(&data, "Lost Book", "lost").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert_eq!(titles(&v), ["word", "Lost Book: files are missing"]);
+    assert!(
+        started.borrow().is_empty(),
+        "setup only restores Apple's own"
+    );
+    for (title, id) in [
+        ("NOAD", "com-apple-dictionary-NOAD"),
+        ("Thesaurus", "com-apple-dictionary-OAWT"),
+    ] {
+        register_dict(&data, title, id).unwrap();
+    }
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(
+        titles(&v).contains(&"NOAD: files are missing".to_string()),
+        "{v}"
+    );
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_crashed_upgrade_is_not_restarted_at_once() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    crate::retry::start_migration(&data).unwrap();
+    let spawn = |_: &DataDir, _: Job| panic!("restarted without delay");
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(titles(&v).iter().any(|t| t.contains("failed")), "{v}");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_running_setup_shows_its_status_in_the_waiting_row() {
+    let data = temp();
+    let spawn = |_: &DataDir, _: Job| {};
+    let waiting = || {
+        first_run(&data, &[], &spawn).unwrap()["items"][0]["subtitle"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    crate::ui::notify(&data, "Importing Book", "reading dictionary…");
+    assert!(!waiting().contains("Book"), "no setup is running");
+    let _running = Job::Setup.acquire(&data).unwrap().unwrap();
+    assert_eq!(waiting(), "Importing Book: reading dictionary…");
+    let old = SystemTime::now() - Duration::from_secs(STATUS_FRESH_SECS + 60);
+    File::options()
+        .write(true)
+        .open(data.file("progress.txt"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert!(!waiting().contains("Book"), "left over from an earlier run");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_running_upgrade_shows_its_status_in_the_upgrade_row() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    crate::ui::notify(&data, "Building search index", "40%");
+    let _running = Job::Migrate.acquire(&data).unwrap().unwrap();
+    let spawn = |_: &DataDir, _: Job| {};
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    let row = v["items"].as_array().unwrap().last().unwrap();
+    assert_eq!(row["subtitle"], "Building search index: 40%");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_index_of_the_previous_format_starts_the_upgrade_job() {
+    let data = data_with_good_dict();
+    let mut bytes = std::fs::read(data.index("good")).unwrap();
+    bytes[..8].copy_from_slice(b"BDIDX003");
+    std::fs::write(data.index("good"), &bytes).unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    assert!(titles(&v)[0].starts_with("Upgrading"), "{:?}", titles(&v));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
