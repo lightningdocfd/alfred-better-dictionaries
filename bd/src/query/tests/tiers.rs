@@ -29,6 +29,7 @@ fn each_kind_of_match_earns_its_tier() {
         ("block heart", "heart block", T_TITLE_WORDS),
         ("block bran", "bundle branch block", T_TITLE_WORDS),
         ("sinus node", "sinus", T_HEAD_WORDS),
+        ("node sin", "sinus", T_HEAD_WORDS),
         ("lantren", "lantern", T_TYPO),
         ("heart block therapy", "heart block", T_PHRASE + 2),
         (
@@ -61,19 +62,24 @@ fn partial_matches_are_scored_by_rarity_place_and_exactness() {
     let (_d, ix) = build(&[
         ("alpha", "", "one"),
         ("second", "", "mentions alpha"),
+        ("fourth", "", "mentions alpha"),
         ("third", "", "mentions beta"),
-        ("fourth", "", "mentions betamax"),
-        ("fifth", "", "nothing"),
+        ("fifth", "", "mentions beta"),
+        ("sixth", "", "mentions betamax"),
+        ("other", "", "nothing"),
     ]);
-    // weights: alpha ln(6/3) + 0.1 in two entries, beta ln(6/2) + 0.1 in one; doubled in a
-    // title, 0.4 of it for a mere beginning; out of twice the sum of the weights
+    // weights: alpha ln(8/4) + 0.1, being in three of the seven entries, and beta ln(8/3) + 0.1,
+    // being in two; doubled in a title, 0.4 of it for a mere beginning; the tier is 20 plus 19
+    // times the share of twice the sum of the weights
     assert_eq!(
         ranked(&ix, "alpha beta"),
         [
-            hit("alpha", 27),
+            hit("alpha", 28),
             hit("third", 25),
-            hit("second", 23),
-            hit("fourth", 22)
+            hit("fifth", 25),
+            hit("second", 24),
+            hit("fourth", 24),
+            hit("sixth", 22)
         ]
     );
 }
