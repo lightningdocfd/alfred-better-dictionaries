@@ -1,6 +1,10 @@
-//! The built `bd`, run as Alfred's scripts run it: what it prints, its exit status, and what a
-//! flag changes on disk. The details of each subcommand are covered by the unit tests.
+//! The built `bd`, run as Alfred's scripts run it: that each subcommand reaches its work with the
+//! arguments it was given, what it prints and its exit status. The unit tests cover the work itself.
+//! Not run here: `package` (CI's smoke test does), a successful `setup` (it needs Apple's
+//! dictionaries) and `say-ipa` (it needs the network).
+use flate2::{write::ZlibEncoder, Compression};
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -16,8 +20,6 @@ impl Sandbox {
         std::fs::create_dir_all(root.join("wf")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
         std::fs::copy(PLIST, root.join("wf/info.plist")).unwrap();
-        // a fresh attempt marker keeps a lookup from starting the background setup
-        std::fs::write(root.join("data/setup.tried"), "").unwrap();
         Sandbox(root)
     }
 
@@ -26,21 +28,73 @@ impl Sandbox {
     }
 
     fn bd(&self, args: &[&str]) -> Output {
+        self.bd_for("", args)
+    }
+
+    /// Run `bd` with the `dict_id` a dictionary's own keyword sets.
+    fn bd_for(&self, dict_id: &str, args: &[&str]) -> Output {
+        // a fresh attempt marker keeps a lookup from starting the background setup
+        std::fs::write(self.path("data/setup.tried"), "").unwrap();
         Command::new(env!("CARGO_BIN_EXE_bd"))
             .args(args)
             .env("BD_WORKFLOW_DIR", self.path("wf"))
             .env("alfred_workflow_data", self.path("data"))
             .env("HOME", &self.0)
-            .env_remove("dict_id")
+            .env("dict_id", dict_id)
             .output()
             .unwrap()
     }
 
     fn json(&self, args: &[&str]) -> Value {
-        let out = self.bd(args);
-        assert!(out.status.success(), "{args:?}: {out:?}");
-        serde_json::from_slice(&out.stdout).unwrap()
+        printed(&self.bd(args))
     }
+
+    /// A made-up dictionary with one entry, where macOS keeps the user's own.
+    fn dictionary(&self, name: &str, word: &str) -> PathBuf {
+        let bundle = self.path(&format!("Library/Dictionaries/{name}.dictionary"));
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), name.into());
+        info.insert("CFBundleDisplayName".into(), name.into());
+        plist::Value::Dictionary(info)
+            .to_file_xml(contents.join("Info.plist"))
+            .unwrap();
+        let entry = format!(r#"<d:entry d:title="{word}">of {name}</d:entry>"#);
+        let mut zip = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zip.write_all(entry.as_bytes()).unwrap();
+        let zip = zip.finish().unwrap();
+        // a 0x44-byte header ending in the body's length, then one section
+        let mut body = vec![0; 0x40];
+        for n in [zip.len() + 16, zip.len() + 8, 0, entry.len()] {
+            body.extend((n as i32).to_le_bytes());
+        }
+        body.extend(zip);
+        std::fs::write(contents.join("Body.data"), body).unwrap();
+        bundle
+    }
+
+    /// Data from before 0.10.0: a dictionary `old` holding `word`, as pages not yet indexed.
+    fn old_pages(&self) -> PathBuf {
+        let registry = r#"{"items":[{"title":"Old","arg":"old"}]}"#;
+        std::fs::write(self.path("data/imported.json"), registry).unwrap();
+        let html = self.path("data/old/html");
+        std::fs::create_dir_all(&html).unwrap();
+        let page = r#"<html><body><d:entry d:title="word">x</d:entry></body></html>"#;
+        std::fs::write(html.join("a.html"), page).unwrap();
+        html
+    }
+}
+
+fn printed(out: &Output) -> Value {
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The titles of a script filter's rows.
+fn titles(v: &Value) -> Vec<&str> {
+    let rows = v["items"].as_array().unwrap();
+    rows.iter().map(|r| r["title"].as_str().unwrap()).collect()
 }
 
 impl Drop for Sandbox {
@@ -69,24 +123,18 @@ fn a_failed_action_prints_the_line_for_the_notification_and_fails() {
 #[test]
 fn lookup_and_search_print_a_row_when_nothing_is_imported() {
     let s = Sandbox::new();
-    let row = |v: &Value| v["items"][0]["title"].as_str().unwrap().to_string();
-    assert!(row(&s.json(&["lookup", "word"])).starts_with("Setting up"));
+    assert!(titles(&s.json(&["lookup", "word"]))[0].starts_with("Setting up"));
     assert_eq!(
-        row(&s.json(&["search", "some-book", "word"])),
-        "This dictionary is not imported"
+        titles(&s.json(&["search", "some-book", "word"])),
+        ["This dictionary is not imported"]
     );
 }
 
 #[test]
 fn ui_polls_only_while_something_is_still_running() {
     let s = Sandbox::new();
-    // two books registered as set up, so no setup is due
-    let books = ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"];
-    let items: Vec<Value> = books
-        .iter()
-        .map(|id| serde_json::json!({"title": id, "arg": id}))
-        .collect();
-    let registry = serde_json::json!({ "items": items }).to_string();
+    // a book of the user's own and a finished setup, so none is due
+    let registry = r#"{"items":[{"title":"Book","arg":"a-book"}]}"#;
     std::fs::write(s.path("data/imported.json"), registry).unwrap();
     std::fs::write(s.path("data/setup.done"), "").unwrap();
     let idle = s.json(&["ui", ""]);
@@ -107,20 +155,131 @@ fn prepare_workflow_saves_the_original_unless_told_not_to() {
 }
 
 #[test]
-fn upgrade_migrates_the_data_unless_told_not_to() {
+fn import_adds_a_dictionary_and_its_keyword_and_the_listing_drops_it() {
     let s = Sandbox::new();
-    let dest = s.path("wf");
-    let dest = Path::to_str(&dest).unwrap();
-    let migrated = |out: &Output| {
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8_lossy(&out.stdout).contains("Building the search index")
-    };
-    assert!(!migrated(&s.bd(&["upgrade", REPO, dest, "--no-migrate"])));
-    assert!(migrated(&s.bd(&["upgrade", REPO, dest])));
+    let (one, _two) = (s.dictionary("one", "apple"), s.dictionary("two", "pear"));
+    let listed = |name: &str| titles(&s.json(&["list-unimported"])).contains(&name);
+    assert!(listed("one") && listed("two"));
+    let out = s.bd(&["import", one.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("Imported one: 1 entries"));
+    // listed again if the workflow had not been given its keyword
+    assert!(!listed("one") && listed("two"));
+    assert_ne!(
+        std::fs::read(s.path("wf/info.plist")).unwrap(),
+        std::fs::read(PLIST).unwrap()
+    );
 }
 
-/// Not on a Mac, where the sync folder comes from the user's own Alfred settings whatever `HOME`
-/// is, so this would upgrade their real workflow.
+#[test]
+fn a_search_reaches_the_dictionary_it_names_and_ui_the_one_in_dict_id() {
+    let s = Sandbox::new();
+    for (name, word) in [("one", "apple"), ("two", "apricot")] {
+        let bundle = s.dictionary(name, word);
+        assert!(s.bd(&["import", bundle.to_str().unwrap()]).status.success());
+    }
+    assert_eq!(titles(&s.json(&["search", "one", "ap"])), ["apple"]);
+    assert_eq!(titles(&s.json(&["search", "two", "ap"])), ["apricot"]);
+    assert_eq!(titles(&s.json(&["lookup", "ap"])), ["apple", "apricot"]);
+    let shown = |dict_id| {
+        let out = printed(&s.bd_for(dict_id, &["ui", "ap"])).to_string();
+        (out.contains("\"apple\""), out.contains("\"apricot\""))
+    };
+    assert_eq!(shown(""), (true, true));
+    assert_eq!(shown("two"), (false, true));
+}
+
+#[test]
+fn factory_reset_deletes_the_dictionaries_only_in_alfreds_own_folder() {
+    let s = Sandbox::new();
+    let data = s.path("Workflow Data/mr.pennyworth.betterDicts");
+    assert!(s.bd(&["prepare-workflow"]).status.success());
+    let bundle = s.dictionary("one", "apple");
+    let (bundle, dir) = (bundle.to_str().unwrap(), data.to_str().unwrap());
+    assert!(s.bd(&["import", bundle, dir]).status.success());
+    assert!(data.join("one/index.bin").exists());
+
+    let refused = s.bd(&["factory-reset", s.path("data").to_str().unwrap()]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stdout).starts_with("Factory reset failed: "));
+    assert!(data.join("one/index.bin").exists());
+
+    let out = s.bd(&["factory-reset", dir]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("All imported dictionaries were"));
+    assert!(!data.join("one").exists() && !data.join("imported.json").exists());
+    assert_eq!(
+        std::fs::read(s.path("wf/info.plist")).unwrap(),
+        std::fs::read(PLIST).unwrap()
+    );
+}
+
+#[test]
+fn migrate_builds_the_index_and_keeps_the_old_pages_only_when_told_to() {
+    for (args, kept) in [
+        (&["migrate"][..], false),
+        (&["migrate", "--keep-backup"], true),
+    ] {
+        let s = Sandbox::new();
+        let html = s.old_pages();
+        let out = s.bd(args);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(html.exists(), kept, "{args:?}");
+        assert_eq!(titles(&s.json(&["search", "old", "word"])), ["word"]);
+    }
+}
+
+#[test]
+fn upgrade_migrates_the_data_and_keeps_the_old_pages_as_told() {
+    // the option, whether the index is built, whether the old pages stay
+    for (option, built, kept) in [
+        (None, true, false),
+        (Some("--keep-backup"), true, true),
+        (Some("--no-migrate"), false, true),
+    ] {
+        let s = Sandbox::new();
+        let html = s.old_pages();
+        let dest = s.path("wf");
+        let mut args = vec!["upgrade", REPO, Path::to_str(&dest).unwrap()];
+        args.extend(option);
+        let out = s.bd(&args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(dest.join("bd").exists());
+        assert_eq!(s.path("data/old/index.bin").exists(), built, "{option:?}");
+        assert_eq!(html.exists(), kept, "{option:?}");
+        // kept for a migration that a lookup starts later, too
+        assert_eq!(
+            s.path("data/migrate.keep-backup").exists(),
+            option == Some("--keep-backup")
+        );
+    }
+}
+
+#[test]
+fn upgrade_changes_nothing_while_a_migration_is_running() {
+    let s = Sandbox::new();
+    let migration = std::fs::File::create(s.path("data/migrate.lock")).unwrap();
+    migration.lock().unwrap();
+    let dest = s.path("wf");
+    let out = s.bd(&["upgrade", REPO, Path::to_str(&dest).unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already running"));
+    assert!(!dest.join("bd").exists());
+}
+
+/// Not on a Mac, where it would import Apple's dictionaries.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn setup_says_when_there_is_no_built_in_dictionary() {
+    let s = Sandbox::new();
+    let out = s.bd(&["setup"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No built-in dictionary found"));
+    assert!(s.path("data/setup.failed").exists());
+}
+
+/// Not on a Mac, where a sync folder set in the user's own Alfred is used whatever `HOME` is, so
+/// this could upgrade their real workflow.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn upgrade_finds_the_installed_workflow_among_others() {
