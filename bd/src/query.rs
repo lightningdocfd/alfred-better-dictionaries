@@ -49,7 +49,7 @@ const MAX_QUERY_WORDS: usize = 12;
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
     pub doc: u32,
-    /// Higher is better; comparable across dictionaries.
+    /// Higher is better. Comparable across dictionaries only from `T_TYPO` up.
     pub key: u64,
 }
 
@@ -70,25 +70,39 @@ fn mk_full_key(tier: u64, line: u64, common: bool, size: u64, doc: u32) -> u64 {
 }
 
 /// How well an entry's result line (its first sense or synonyms) matches: 2 holds the whole query
-/// as written, 1 holds every word of it that is not a function word, 0 otherwise.
+/// as written, 1 holds every word of it that is not a function word, 0 otherwise. As in the
+/// definition search, a last word of 3 letters or more may be a prefix.
 fn line_match(line: &str, qt: &[String]) -> u64 {
     match ascii_words(line) {
-        Some(words) => words_match(&words.collect::<Vec<_>>(), qt, str::eq_ignore_ascii_case),
-        None => words_match(&tokens(line), qt, |w, q| w == q),
+        Some(words) => words_match(&words.collect::<Vec<_>>(), qt, |w, q, prefix| {
+            let w = if prefix { w.get(..q.len()) } else { Some(w) };
+            w.is_some_and(|w| w.eq_ignore_ascii_case(q))
+        }),
+        None => words_match(&tokens(line), qt, |w, q, prefix| {
+            w == q || (prefix && w.starts_with(q))
+        }),
     }
 }
 
-fn words_match<W: AsRef<str>>(words: &[W], qt: &[String], same: fn(&str, &str) -> bool) -> u64 {
-    let same = |w: &W, q: &String| same(w.as_ref(), q);
+/// `same` compares a word of the line with a query word, or with the start of it if asked to.
+fn words_match<W: AsRef<str>>(
+    words: &[W],
+    qt: &[String],
+    same: fn(&str, &str, bool) -> bool,
+) -> u64 {
+    let last = qt.len().saturating_sub(1);
+    let same =
+        |w: &W, (j, q): (usize, &String)| same(w.as_ref(), q, j == last && q.chars().count() >= 3);
     if words
         .windows(qt.len())
-        .any(|w| w.iter().zip(qt).all(|(w, q)| same(w, q)))
+        .any(|w| w.iter().zip(qt.iter().enumerate()).all(|(w, q)| same(w, q)))
     {
         return 2;
     }
     let mut content = qt
         .iter()
-        .filter(|q| !STOPWORDS.contains(&q.as_str()))
+        .enumerate()
+        .filter(|(_, q)| !STOPWORDS.contains(&q.as_str()))
         .peekable();
     u64::from(content.peek().is_some() && content.all(|q| words.iter().any(|w| same(w, q))))
 }

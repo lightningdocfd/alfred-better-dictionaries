@@ -69,6 +69,16 @@ fn a_name_comes_after_a_common_word_that_matches_as_well() {
 }
 
 #[test]
+fn a_half_typed_last_word_ranks_like_the_whole_one() {
+    let (_d, ix) = entries(&[
+        ("abscond", "leave secretly", "run away"),
+        ("decamp", "leave in a great hurry; run away", ""),
+    ]);
+    assert_eq!(titles(&ix, "run awa"), titles(&ix, "run away"));
+    assert_eq!(titles(&ix, "run awa"), ["decamp", "abscond"]);
+}
+
+#[test]
 fn a_function_word_in_the_line_is_not_needed() {
     let (_d, ix) = entries(&[
         ("go", "move", "kick the bucket"),
