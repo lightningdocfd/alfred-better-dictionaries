@@ -8,4 +8,4 @@ jobs:
     name: PR
     permissions:
       contents: read
-    uses: lightningdocfd/.github/.github/workflows/pr-checklist.yml@dcfc2610e5f52b08ef22b214fbb6fd7a0885f86f
+    uses: lightningdocfd/.github/.github/workflows/pr-checklist.yml@6a8b1d85c964fc25ffe2ac9b266c4e48b615eba4
