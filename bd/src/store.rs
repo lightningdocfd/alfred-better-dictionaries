@@ -69,9 +69,17 @@ impl DataDir {
         self.cache().join(id)
     }
 
-    /// Lock file serialising writers of one dictionary.
+    /// Lock file serialising writers of one dictionary. A `bd` before 0.10.0 reserved no names,
+    /// so a dictionary it registered as `data` or `migrate` gets `<id>.dict.lock`: `<id>.lock`
+    /// is a global lock, which its writer may already hold and would then wait on for ever.
     pub fn dict_lock(&self, id: &str) -> PathBuf {
-        self.0.join(format!("{id}.lock"))
+        // no id `bd` derives holds a `.`, so this is no other dictionary's lock
+        let kind = if dict::is_reserved(id) {
+            "dict.lock"
+        } else {
+            "lock"
+        };
+        self.0.join(format!("{id}.{kind}"))
     }
 }
 
@@ -275,7 +283,8 @@ impl Job {
         let Ok(pid) = text.trim().parse::<i32>() else {
             return false;
         };
-        if pid <= 0 {
+        // an upgrade writes its own pid to hold an older bd off
+        if pid <= 0 || pid.unsigned_abs() == std::process::id() {
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -306,6 +315,32 @@ impl Job {
             std::thread::sleep(PROBE_GRACE_STEP);
         }
         Ok(None)
+    }
+}
+
+/// This process's pid in a job's lock file, which a `bd` before 0.10.0 reads as the job running
+/// (it knows no flock). Cleared on drop; a crash leaves a dead pid, which every `bd` ignores.
+#[derive(Debug)]
+pub struct OlderBdClaim(PathBuf);
+
+impl OlderBdClaim {
+    /// Write the pid into the lock file `held`, the job's own, whose flock the caller holds.
+    pub fn new(data: &DataDir, job: Job, mut held: &File) -> Result<Self> {
+        let path = job.lock_path(data);
+        held.set_len(0)
+            .and_then(|()| held.write_all(std::process::id().to_string().as_bytes()))
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(OlderBdClaim(path))
+    }
+}
+
+impl Drop for OlderBdClaim {
+    fn drop(&mut self) {
+        let ours = std::process::id().to_string();
+        // in place, never removed: another process may hold a flock on the file
+        if std::fs::read_to_string(&self.0).is_ok_and(|pid| pid == ours) {
+            let _ = std::fs::write(&self.0, "");
+        }
     }
 }
 
@@ -509,6 +544,19 @@ mod tests {
             sibling(Path::new("/a/b/index.bin"), "tmp"),
             PathBuf::from("/a/b/index.bin.tmp")
         );
+    }
+
+    #[test]
+    fn no_dictionary_lock_is_one_of_the_workflows_own() {
+        let data = DataDir::new("/d").unwrap();
+        for id in ["data", "Migrate", "imported", "setup", "cache"] {
+            let lock = data.dict_lock(id);
+            let own = data.file(&format!("{}.lock", id.to_ascii_lowercase()));
+            let name = lock.file_name().unwrap();
+            assert_ne!(name.to_ascii_lowercase(), own.file_name().unwrap(), "{id}");
+            assert!(is_lock_file(name), "{id}");
+        }
+        assert_eq!(data.dict_lock("oxford"), data.file("oxford.lock"));
     }
 
     #[test]
