@@ -237,11 +237,13 @@ fn an_upgrade_prepares_before_touching_anything() {
         crate::store::try_own_data(&data).unwrap().is_none(),
         "a factory reset refuses while the upgrade runs"
     );
+    // acquire retries: a child another test is starting can hold a closed lock until it execs
     assert!(
-        !Job::Migrate.is_running(&data),
+        Job::Migrate.acquire(&data).unwrap().is_some(),
         "the upgrade's own migration can start"
     );
-    drop(writing);
+    // unlock, not drop: unlocking also releases the copy such a child holds
+    writing.unlock().unwrap();
     assert!(crate::store::try_own_data(&data).unwrap().is_some());
     std::fs::remove_dir_all(&root).unwrap();
 }
