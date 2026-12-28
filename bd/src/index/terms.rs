@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 #[derive(Debug)]
 pub struct Terms<'a> {
     pub n: usize,
-    /// Number of documents; postings naming a doc at or past this end decoding.
+    /// Number of documents; a posting naming a doc at or past this is damage.
     docs: usize,
     /// Postings are `doc << 1 | in_title`.
     head: bool,
@@ -114,22 +114,21 @@ impl<'a> Terms<'a> {
     }
 
     /// Posting values (raw, delta-decoded). Head postings are `doc << 1 | in_title`.
+    ///
+    /// Panics on a value naming no document: the index is damaged, and lookup, which catches
+    /// the panic, deletes and rebuilds it rather than showing a list cut short.
     pub fn postings(&self, i: usize) -> Vec<u32> {
         let b = self.post(i);
         let (mut pos, mut v) = (0, 0u64);
         let mut out = Vec::with_capacity(b.len() / 2 + 1);
         while pos < b.len() {
-            let Some(next) = v.checked_add(read_varint(b, &mut pos)) else {
-                break;
-            };
-            v = next;
-            let Ok(raw) = u32::try_from(v) else { break };
-            if (self.head && (raw >> 1) as usize >= self.docs)
-                || (!self.head && raw as usize >= self.docs)
-            {
-                break;
-            }
-            out.push(raw);
+            v = v.saturating_add(read_varint(b, &mut pos));
+            let doc = if self.head { v >> 1 } else { v };
+            assert!(
+                v <= u64::from(u32::MAX) && doc < self.docs as u64,
+                "index: a posting names no document"
+            );
+            out.push(v as u32);
         }
         out
     }

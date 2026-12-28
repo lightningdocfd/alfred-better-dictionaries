@@ -1,15 +1,18 @@
 //! Writing a dictionary's data: the compressed definition pack and its search index.
 //!
-//! `defs.pack` (version 2) is `BDPACK02`, 8 reserved bytes (zero), then gzip members ("blocks"). A
+//! `defs.pack` (version 2) is `BDPACK02`, a generation id (u32, the CRC-32 of the blocks; 0 in
+//! packs written before it was recorded), 4 reserved bytes (zero), then gzip members ("blocks"). A
 //! block holds definitions in import order, each as `length u32 LE | bytes`, and is closed before
 //! it would pass [`format::BLOCK_BYTES`]; a larger definition gets a block of its own. So the pack
 //! alone still holds every definition and its boundaries. A pack written before version 2 is one
 //! gzip member per definition with no header; [`reindex_from_pack`] rewrites it as version 2.
+mod damage;
 mod format;
 mod publish;
 mod reindex;
 mod titles;
 
+pub use damage::{check_damaged, is_damaged};
 #[cfg(test)]
 pub use format::single_definition_pack;
 pub use format::{read_from_pack, MAX_DEFINITION_BYTES};
@@ -22,6 +25,7 @@ use anyhow::{bail, Result};
 use publish::{sync, Publish, PUBLISH};
 use rayon::prelude::*;
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use titles::Namer;
 
 /// Definitions prepared and indexed per parallel batch.
@@ -54,13 +58,34 @@ pub struct Paired {
 
 /// The dictionary's index and pack, if both open and the index matches the pack.
 pub fn open_paired(data: &DataDir, id: &str) -> Option<Paired> {
-    let index = index::Index::open(data.index(id)).ok()?;
-    let pack = File::open(data.pack(id)).ok()?;
-    let paired = match index.pack_len() {
-        None => true,
-        Some(want) => pack.metadata().is_ok_and(|m| m.len() == want),
-    };
-    paired.then_some(Paired { index, pack })
+    open_paired_between(data, id, &|| {})
+}
+
+/// A re-import may publish between the two opens, leaving an index and a pack of different
+/// generations in hand, so a mismatch is tried once more. `between` stands in for that in tests.
+fn open_paired_between(data: &DataDir, id: &str, between: &dyn Fn()) -> Option<Paired> {
+    for _ in 0..2 {
+        let index = index::Index::open(data.index(id)).ok()?;
+        between();
+        let pack = File::open(data.pack(id)).ok()?;
+        if pairs(&index, &pack) {
+            return Some(Paired { index, pack });
+        }
+    }
+    None
+}
+
+/// Whether `index` was built from `pack`: the recorded length, and the generation id if the index
+/// records one.
+fn pairs(index: &index::Index, pack: &File) -> bool {
+    let length = index
+        .pack_len()
+        .is_none_or(|want| pack.metadata().is_ok_and(|m| m.len() == want));
+    length
+        && index.pack_id().is_none_or(|want| {
+            let mut header = [0; format::PACK_HEADER_LEN];
+            pack.read_exact_at(&mut header, 0).is_ok() && format::pack_id(&header) == want
+        })
 }
 
 /// True if the dictionary has a readable index of the current format that matches its pack.
@@ -69,9 +94,12 @@ pub fn index_ok(data: &DataDir, id: &str) -> bool {
 }
 
 /// True if lookup's automatic repair cannot bring the dictionary back, so only a re-import can:
-/// its index does not open and there is no readable pack or legacy HTML folder to rebuild from,
-/// or a migration failed recently.
+/// its pack is known to be damaged, or its index does not open and there is no readable pack or
+/// legacy HTML folder to rebuild from, or a migration failed recently.
 pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
+    if is_damaged(data, id) {
+        return true;
+    }
     if index_ok(data, id) {
         return false;
     }

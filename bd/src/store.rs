@@ -69,9 +69,17 @@ impl DataDir {
         self.cache().join(id)
     }
 
-    /// Lock file serialising writers of one dictionary.
+    /// Lock file serialising writers of one dictionary. A `bd` before 0.10.0 reserved no names,
+    /// so a dictionary it registered as `data` or `migrate` gets `<id>.dict.lock`: `<id>.lock`
+    /// is a global lock, which its writer may already hold and would then wait on for ever.
     pub fn dict_lock(&self, id: &str) -> PathBuf {
-        self.0.join(format!("{id}.lock"))
+        // no id `bd` derives holds a `.`, so this is no other dictionary's lock
+        let kind = if dict::is_reserved(id) {
+            "dict.lock"
+        } else {
+            "lock"
+        };
+        self.0.join(format!("{id}.{kind}"))
     }
 }
 
@@ -214,9 +222,24 @@ pub fn is_lock_file(name: &std::ffi::OsStr) -> bool {
 const PROBE_GRACE_TRIES: u32 = 20;
 const PROBE_GRACE_STEP: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Fail with the underlying error if the data folder cannot hold lock files.
+/// Fail with the underlying error if the data folder cannot hold lock files or new ones.
 pub fn check_writable(data: &DataDir) -> Result<()> {
-    open_lock_file(&Job::Setup.lock_path(data)).map(drop)
+    open_lock_file(&Job::Setup.lock_path(data))?;
+    // an existing lock file opens even in a folder where nothing can be created
+    can_create_in(data.path()).with_context(|| format!("writing to {}", data.path().display()))
+}
+
+/// Ask the system, without writing anything, whether files can be created in `dir`.
+fn can_create_in(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: The path is a valid NUL-terminated string.
+    let status = unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// A background job (`setup`, `migrate`) that holds its lock file for as long as it runs.
@@ -260,7 +283,8 @@ impl Job {
         let Ok(pid) = text.trim().parse::<i32>() else {
             return false;
         };
-        if pid <= 0 {
+        // an upgrade writes its own pid to hold an older bd off
+        if pid <= 0 || pid.unsigned_abs() == std::process::id() {
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -291,6 +315,32 @@ impl Job {
             std::thread::sleep(PROBE_GRACE_STEP);
         }
         Ok(None)
+    }
+}
+
+/// This process's pid in a job's lock file, which a `bd` before 0.10.0 reads as the job running
+/// (it knows no flock). Cleared on drop; a crash leaves a dead pid, which every `bd` ignores.
+#[derive(Debug)]
+pub struct OlderBdClaim(PathBuf);
+
+impl OlderBdClaim {
+    /// Write the pid into the lock file `held`, the job's own, whose flock the caller holds.
+    pub fn new(data: &DataDir, job: Job, mut held: &File) -> Result<Self> {
+        let path = job.lock_path(data);
+        held.set_len(0)
+            .and_then(|()| held.write_all(std::process::id().to_string().as_bytes()))
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(OlderBdClaim(path))
+    }
+}
+
+impl Drop for OlderBdClaim {
+    fn drop(&mut self) {
+        let ours = std::process::id().to_string();
+        // in place, never removed: another process may hold a flock on the file
+        if std::fs::read_to_string(&self.0).is_ok_and(|pid| pid == ours) {
+            let _ = std::fs::write(&self.0, "");
+        }
     }
 }
 
@@ -497,6 +547,19 @@ mod tests {
     }
 
     #[test]
+    fn no_dictionary_lock_is_one_of_the_workflows_own() {
+        let data = DataDir::new("/d").unwrap();
+        for id in ["data", "Migrate", "imported", "setup", "cache"] {
+            let lock = data.dict_lock(id);
+            let own = data.file(&format!("{}.lock", id.to_ascii_lowercase()));
+            let name = lock.file_name().unwrap();
+            assert_ne!(name.to_ascii_lowercase(), own.file_name().unwrap(), "{id}");
+            assert!(is_lock_file(name), "{id}");
+        }
+        assert_eq!(data.dict_lock("oxford"), data.file("oxford.lock"));
+    }
+
+    #[test]
     fn a_held_job_lock_reads_as_running_and_frees_on_drop() {
         let data = tmp("job");
         assert!(!Job::Setup.is_running(&data));
@@ -561,6 +624,22 @@ mod tests {
         assert!(err.is_err());
         assert!(imported_ids(&data).unwrap().is_empty());
         std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_folder_is_unwritable_even_with_its_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bd-store-ro-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        check_writable(&data).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        // root writes to it all the same, so there is nothing to see as root
+        let enforced = std::fs::write(data.file("probe"), "").is_err();
+        let checked = check_writable(&data);
+        mode(0o755);
+        assert!(!enforced || checked.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::{index, item};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
 /// Largest definition accepted when decompressing, a guard against corrupt or hostile packs.
@@ -16,8 +16,10 @@ pub(super) const BLOCK_BYTES: usize = 32 << 10;
 
 /// Start of a version 2 pack.
 pub(super) const PACK_MAGIC: &[u8; 8] = b"BDPACK02";
-/// The magic and 8 reserved bytes, written as zero and ignored when read.
+/// The magic, the generation id (u32) and 4 reserved bytes, written as zero and ignored when read.
 pub(super) const PACK_HEADER_LEN: usize = 16;
+/// Where the generation id sits in the header.
+const PACK_ID_AT: u64 = PACK_MAGIC.len() as u64;
 /// Start of a gzip member, and so of a pack written before version 2.
 pub(super) const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
 /// The length prefix of a definition inside a block.
@@ -44,6 +46,25 @@ pub fn gunzip_member(buf: &[u8]) -> Result<(Vec<u8>, usize)> {
         bail!("a definition is larger than {MAX_DEFINITION_BYTES} bytes");
     }
     Ok((out, buf.len() - dec.into_inner().len()))
+}
+
+/// The generation id a version 2 pack's header records; 0 for none (an older pack).
+pub(super) fn pack_id(header: &[u8]) -> u32 {
+    match header.get(..PACK_HEADER_LEN) {
+        Some(h) if h.starts_with(PACK_MAGIC) => {
+            let mut id = [0; 4];
+            id.copy_from_slice(&h[PACK_MAGIC.len()..PACK_MAGIC.len() + 4]);
+            u32::from_le_bytes(id)
+        }
+        _ => 0,
+    }
+}
+
+/// The generation id of a pack holding these blocks; never 0, which means none is recorded.
+pub(super) fn blocks_id(blocks: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(blocks);
+    crc.sum().max(1)
 }
 
 /// The definitions of an inflated block, each with its position in it. A block with none, or
@@ -107,15 +128,17 @@ struct Block {
 /// Groups definitions into blocks, compresses them, and adds each entry to the index once its
 /// block's place in the pack is known. Entries reach the index in the order they were pushed.
 #[derive(Debug)]
-pub(super) struct PackWriter<W: Write> {
+pub(super) struct PackWriter<W: Write + Seek> {
     out: W,
     /// bytes written to `out`
     offset: u64,
+    /// of the blocks written so far; its value is the pack's generation id
+    crc: flate2::Crc,
     open: Block,
     full: Vec<Block>,
 }
 
-impl<W: Write> PackWriter<W> {
+impl<W: Write + Seek> PackWriter<W> {
     pub(super) fn new(mut out: W) -> Result<Self> {
         let mut header = [0u8; PACK_HEADER_LEN];
         header[..PACK_MAGIC.len()].copy_from_slice(PACK_MAGIC);
@@ -123,6 +146,7 @@ impl<W: Write> PackWriter<W> {
         Ok(PackWriter {
             out,
             offset: PACK_HEADER_LEN as u64,
+            crc: flate2::Crc::new(),
             open: Block::default(),
             full: vec![],
         })
@@ -153,6 +177,7 @@ impl<W: Write> PackWriter<W> {
             .collect::<Result<_>>()?;
         for (block, blob) in blocks.into_iter().zip(compressed) {
             self.out.write_all(&blob)?;
+            self.crc.update(&blob);
             for mut entry in block.entries {
                 entry.rec.off = self.offset;
                 entry.rec.len = blob.len() as u64;
@@ -163,13 +188,20 @@ impl<W: Write> PackWriter<W> {
         Ok(())
     }
 
-    /// Write the last block, record the pack's length in the index, and hand back the output.
+    /// Write the last block and the generation id, record both and the pack's length in the
+    /// index, and hand back the output.
     pub(super) fn finish(mut self, builder: &mut index::Builder) -> Result<W> {
         if !self.open.bytes.is_empty() {
             self.full.push(std::mem::take(&mut self.open));
         }
         self.flush(builder)?;
         builder.set_pack_len(self.offset);
+        // from the contents, so a rebuilt pack is reproducible; 0 means "none recorded"
+        let id = self.crc.sum().max(1); // as `blocks_id` computes it
+        self.out.seek(SeekFrom::Start(PACK_ID_AT))?;
+        self.out.write_all(&id.to_le_bytes())?;
+        self.out.seek(SeekFrom::Start(self.offset))?;
+        builder.set_pack_id(id);
         Ok(self.out)
     }
 }
@@ -178,10 +210,12 @@ impl<W: Write> PackWriter<W> {
 #[cfg(test)]
 pub fn single_definition_pack(definition: &[u8]) -> (Vec<u8>, u64, u64, u64, u64) {
     let mut builder = index::Builder::new();
-    let mut pack = PackWriter::new(vec![]).unwrap_or_else(|e| panic!("{e}"));
+    let out = std::io::Cursor::new(vec![]);
+    let mut pack = PackWriter::new(out).unwrap_or_else(|e| panic!("{e}"));
     pack.push(definition, item::Prepared::default())
         .unwrap_or_else(|e| panic!("{e}"));
-    let blob = pack.finish(&mut builder).unwrap_or_else(|e| panic!("{e}"));
+    let out = pack.finish(&mut builder).unwrap_or_else(|e| panic!("{e}"));
+    let blob = out.into_inner();
     let off = PACK_HEADER_LEN as u64;
     let len = blob.len() as u64 - off;
     (blob, off, len, LEN_BYTES as u64, definition.len() as u64)

@@ -362,3 +362,21 @@ fn an_edited_stylesheet_is_kept_as_a_backup() {
     assert_eq!(read("dict-entry.css.pre-2.0"), "my colours");
     assert_eq!(read("dict-entry.css.pre-2.0-2"), "my new colours");
 }
+
+#[test]
+fn upgrade_changes_nothing_if_a_plist_cannot_be_patched() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    std::fs::write(repo.join(PLIST), LATEST).unwrap();
+    let dest = make_installed(&t.0);
+    // the right workflow, but with no objects to patch
+    plist("<dict><key>bundleid</key><string>mr.pennyworth.betterDicts</string></dict>")
+        .to_file_xml(dest.join(PLIST))
+        .unwrap();
+    std::fs::write(dest.join("info.plist.orig"), V011).unwrap();
+    let script = std::fs::read(dest.join("sayipa.sh")).ok();
+    assert!(upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).is_err());
+    assert_eq!(std::fs::read(dest.join("info.plist.orig")).unwrap(), V011);
+    assert_eq!(std::fs::read(dest.join("sayipa.sh")).ok(), script);
+    assert!(!dest.join("bd").exists());
+}
