@@ -16,6 +16,11 @@ const THESAURUS_SUFFIXES: [&str; 2] = ["OAWT", "OTE"];
 /// take them.
 const RESERVED_IDS: [&str; 6] = ["cache", "data", "db", "imported", "migrate", "setup"];
 
+/// True for a name in [`RESERVED_IDS`], in any case since the volume may ignore it.
+pub fn is_reserved(id: &str) -> bool {
+    RESERVED_IDS.contains(&id.to_ascii_lowercase().as_str())
+}
+
 /// The bundle identifier, if it has a non-empty one.
 fn identifier(info: &plist::Dictionary) -> Option<&str> {
     info.get("CFBundleIdentifier")
@@ -73,7 +78,7 @@ pub fn id_of(info: &plist::Dictionary, path: &Path) -> String {
         return format!("{UNIDENTIFIED_ID}-{stem}-{hash:08x}");
     };
     let id = filename_safe(identifier);
-    if RESERVED_IDS.contains(&id.to_ascii_lowercase().as_str()) {
+    if is_reserved(&id) {
         format!("dict-{id}")
     } else {
         id

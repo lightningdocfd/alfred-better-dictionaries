@@ -40,10 +40,12 @@ pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
 /// runs; a second run while one is active returns at once. A remembered `--keep-backup`
 /// applies even when `backup` says discard.
 pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
-    let Some(_running) = Job::Migrate.acquire(data)? else {
+    let running = Job::Migrate.acquire(data)?;
+    // a bd before 0.10.0 runs its migration without the lock
+    if running.is_none() || Job::Migrate.held_by_older_bd(data, "bd") {
         println!("A migration is already running; it finishes in the background.");
         return Ok(());
-    };
+    }
     let _writing = share_data(data)?;
     remember_backup(data, backup)?;
     let backup = if keep_marker(data).exists() {
@@ -510,6 +512,26 @@ mod tests {
             assert!(!early, "migrated while the data folder was held");
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dictionary_named_like_a_global_lock_migrates_without_deadlock() {
+        // bd 0.9.0 took any bundle identifier as the id
+        for id in ["data", "migrate"] {
+            let dir = std::env::temp_dir().join(format!("bd-mig-id-{}", uuid::Uuid::new_v4()));
+            let data = DataDir::create(&dir).unwrap();
+            let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+            pack_and_index(&data, id, vec![("a".into(), vec![d])]).unwrap();
+            crate::store::register_dict(&data, id, id).unwrap();
+            std::fs::remove_file(data.index(id)).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (worker, wf) = (data.clone(), dir.clone());
+            std::thread::spawn(move || tx.send(run(&worker, &wf, Backup::Keep).is_ok()));
+            let done = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(done, Ok(true), "{id}: migration did not finish");
+            assert!(index_ok(&data, id));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
