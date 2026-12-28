@@ -73,9 +73,12 @@ one typo, so `beleive` finds *believe*; the first letter must be right, except
 that the first two may be swapped, as in `eblieve`), then the words of the
 definition (the whole entry, so an idiom at the end of *go* is found). Among
 entries that hold every word, those whose result line (first sense or synonyms)
-holds the query come first, then shorter entries. Matches in definition text are
+holds the query come first, then common words before names and places, then shorter
+entries. Matches in definition text are
 ranked within each book, and the books then take turns, so a thesaurus full of
-synonym lists cannot push the dictionary's entries out. For multi-word queries, entries whose title is the query or part
+synonym lists cannot push the dictionary's entries out; a thesaurus entry with only
+some of the words waits until everything else is listed. For multi-word queries,
+entries whose title is the query or part
 of it come first. The fallback counts each query term once, prefers exact
 matches to prefixes and gives rare words more weight than common or function words (`run away` returns *run*, `kick the bucket` returns
 *croak* and *expire*). Output is deterministic.

@@ -45,6 +45,30 @@ fn without_them_in_the_line_the_shorter_entry_comes_first() {
 }
 
 #[test]
+fn a_buried_name_comes_after_a_common_word() {
+    let filler = "and much else besides ".repeat(40);
+    let long = format!("{filler} under the weather");
+    let (_d, ix) = entries(&[
+        ("Monet, Claude", "a painter", "under all weather"),
+        ("shelter", "a place giving cover", &long),
+    ]);
+    assert_eq!(titles(&ix, "under weather"), ["shelter", "Monet, Claude"]);
+}
+
+#[test]
+fn a_name_comes_after_a_common_word_that_matches_as_well() {
+    let (_d, ix) = entries(&[
+        ("Parks, Rosa", "refused to give up a seat", ""),
+        (
+            "surrender",
+            "give up, stop resisting an enemy or opponent",
+            "",
+        ),
+    ]);
+    assert_eq!(titles(&ix, "give up"), ["surrender", "Parks, Rosa"]);
+}
+
+#[test]
 fn a_function_word_in_the_line_is_not_needed() {
     let (_d, ix) = entries(&[
         ("go", "move", "kick the bucket"),

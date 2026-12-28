@@ -80,7 +80,7 @@ fn hit(doc: u32, tier: u64, chars: u64) -> Hit {
 }
 
 fn order(mut v: Vec<(usize, Hit)>) -> Vec<(usize, u32)> {
-    order_hits(&mut v);
+    order_hits(&mut v, |i| i == 1);
     v.into_iter().map(|(i, h)| (i, h.doc)).collect()
 }
 
@@ -126,6 +126,24 @@ fn title_matches_still_come_before_every_definition_text_hit() {
         (1, hit(3, 50, 4)),
     ]);
     assert_eq!(got, vec![(1, 2), (1, 3), (0, 1)]);
+}
+
+#[test]
+fn a_partial_thesaurus_match_waits_but_one_with_every_word_takes_its_turn() {
+    // dictionary 1 is the thesaurus; 25 is a partial match, 40 has every word
+    let got = order(vec![
+        (0, hit(1, 40, 4)),
+        (0, hit(2, 25, 4)),
+        (1, hit(3, 25, 4)),
+        (1, hit(4, 25, 4)),
+    ]);
+    assert_eq!(got, vec![(0, 1), (0, 2), (1, 3), (1, 4)]);
+    let buried = Hit {
+        doc: 3,
+        key: hit(3, 40, 4).key & !(3 << 46),
+    };
+    let got = order(vec![(0, hit(1, 40, 4)), (0, hit(2, 40, 4)), (1, buried)]);
+    assert_eq!(got, vec![(0, 1), (1, 3), (0, 2)]);
 }
 
 /// Import `(title, definition)` entries as dictionary `id`, titled `name`.

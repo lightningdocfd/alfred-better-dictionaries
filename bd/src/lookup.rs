@@ -6,6 +6,7 @@ pub use crate::cache::{prune as prune_cache, prune_due};
 pub use rows::ui_action;
 
 use crate::cache::PageCache;
+use crate::dict::is_thesaurus;
 use crate::index::Index;
 use crate::item::Sel;
 use crate::jobs;
@@ -117,20 +118,23 @@ enum Labels {
 /// length (`key >> 32`) first, then dictionary order, then the in-dictionary key. Definition-text
 /// hits below them are scored against their own dictionary's words and entries, so the
 /// dictionaries take turns, each in its own order: otherwise one full of synonym lists pushes
-/// the other's entries out. In a turn, a match of every word goes before a partial one.
-fn order_hits(all: &mut [(usize, Hit)]) {
+/// the other's entries out. A thesaurus entry with only some of the words matched them in
+/// unrelated synonym lists, so it waits until every other hit is listed. In a turn, a match of
+/// every word goes before a partial one.
+fn order_hits(all: &mut [(usize, Hit)], thesaurus: impl Fn(usize) -> bool) {
     all.sort_by_key(|(i, h)| (*i, Reverse(h.key)));
     let (mut dict, mut turn) = (None, 0);
     let mut ranked: Vec<_> = all
         .iter()
         .map(|&(i, h)| {
             if query::tier_of(h.key) >= query::T_TYPO {
-                return ((false, 0, false, Reverse(h.key >> 32), i), (i, h));
+                return ((false, false, 0, false, Reverse(h.key >> 32), i), (i, h));
             }
             turn = if dict == Some(i) { turn + 1 } else { 0 };
             dict = Some(i);
             let partial = query::tier_of(h.key) < query::T_FULL;
-            ((true, turn, partial, Reverse(0), i), (i, h))
+            let weak = thesaurus(i) && partial;
+            ((true, weak, turn, partial, Reverse(0), i), (i, h))
         })
         .collect();
     // stable: hits of one dictionary that tie here stay in key order
@@ -161,7 +165,7 @@ fn search_all(
             }
         }
     }
-    order_hits(&mut all);
+    order_hits(&mut all, |i| is_thesaurus(&opened[i].dict.id));
     all.truncate(LIMIT);
     let sel = Sel::new()?;
     let pages = PageCache::new(data, wf_dir);

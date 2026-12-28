@@ -10,7 +10,7 @@
 //!    50 same as 60, allowing typos (fewer edits first)
 //!    40-48 every query word occurs in the definition text (+2 per query word that is a title word);
 //!          ties: the result line holds the query as written, then all its content words, then
-//!          neither; then the shorter definition
+//!          neither; then common words before names and places; then the shorter definition
 //!    20-39 some of the query words occur (only when nothing better exists)
 //! Tiers below 50 are comparable only within one dictionary (`lookup` takes turns between them).
 //! A query without letters or digits (`€`) finds only the entries titled exactly that.
@@ -57,11 +57,16 @@ pub fn tier_of(key: u64) -> u64 {
     key >> 48
 }
 
-/// Definition-text key: `line_match` (bits 46-47), then shorter definition (bits 32-45, in steps of
-/// 16 bytes), then lower doc id. A title says little about such a match: the shortest titles are
+/// Definition-text key: `line_match` (bits 46-47), then whether the title is a common word rather
+/// than a name (bit 45), then shorter definition (bits 32-44, in steps of 32
+/// bytes), then lower doc id. A title says little about such a match: the shortest titles are
 /// words like "do" and "cut", whose long entries hold almost any words somewhere.
-fn mk_full_key(tier: u64, line: u64, size: u64, doc: u32) -> u64 {
-    (tier << 48) | (line << 46) | (0x3FFF - (size >> 4).min(0x3FFF)) << 32 | (u32::MAX - doc) as u64
+fn mk_full_key(tier: u64, line: u64, common: bool, size: u64, doc: u32) -> u64 {
+    (tier << 48)
+        | (line << 46)
+        | u64::from(common) << 45
+        | (0x1FFF - (size >> 5).min(0x1FFF)) << 32
+        | (u32::MAX - doc) as u64
 }
 
 /// How well an entry's result line (its first sense or synonyms) matches: 2 holds the whole query
@@ -387,7 +392,8 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                     let named = uniq.len().min(4) as u64;
                     let line = line_match(ix.shown(doc).subtitle, &qt);
                     let size = ix.doc(doc).size;
-                    let key = mk_full_key(T_FULL + named * 2, line, size, doc);
+                    let common = !ix.doc(doc).title.starts_with(char::is_uppercase);
+                    let key = mk_full_key(T_FULL + named * 2, line, common, size, doc);
                     put(ix, &mut best, doc, key);
                 }
             }
