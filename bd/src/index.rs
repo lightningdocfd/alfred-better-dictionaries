@@ -1,8 +1,9 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
 //! Layout (version 6; all integers little-endian):
-//!   header  : magic[8] | n_docs u32 | reserved u32 | pack_len u64 | 7 x (offset u64, len u64)
-//!             (`pack_len` is the byte length of the paired `defs.pack`; 0 = unknown)
+//!   header  : magic[8] | n_docs u32 | pack_id u32 | pack_len u64 | 7 x (offset u64, len u64)
+//!             (`pack_len` is the byte length of the paired `defs.pack` and `pack_id` its
+//!             generation id; 0 = unknown)
 //!   section 0: doc offsets   u64 x (n+1)       into section 1
 //!   section 1: doc records   title | forms | page name (varint-prefixed strings), then varints
 //!              off | len (the gzip block in `defs.pack`) | start | size (the definition in the
@@ -19,7 +20,10 @@
 //! term bytes | postings. Terms are sorted (byte order), postings are
 //! varint delta-coded.  Head postings store `doc << 1 | in_title`.
 //!
-//! `Index::open` checks every offset table in full (O(n)) only when the sidecar
+//! After the last section comes a trailer: `BDSUM001` | CRC-32 of everything before it (u32) |
+//! reserved u32. An index written before it was added ends with its last section.
+//!
+//! `Index::open` checks the checksum and every offset table in full (O(n)) only when the sidecar
 //! `index.bin.ok` does not vouch for this exact file; see [`Index::open`].
 mod builder;
 mod codec;
@@ -39,7 +43,10 @@ use std::path::Path;
 /// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
 pub(crate) const MAGIC: &[u8; 8] = b"BDIDX006";
 /// Bumped whenever `Index::open`'s full checks change, so older validation markers stop counting.
-const CHECKS: u32 = 2;
+const CHECKS: u32 = 3;
+/// Start of the checksum trailer.
+const SUM_MAGIC: &[u8; 8] = b"BDSUM001";
+const TRAILER_LEN: usize = 16;
 /// Number of sections.
 const SECTIONS: usize = 7;
 /// Largest doc id a head posting (`doc << 1 | in_title`) can hold.
@@ -83,6 +90,7 @@ pub struct Index {
     mmap: Mmap,
     pub n: usize,
     pack_len: u64,
+    pack_id: u32,
     sec: [(usize, usize); SECTIONS],
     /// Device and inode of the mapped file.
     file_id: (u64, u64),
@@ -108,6 +116,20 @@ fn marker_key(m: &std::fs::Metadata) -> String {
 /// The sidecar that records the last full validation of the index at `path`.
 pub fn marker_path(path: &Path) -> std::path::PathBuf {
     sibling(path, "ok")
+}
+
+/// True if the index ends with its last section (no checksum, an older bd's) or with a trailer
+/// whose checksum is that of everything before it.
+fn checksum_ok(index: &[u8], end: usize) -> bool {
+    let trailer = &index[end..];
+    if trailer.is_empty() {
+        return true;
+    }
+    let mut crc = flate2::Crc::new();
+    crc.update(&index[..end]);
+    trailer.len() == TRAILER_LEN
+        && trailer.starts_with(SUM_MAGIC)
+        && trailer[8..12] == crc.sum().to_le_bytes()
 }
 
 /// True if the strictly rising offset table `offs` (n + 1 entries) starts at 0, steps by at least
@@ -150,10 +172,12 @@ impl Index {
             *s = (off, len);
         }
         let pack_len = u64_at(&mmap, 2);
+        let pack_id = u32_at(&mmap, 3);
         let ix = Index {
             mmap,
             n,
             pack_len,
+            pack_id,
             sec,
             file_id,
         };
@@ -176,6 +200,10 @@ impl Index {
         let marker = marker_path(path);
         if std::fs::read(&marker).is_ok_and(|k| k == key.as_bytes()) {
             return Ok(ix);
+        }
+        let end = ix.sec.iter().map(|(o, l)| o + l).max();
+        if !checksum_ok(&ix.mmap, end.unwrap_or(HEADER_LEN)) {
+            bail!("{} is damaged: its checksum does not match", path.display());
         }
         // offsets start at 0 and rise strictly: every record holds at least its fields
         if !offsets_ok(ix.section(0), n, MIN_RECORD_LEN, ix.section(1).len()) {
@@ -204,6 +232,11 @@ impl Index {
     /// Byte length of the paired `defs.pack` recorded at build time (`None` if unknown).
     pub fn pack_len(&self) -> Option<u64> {
         (self.pack_len != 0).then_some(self.pack_len)
+    }
+
+    /// Generation id of the paired `defs.pack` (`None` if not recorded).
+    pub fn pack_id(&self) -> Option<u32> {
+        (self.pack_id != 0).then_some(self.pack_id)
     }
 
     fn section(&self, i: usize) -> &[u8] {

@@ -9,7 +9,7 @@ use crate::cache::PageCache;
 use crate::index::Index;
 use crate::item::Sel;
 use crate::jobs;
-use crate::pack::{open_paired, Paired};
+use crate::pack::{check_damaged, is_damaged, open_paired, Paired};
 use crate::query::{self, Hit};
 use crate::scope::{parse_scope, search_order};
 use crate::store::{
@@ -19,7 +19,10 @@ use crate::store::{
 use anyhow::{bail, Result};
 use rayon::prelude::*;
 use repair::{attach_repair_notice, first_run, start_repair, upgrade_status, Cause};
-use rows::{guarded, item_json, message, missing_row, render_row, unwritable};
+use rows::{
+    damaged_row, guarded, item_json, message, missing_row, render_row, unwritable, DAMAGED_PACK,
+    UNREADABLE,
+};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::path::Path;
@@ -82,6 +85,9 @@ fn search_dict_with(
         return Ok(result);
     }
     if opened.is_empty() {
+        if is_damaged(data, id) {
+            return Ok(message("This dictionary's data is damaged", DAMAGED_PACK));
+        }
         return Ok(message(
             "This dictionary's files are missing",
             "Re-import it with .dict-import",
@@ -151,7 +157,27 @@ fn search_all(
         })
     };
     // rows wait mostly on the file system, so they are built side by side (in order of `all`)
-    let items = map_rows(&all, render, row_pool(all.len()).as_ref());
+    let mut items = map_rows(&all, render, row_pool(all.len()).as_ref());
+    // a definition that cannot be read means either the pack is damaged, which only a re-import
+    // fixes, or the index points to the wrong place, which a rebuild does
+    for (i, o) in opened.iter().enumerate() {
+        let failed: Vec<usize> = (0..items.len())
+            // a definition's own line may read the same, but only a failed row is invalid
+            .filter(|&k| all[k].0 == i && items[k]["valid"] == false)
+            .filter(|&k| items[k]["subtitle"] == UNREADABLE)
+            .collect();
+        if failed.is_empty() {
+            continue;
+        }
+        if is_damaged(data, &o.dict.id) || check_damaged(data, &o.dict.id, &o.pack) {
+            for k in failed {
+                items[k]["subtitle"] = json!(format!("Definition unavailable. {DAMAGED_PACK}"));
+            }
+        } else {
+            discard_index(data, &o.dict.id, &o.index);
+            damaged = true;
+        }
+    }
     Ok((json!({ "items": items }), damaged))
 }
 
@@ -213,10 +239,20 @@ fn lookup_with(
     let (scope, word) = parse_scope(query);
     let chosen = search_order(&dicts, scope);
     let (mut result, damaged) = if word.is_empty() {
-        let m = message(
+        let mut m = message(
             "Look up a word",
             "Type a word, or d: word (dictionary only) / t: word (thesaurus only)",
         );
+        // said before anything is typed, as no upgrade notice will
+        if let Some(items) = m["items"].as_array_mut() {
+            items.extend(
+                dicts
+                    .iter()
+                    .filter(|d| !indexes.iter().any(|o| o.dict == **d))
+                    .filter(|d| is_damaged(data, &d.id))
+                    .map(damaged_row),
+            );
+        }
         (m, false)
     } else if chosen.is_empty() {
         let m = message(
@@ -228,7 +264,13 @@ fn lookup_with(
         let missing: Vec<Value> = chosen
             .iter()
             .filter(|d| !indexes.iter().any(|o| o.dict == **d) && !broken.contains(d))
-            .map(missing_row)
+            .map(|d| {
+                if is_damaged(data, &d.id) {
+                    damaged_row(d)
+                } else {
+                    missing_row(d)
+                }
+            })
             .collect();
         let picked: Vec<Opened> = chosen
             .iter()
@@ -255,7 +297,8 @@ fn lookup_with(
     Ok(result)
 }
 
-/// The dictionaries whose index opens, and those that don't but still have data to rebuild from.
+/// The dictionaries whose index opens, and those that don't but still have data to rebuild from
+/// (not a pack known to be damaged).
 fn open_indexes(data: &DataDir, dicts: &[DictRef]) -> (Vec<Opened>, Vec<DictRef>) {
     let mut opened = vec![];
     let mut broken = vec![];
@@ -266,6 +309,8 @@ fn open_indexes(data: &DataDir, dicts: &[DictRef]) -> (Vec<Opened>, Vec<DictRef>
                 index,
                 pack,
             }),
+            // rebuilding from a damaged pack fails every time
+            None if is_damaged(data, &d.id) => {}
             None if data.pack(&d.id).exists() || data.legacy_html(&d.id).is_dir() => {
                 broken.push(d.clone());
             }

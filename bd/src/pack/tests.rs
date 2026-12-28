@@ -331,3 +331,75 @@ fn a_batch_ends_at_a_count_or_a_size() {
     assert!(batch_full(CHUNK, 0));
     assert!(batch_full(1, CHUNK_BYTES));
 }
+
+/// The same entries in another order: a different pack of exactly the same length.
+fn reordered() -> [Vec<(String, Vec<String>)>; 2] {
+    let a = vec![
+        ("a".to_string(), vec![defn("a", 3)]),
+        ("b".to_string(), vec![defn("b", 5)]),
+    ];
+    let b = a.iter().rev().cloned().collect();
+    [a, b]
+}
+
+#[test]
+fn an_index_is_not_paired_with_another_pack_of_the_same_length() {
+    let data = tmp_data("samelength");
+    let [a, b] = reordered();
+    pack_and_index(&data, "dict", a).unwrap();
+    let old_index = std::fs::read(data.index("dict")).unwrap();
+    let len = std::fs::metadata(data.pack("dict")).unwrap().len();
+    pack_and_index(&data, "dict", b).unwrap();
+    assert_eq!(std::fs::metadata(data.pack("dict")).unwrap().len(), len);
+    std::fs::write(data.index("dict"), old_index).unwrap();
+    assert!(!index_ok(&data, "dict"));
+    // the rebuild reads the generation from the pack
+    reindex_from_pack(&data, "dict").unwrap();
+    assert!(index_ok(&data, "dict"));
+    assert_pack_matches_index(&data, "dict");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_reimport_between_the_two_opens_is_opened_again() {
+    let data = tmp_data("between");
+    let [a, b] = reordered();
+    pack_and_index(&data, "dict", a).unwrap();
+    let published = std::cell::Cell::new(false);
+    let p = open_paired_between(&data, "dict", &|| {
+        if !published.replace(true) {
+            pack_and_index(&data, "dict", b.clone()).unwrap();
+        }
+    })
+    .unwrap();
+    let d = p.index.doc(0);
+    let html = read_from_pack(&p.pack, d.off, d.len, d.start, d.size).unwrap();
+    assert_eq!(d.title, "b", "the new index");
+    assert_eq!(html, b[0].1[0].as_bytes());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+/// Whether rebuilding the index of this pack marks it damaged.
+fn marked_after_reindex(data: &DataDir, pack: &[u8]) -> bool {
+    std::fs::write(data.pack("dict"), pack).unwrap();
+    let _ = std::fs::remove_file(data.index("dict"));
+    assert!(reindex_from_pack(data, "dict").is_err());
+    is_damaged(data, "dict")
+}
+
+#[test]
+fn a_pack_cut_short_is_damaged_and_a_newer_one_is_not() {
+    let data = tmp_data("cutshort");
+    let big = |w: &str| (w.to_string(), vec![defn(w, format::BLOCK_BYTES)]);
+    pack_and_index(&data, "dict", vec![big("a"), big("b")]).unwrap();
+    let pack = std::fs::read(data.pack("dict")).unwrap();
+    let header = format::PACK_HEADER_LEN;
+    let (_, first) = format::gunzip_member(&pack[header..]).unwrap();
+    assert!(header + first < pack.len(), "two blocks");
+    assert!(marked_after_reindex(&data, &pack[..header + first]));
+    assert!(marked_after_reindex(&data, &pack[..header - 6]));
+    let mut newer = pack;
+    newer[7] = b'3';
+    assert!(!marked_after_reindex(&data, &newer));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}

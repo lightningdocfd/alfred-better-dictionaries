@@ -1,15 +1,17 @@
 //! Rebuilding a dictionary's index from its existing pack.
 use super::format::{
-    gunzip_member, split_block, GZIP_MAGIC, MAX_DEFINITION_BYTES, PACK_HEADER_LEN, PACK_MAGIC,
+    blocks_id, gunzip_member, pack_id, split_block, GZIP_MAGIC, MAX_DEFINITION_BYTES,
+    PACK_HEADER_LEN, PACK_MAGIC,
 };
 use super::publish::{sync, Publish, PUBLISH};
 use super::titles::{title_of, Namer};
-use super::{batch_full, lock_dict, open_paired, Doc};
+use super::{batch_full, damage, is_damaged, lock_dict, open_paired, Doc};
 use crate::store::DataDir;
 use crate::text::content_hash;
 use crate::{index, item, ui};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
+use std::io::Read;
 
 /// Where a definition sits in a version 2 pack.
 #[derive(Debug, Clone, Copy)]
@@ -35,15 +37,24 @@ struct Stored {
 /// definition, in import order). A pack from before version 2 is rewritten in blocks and
 /// published with its index, the old index first removed, so a crash leaves a pack to rebuild
 /// from. Does nothing when, once the dictionary's lock is held, the index already pairs with the
-/// pack (an import just wrote it).
+/// pack (an import just wrote it). A damaged pack is remembered and refused from then on.
 pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     let _lock = lock_dict(data, id)?;
     if let Some(p) = open_paired(data, id) {
         return Ok(p.index.n);
     }
     let pack_path = data.pack(id);
-    let buf =
-        std::fs::read(&pack_path).with_context(|| format!("reading {}", pack_path.display()))?;
+    if is_damaged(data, id) {
+        bail!(
+            "{} is damaged; re-import the dictionary with .dict-import",
+            pack_path.display()
+        );
+    }
+    let mut file = std::fs::File::open(&pack_path)
+        .with_context(|| format!("reading {}", pack_path.display()))?;
+    let mut buf = vec![];
+    file.read_to_end(&mut buf)
+        .with_context(|| format!("reading {}", pack_path.display()))?;
     let publish = Publish::new(data, id);
     let _cleanup = publish.cleanup();
     let old = buf.starts_with(GZIP_MAGIC);
@@ -52,8 +63,12 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
     } else if buf.len() >= PACK_HEADER_LEN && buf.starts_with(PACK_MAGIC) {
         PACK_HEADER_LEN
     } else {
+        // a later version's pack is not damage: a newer bd reads it
+        if buf.len() < PACK_HEADER_LEN || !buf.starts_with(&PACK_MAGIC[..PACK_MAGIC.len() - 1]) {
+            damage::mark(data, id, &file);
+        }
         bail!(
-            "{} is damaged or from a newer version; re-import the dictionary",
+            "{} is damaged or from a newer version; re-import the dictionary with .dict-import",
             pack_path.display()
         );
     };
@@ -71,7 +86,13 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
         let mut chunk: Vec<Stored> = vec![];
         let mut bytes = 0;
         while pos < buf.len() && !batch_full(chunk.len(), bytes) {
-            let damaged = || format!("corrupt member at byte {pos} of {}", pack_path.display());
+            let damaged = || {
+                damage::mark(data, id, &file);
+                format!(
+                    "corrupt member at byte {pos} of {}; re-import the dictionary with .dict-import",
+                    pack_path.display()
+                )
+            };
             let (member, consumed) = gunzip_member(&buf[pos..]).with_context(damaged)?;
             let definitions = if old {
                 if member.len() as u64 > MAX_DEFINITION_BYTES {
@@ -140,12 +161,22 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
             let n = builder.len();
             // an empty pack is damage: its index would look healthy and find nothing, ever
             if n == 0 {
+                damage::mark(data, id, &file);
                 bail!(
-                    "{} holds no definitions; re-import the dictionary",
+                    "{} holds no definitions; re-import the dictionary with .dict-import",
+                    pack_path.display()
+                );
+            }
+            // a pack cut short between two blocks reads cleanly, so only its id can tell
+            if pack_id(&buf) != 0 && pack_id(&buf) != blocks_id(&buf[PACK_HEADER_LEN..]) {
+                damage::mark(data, id, &file);
+                bail!(
+                    "{} is damaged; re-import the dictionary with .dict-import",
                     pack_path.display()
                 );
             }
             builder.set_pack_len(u64::try_from(buf.len())?);
+            builder.set_pack_id(pack_id(&buf));
             builder.finish(&publish.index)?;
             n
         }

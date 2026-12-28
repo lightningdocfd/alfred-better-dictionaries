@@ -396,13 +396,18 @@ fn one_term_section(post: &[u8]) -> Vec<u8> {
     s
 }
 
+/// Whether decoding the first posting list panics, as lookup's damage handling expects.
+fn damaged(t: &Terms<'_>) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.postings(0))).is_err()
+}
+
 #[test]
 fn postings_never_wrap_or_name_missing_docs() {
     let mut big = Vec::new();
     write_varint(&mut big, (1u64 << 32) + 100);
     let sec = one_term_section(&big);
     let t = Terms::parse(&sec, 50, false).unwrap();
-    assert!(t.postings(0).is_empty());
+    assert!(damaged(&t));
     // two huge deltas overflow u64 when summed
     let mut two = Vec::new();
     write_varint(&mut two, 3);
@@ -410,14 +415,18 @@ fn postings_never_wrap_or_name_missing_docs() {
     write_varint(&mut two, u64::MAX);
     let sec = one_term_section(&two);
     let t = Terms::parse(&sec, 50, false).unwrap();
-    assert_eq!(t.postings(0), vec![3]);
+    assert!(damaged(&t));
     // head postings are doc << 1 | in_title
     let mut head = Vec::new();
     write_varint(&mut head, 2 * 49 + 1);
-    write_varint(&mut head, 2);
     let sec = one_term_section(&head);
     let t = Terms::parse(&sec, 50, true).unwrap();
     assert_eq!(t.postings(0), vec![99]);
+    // the next one names a document past the last: not a shorter list
+    write_varint(&mut head, 2);
+    let sec = one_term_section(&head);
+    let t = Terms::parse(&sec, 50, true).unwrap();
+    assert!(damaged(&t));
 }
 
 #[test]
@@ -429,6 +438,8 @@ fn pack_len_round_trips_and_zero_means_unknown() {
     assert_eq!(Index::open(&path).unwrap().pack_len(), Some(1234));
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[16..24].copy_from_slice(&0u64.to_le_bytes());
+    // without the checksum trailer, which the change would no longer match
+    bytes.truncate(bytes.len() - TRAILER_LEN);
     std::fs::write(&path, &bytes).unwrap();
     assert_eq!(Index::open(&path).unwrap().pack_len(), None);
     let big = u64::from(u32::MAX) + 1;
@@ -473,4 +484,32 @@ fn time_open_100k_terms() {
     }
     eprintln!("open: {:?} per call", t.elapsed() / 100);
     remove_with_marker(&path);
+}
+
+#[test]
+fn a_changed_byte_in_a_record_or_posting_is_refused() {
+    let good = {
+        let path = tmp("flip-src");
+        build(50, &path);
+        let b = std::fs::read(&path).unwrap();
+        remove_with_marker(&path);
+        b
+    };
+    // a title's letter, a full-text posting, a precomputed line
+    let title = good.windows(5).position(|w| w == b"word7").unwrap();
+    let (full, full_len) = sec(&good, 4);
+    let (shown, _) = sec(&good, 6);
+    for at in [title, full + full_len - 1, shown + 3] {
+        let r = open_patched("flip", |b| b[at] ^= 1);
+        assert!(r.is_err(), "byte {at}");
+    }
+}
+
+#[test]
+fn an_index_without_a_checksum_still_opens() {
+    let r = open_patched("nosum", |b| {
+        let (off, len) = sec(b, SECTIONS - 1);
+        b.truncate(off + len);
+    });
+    assert!(r.is_ok(), "written by an earlier bd");
 }

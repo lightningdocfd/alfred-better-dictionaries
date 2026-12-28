@@ -9,6 +9,12 @@ use crate::text::{content_hash, unescape_entities};
 use serde_json::{json, Value};
 use std::fs::File;
 
+/// The subtitle of a row whose definition could not be read from the pack.
+pub(super) const UNREADABLE: &str = "Definition unavailable (try again)";
+
+/// What to do about a damaged pack.
+pub(super) const DAMAGED_PACK: &str = "Its data is damaged: re-import it with .dict-import";
+
 /// A result row for an entry whose definition cannot be offered, saying why.
 fn unavailable(d: &DocView<'_>, why: &str) -> Value {
     json!({"title": unescape_entities(d.title), "subtitle": why, "valid": false})
@@ -24,7 +30,7 @@ pub(super) fn item_json(
     label: Option<&str>,
 ) -> Value {
     let Ok(html) = read_definition(pack, d) else {
-        return unavailable(d, "Definition unavailable (try again)");
+        return unavailable(d, UNREADABLE);
     };
     // without its page Alfred has nothing current to preview or open
     let path = match pack_rev(pack).and_then(|rev| pages.materialize(id, &rev, d, &html)) {
@@ -152,5 +158,16 @@ pub(super) fn missing_row(d: &DictRef) -> Value {
         "Re-import it with .dict-import"
     };
     let title = format!("{}: files are missing", d.title);
+    json!({"title": title, "subtitle": how, "valid": false})
+}
+
+/// The row for a dictionary whose pack is damaged and whose index does not open.
+pub(super) fn damaged_row(d: &DictRef) -> Value {
+    let title = format!("{}: its data is damaged", d.title);
+    let how = if dict::is_builtin(&d.id) {
+        "It is set up again when macOS has it; .dict-import also re-imports it"
+    } else {
+        "Re-import it with .dict-import"
+    };
     json!({"title": title, "subtitle": how, "valid": false})
 }

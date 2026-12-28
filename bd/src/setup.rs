@@ -74,9 +74,10 @@ fn builtin_kinds<'a>(ids: impl IntoIterator<Item = &'a str>) -> (bool, bool) {
         })
 }
 
-/// True for a built-in book with nothing to search or rebuild from.
+/// True for a built-in book with nothing to search or rebuild from, or a damaged pack.
 fn gone(data: &DataDir, id: &str) -> bool {
-    dict::is_builtin(id) && !data.pack(id).exists() && !data.legacy_html(id).is_dir()
+    let empty = !data.pack(id).exists() && !data.legacy_html(id).is_dir();
+    dict::is_builtin(id) && (empty || crate::pack::is_damaged(data, id))
 }
 
 /// A setup marker is complete unless nothing is imported, it predates importing the second
@@ -171,6 +172,10 @@ mod tests {
             std::fs::write(data.pack(id), "").unwrap();
         }
         assert!(done(&data, ids));
+        // a damaged pack is set up again like a missing one
+        std::fs::write(data.pack(ids[0]), "BDPACK02 junk after the header").unwrap();
+        crate::pack::reindex_from_pack(&data, ids[0]).unwrap_err();
+        assert!(!done(&data, ids));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

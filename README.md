@@ -218,6 +218,10 @@ that depends on retired workflow files.
    `dict-entry.css` when present. Lookup refreshes a cached page when its
    definition or stylesheet changes.
 
+ - A damaged search index is rebuilt from its pack. A damaged pack cannot be:
+   lookup says so, `.dict-import` offers the dictionary for re-import, and the
+   built-in dictionary and thesaurus are imported again automatically.
+
 ### Building and upgrading without re-importing
 You need only Rust (`rustup`, version pinned in `bd/rust-toolchain.toml`) and the Xcode Command Line Tools (on an Intel Mac,
 also `rustup target add aarch64-apple-darwin`). `./build.sh`

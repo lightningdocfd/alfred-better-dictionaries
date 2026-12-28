@@ -1,7 +1,7 @@
 //! Collects a dictionary's entries and writes them as `index.bin`; the layout is documented in
 //! the parent module.
 use super::codec::{write_str, write_varint};
-use super::{HEADER_LEN, MAGIC, MAX_DOCS, SECTIONS};
+use super::{HEADER_LEN, MAGIC, MAX_DOCS, SECTIONS, SUM_MAGIC};
 use crate::item::Prepared;
 use crate::store::{write_atomic_with, Durability};
 use crate::text::{indexable, tokens};
@@ -20,6 +20,7 @@ pub struct Builder {
     head: HashMap<String, Vec<u32>>,
     full: HashMap<String, Vec<u32>>,
     pack_len: u64,
+    pack_id: u32,
     overflow: bool,
 }
 
@@ -31,6 +32,11 @@ impl Builder {
     /// Record the byte length of the pack file this index pairs with.
     pub fn set_pack_len(&mut self, len: u64) {
         self.pack_len = len;
+    }
+
+    /// Record the generation id of the pack file this index pairs with.
+    pub fn set_pack_id(&mut self, id: u32) {
+        self.pack_id = id;
     }
 
     /// Number of documents added so far.
@@ -170,7 +176,7 @@ impl Builder {
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(MAGIC);
         header.extend(n32.to_le_bytes());
-        header.extend(0u32.to_le_bytes());
+        header.extend(self.pack_id.to_le_bytes());
         header.extend(self.pack_len.to_le_bytes());
         let mut off = HEADER_LEN as u64;
         for s in sections {
@@ -178,11 +184,18 @@ impl Builder {
             header.extend((s.len() as u64).to_le_bytes());
             off += s.len() as u64;
         }
+        let mut crc = flate2::Crc::new();
+        for s in std::iter::once(header.as_slice()).chain(sections) {
+            crc.update(s);
+        }
         write_atomic_with(path, Durability::Sync, |f| {
             f.write_all(&header)?;
             for s in sections {
                 f.write_all(s)?;
             }
+            f.write_all(SUM_MAGIC)?;
+            f.write_all(&crc.sum().to_le_bytes())?;
+            f.write_all(&0u32.to_le_bytes())?;
             Ok(())
         })
     }
