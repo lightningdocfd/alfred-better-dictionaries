@@ -299,3 +299,22 @@ fn upgrade_finds_the_installed_workflow_among_others() {
     assert!(workflows.join("ours/bd").exists());
     assert!(!workflows.join("other/bd").exists());
 }
+
+#[test]
+fn a_keyword_search_has_old_pages_pruned_by_another_process() {
+    let s = Sandbox::new();
+    let page = s.path("data/cache/x/rev/a.html");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&page).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+    file.set_modified(old).unwrap();
+    s.json(&["search", "x", ""]);
+    // the pruning process outlives the search
+    for _ in 0..500 {
+        if !page.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!page.exists());
+}

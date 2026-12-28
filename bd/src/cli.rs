@@ -2,7 +2,7 @@
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
 use crate::store::{imported_ids, share_data, storage_id, DataDir, Job, OlderBdClaim};
-use crate::{dict, env, graph, lookup, pkg, reset, say, setup, ui};
+use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,9 @@ enum Command {
         query: String,
     },
     FactoryReset {
+        data: Option<PathBuf>,
+    },
+    Prune {
         data: Option<PathBuf>,
     },
     Package {
@@ -174,6 +177,7 @@ fn parse(args: Vec<String>) -> Result<Command> {
             query: args.next().unwrap_or_default(),
         },
         "factory-reset" => Command::FactoryReset { data: args.data() },
+        "prune" => Command::Prune { data: args.data() },
         "package" => {
             let usage = "bd package <repo> <out_dir>";
             Command::Package {
@@ -291,6 +295,10 @@ fn execute(command: Command) -> Result<()> {
             });
             announced(&data, "Factory reset", r)
         }
+        Command::Prune { data } => {
+            lookup::prune_cache(&data_dir(data, &wf_dir)?);
+            Ok(())
+        }
         Command::Package { repo, out } => pkg::package(Path::new(&repo), Path::new(&out)),
         Command::Upgrade {
             repo,
@@ -337,7 +345,7 @@ fn execute(command: Command) -> Result<()> {
     }
 }
 
-/// Print search output for the caller and then prune old rendered pages.
+/// Print search output for the caller and leave pruning old rendered pages to another process.
 fn show_and_prune(
     data: Result<DataDir>,
     ui_query: Option<&str>,
@@ -360,8 +368,8 @@ fn show_and_prune(
     } else {
         println!("{result}");
     }
-    if let Some(data) = opened {
-        lookup::prune_cache(&data);
+    if let Some(data) = opened.filter(lookup::prune_due) {
+        jobs::spawn_prune(&data);
     }
 }
 

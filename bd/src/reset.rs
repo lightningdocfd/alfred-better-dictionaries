@@ -2,7 +2,7 @@
 use crate::store::{
     copy_atomic, is_lock_file, try_own_data, write_atomic_with, DataDir, Durability, Job,
 };
-use crate::{env, graph};
+use crate::{cache, env, graph};
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
 use std::io::Write;
@@ -108,6 +108,8 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
     let _setup = Job::Setup.acquire(data)?.ok_or_else(busy)?;
     let _migrate = Job::Migrate.acquire(data)?.ok_or_else(busy)?;
     let _alone = try_own_data(data)?.ok_or_else(busy)?;
+    // lookups do not hold the data lock: wait for their page writes and pruning
+    let _cache = cache::lock_for_removal(data)?;
     {
         let _wf = graph::lock_workflow(wf_dir)?;
         let plist = wf_dir.join("info.plist");
@@ -305,6 +307,22 @@ mod tests {
             std::fs::read_to_string(wf.join("info.plist.bkp")).unwrap(),
             CHANGED
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_clears_nothing_while_the_cache_is_being_written_or_pruned() {
+        let (root, wf, data) = workflow_with_data("cache-lock");
+        let writing = crate::store::lock_shared(&data.file("cache.lock")).unwrap();
+        std::thread::scope(|s| {
+            let reset = s.spawn(|| run(&data, &wf));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let kept = data.file("imported.json").exists();
+            drop(writing);
+            reset.join().unwrap().unwrap();
+            assert!(kept, "cleared while the cache was held");
+        });
+        assert!(!data.file("imported.json").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

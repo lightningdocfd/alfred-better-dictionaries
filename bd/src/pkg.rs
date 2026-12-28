@@ -14,7 +14,7 @@ use crate::store::{copy_atomic, sibling};
 use anyhow::{bail, Context, Result};
 use files::{keep_copy, remove_entry, replace_dir};
 use installed::find_installed;
-use patch::patch_plist;
+use patch::patched_plist;
 use plist::Value;
 use std::path::Path;
 
@@ -124,6 +124,16 @@ pub fn upgrade<T>(
     println!("Upgrading {} -> {ver}", dest.display());
     // Serialize file installation and graph edits for this workflow.
     let wf_lock = graph::lock_workflow(&dest)?;
+    // Patch both plists in memory first, so one that cannot be patched changes nothing.
+    let mut plists = vec![];
+    for name in ["info.plist.orig", PLIST] {
+        let p = dest.join(name);
+        if p.exists() {
+            let patched = patched_plist(&p, &new)
+                .with_context(|| format!("patching {name}; nothing was changed"))?;
+            plists.push((name, p, patched));
+        }
+    }
     for f in FILES.iter().filter(|f| **f != PLIST) {
         let from = repo.join(f);
         let to = dest.join(f);
@@ -141,16 +151,16 @@ pub fn upgrade<T>(
     }
     copy_atomic(&std::env::current_exe()?, &dest.join("bd"))?;
     println!("  installed bd and workflow files");
-    for name in ["info.plist.orig", PLIST] {
-        let p = dest.join(name);
-        if p.exists() {
+    for (name, p, patched) in plists {
+        let save = || -> Result<()> {
             let bak = sibling(&p, &format!("pre-{ver}"));
             if !bak.exists() {
                 copy_atomic(&p, &bak)?;
             }
-            patch_plist(&p, &new)?;
-            println!("  patched {name} (backup: {name}.pre-{ver})");
-        }
+            patched.as_ref().map_or(Ok(()), graph::Graph::save)
+        };
+        save().with_context(|| format!("saving {name}; run the upgrade again to finish it"))?;
+        println!("  patched {name} (backup: {name}.pre-{ver})");
     }
     drop(wf_lock);
     migrate(&dest, prepared)?;
