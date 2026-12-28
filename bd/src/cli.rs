@@ -406,7 +406,7 @@ fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<Upgrading> {
     };
     // a bd before 0.10.0 marks its migration with its pid in the lock file instead of a flock
     if Job::Migrate.held_by_older_bd(data, "bd") {
-        bail!("the previous version is still upgrading the dictionaries; try again when it has finished");
+        bail!("the dictionaries are still being upgraded (by another upgrade or the previous version); try again when it has finished");
     }
     // replaces any pid such a bd left when it crashed. One that starts a migration would ignore
     // the choice to keep a backup, and reads this pid as one already running
