@@ -214,9 +214,24 @@ pub fn is_lock_file(name: &std::ffi::OsStr) -> bool {
 const PROBE_GRACE_TRIES: u32 = 20;
 const PROBE_GRACE_STEP: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Fail with the underlying error if the data folder cannot hold lock files.
+/// Fail with the underlying error if the data folder cannot hold lock files or new ones.
 pub fn check_writable(data: &DataDir) -> Result<()> {
-    open_lock_file(&Job::Setup.lock_path(data)).map(drop)
+    open_lock_file(&Job::Setup.lock_path(data))?;
+    // an existing lock file opens even in a folder where nothing can be created
+    can_create_in(data.path()).with_context(|| format!("writing to {}", data.path().display()))
+}
+
+/// Ask the system, without writing anything, whether files can be created in `dir`.
+fn can_create_in(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: The path is a valid NUL-terminated string.
+    let status = unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// A background job (`setup`, `migrate`) that holds its lock file for as long as it runs.
@@ -561,6 +576,22 @@ mod tests {
         assert!(err.is_err());
         assert!(imported_ids(&data).unwrap().is_empty());
         std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_folder_is_unwritable_even_with_its_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bd-store-ro-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        check_writable(&data).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        // root writes to it all the same, so there is nothing to see as root
+        let enforced = std::fs::write(data.file("probe"), "").is_err();
+        let checked = check_writable(&data);
+        mode(0o755);
+        assert!(!enforced || checked.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
