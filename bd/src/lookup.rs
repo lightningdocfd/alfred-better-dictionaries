@@ -2,7 +2,7 @@
 mod repair;
 mod rows;
 
-pub use crate::cache::prune as prune_cache;
+pub use crate::cache::{prune as prune_cache, prune_due};
 pub use rows::ui_action;
 
 use crate::cache::PageCache;
