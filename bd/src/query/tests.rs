@@ -1,3 +1,4 @@
+mod definition;
 mod tiers;
 mod typos;
 
@@ -241,8 +242,8 @@ fn longest_title_part_of_the_query_comes_first() {
 #[test]
 fn function_words_in_a_title_earn_no_bonus_in_the_definition_stage() {
     let (_d, ix) = build(&[
-        ("out of date", "", "no longer run out of use"),
         ("run", "", "to run out of time"),
+        ("out of date", "", "no longer run out of use"),
     ]);
     assert_eq!(titles(&ix, "run out of")[0], "run");
 }

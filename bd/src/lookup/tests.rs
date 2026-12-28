@@ -80,29 +80,122 @@ fn hit(doc: u32, tier: u64, chars: u64) -> Hit {
 }
 
 fn order(mut v: Vec<(usize, Hit)>) -> Vec<(usize, u32)> {
-    order_hits(&mut v);
+    order_hits(&mut v, |i| i == 1);
     v.into_iter().map(|(i, h)| (i, h.doc)).collect()
 }
 
 #[test]
 fn equal_tier_and_length_follow_dictionary_order() {
     // dictionary 1's doc id is smaller, so its raw key is larger
-    let got = order(vec![(1, hit(1, 5, 4)), (0, hit(900, 5, 4))]);
+    let got = order(vec![(1, hit(1, 70, 4)), (0, hit(900, 70, 4))]);
     assert_eq!(got, vec![(0, 900), (1, 1)]);
 }
 
 #[test]
 fn tier_and_title_length_beat_dictionary_order() {
-    let got = order(vec![(0, hit(1, 4, 4)), (1, hit(9, 5, 4))]);
+    let got = order(vec![(0, hit(1, 60, 4)), (1, hit(9, 70, 4))]);
     assert_eq!(got, vec![(1, 9), (0, 1)]);
-    let got = order(vec![(0, hit(1, 5, 9)), (1, hit(9, 5, 4))]);
+    let got = order(vec![(0, hit(1, 70, 9)), (1, hit(9, 70, 4))]);
     assert_eq!(got, vec![(1, 9), (0, 1)]);
 }
 
 #[test]
 fn same_dictionary_keeps_key_order() {
-    let got = order(vec![(0, hit(7, 5, 4)), (0, hit(3, 5, 4))]);
+    let got = order(vec![(0, hit(7, 70, 4)), (0, hit(3, 70, 4))]);
     assert_eq!(got, vec![(0, 3), (0, 7)]);
+}
+
+#[test]
+fn definition_text_hits_take_turns_between_dictionaries() {
+    // tiers below the typo tier are scored per dictionary, so only their order in it counts
+    let got = order(vec![
+        (0, hit(1, 42, 4)),
+        (0, hit(2, 25, 4)),
+        (1, hit(3, 44, 4)),
+        (1, hit(4, 42, 4)),
+        (1, hit(5, 40, 4)),
+    ]);
+    assert_eq!(got, vec![(0, 1), (1, 3), (1, 4), (0, 2), (1, 5)]);
+}
+
+#[test]
+fn title_matches_still_come_before_every_definition_text_hit() {
+    let got = order(vec![
+        (0, hit(1, 42, 4)),
+        (1, hit(2, 80, 9)),
+        (1, hit(3, 50, 4)),
+    ]);
+    assert_eq!(got, vec![(1, 2), (1, 3), (0, 1)]);
+}
+
+#[test]
+fn a_partial_thesaurus_match_waits_but_one_with_every_word_takes_its_turn() {
+    // dictionary 1 is the thesaurus; 25 is a partial match, 40 has every word
+    let got = order(vec![
+        (0, hit(1, 40, 4)),
+        (0, hit(2, 25, 4)),
+        (1, hit(3, 25, 4)),
+        (1, hit(4, 25, 4)),
+    ]);
+    assert_eq!(got, vec![(0, 1), (0, 2), (1, 3), (1, 4)]);
+    let buried = Hit {
+        doc: 3,
+        key: hit(3, 40, 4).key & !(3 << 46),
+    };
+    let got = order(vec![(0, hit(1, 40, 4)), (0, hit(2, 40, 4)), (1, buried)]);
+    assert_eq!(got, vec![(0, 1), (1, 3), (0, 2)]);
+}
+
+/// Import `(title, definition)` entries as dictionary `id`, titled `name`.
+fn import(data: &DataDir, id: &str, name: &str, entries: &[(&str, &str)]) {
+    let words = entries
+        .iter()
+        .map(|(t, text)| {
+            let xml = format!(
+                r#"<d:entry d:title="{t}"><span class="se1"><span d:def="1" class="df">{text}</span></span></d:entry>"#
+            );
+            (t.to_string(), vec![xml])
+        })
+        .collect();
+    pack_and_index(data, id, words).unwrap();
+    register_dict(data, name, id).unwrap();
+}
+
+#[test]
+fn a_full_thesaurus_does_not_push_out_the_dictionarys_own_entry() {
+    let data = temp();
+    import(
+        &data,
+        "com-apple-dictionary-NOAD",
+        "Dictionary",
+        &[
+            ("croak", "die; kick the bucket"),
+            ("expire", "die; kick the bucket"),
+            ("bucket", "a pail for carrying water"),
+        ],
+    );
+    let synonyms: Vec<(String, &str)> = (0..12)
+        .map(|i| (format!("syn{i}"), "perish, kick the bucket"))
+        .collect();
+    let synonyms: Vec<(&str, &str)> = synonyms.iter().map(|(t, x)| (t.as_str(), *x)).collect();
+    import(&data, "com-apple-dictionary-OAWT", "Thesaurus", &synonyms);
+    std::fs::write(data.file("setup.done"), "").unwrap();
+    let out = lookup_with(
+        &data,
+        &data.file("wf"),
+        "kick the bucket",
+        &|_, _| panic!("no job is needed"),
+        &query::search,
+    )
+    .unwrap();
+    let titles: Vec<&str> = out["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles.len(), LIMIT, "{titles:?}");
+    assert!(titles.iter().any(|t| t.starts_with("bucket")), "{titles:?}");
 }
 
 /// A data folder with a healthy dictionary `good` ("word"), setup finished.

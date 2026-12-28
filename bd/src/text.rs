@@ -129,6 +129,23 @@ pub fn tokens(s: &str) -> Vec<String> {
     out
 }
 
+/// The words of `s` as written, when [`tokens`] would differ from them only in case (every letter
+/// and digit is ASCII and nothing joins, decorates or encodes them); compare them ignoring ASCII
+/// case. It saves the allocations of `tokens` where thousands of lines are read.
+pub fn ascii_words(s: &str) -> Option<impl Iterator<Item = &str>> {
+    let plain = s.chars().all(|c| {
+        if c.is_ascii() {
+            c != '&'
+        } else {
+            !c.is_alphanumeric() && !is_combining_mark(c) && !is_invisible(c)
+        }
+    });
+    plain.then(|| {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+    })
+}
+
 /// A 64-bit hash of `bytes` that tells a definition or page from any other one (not
 /// cryptographic); it is stored in indexes, so changing it needs an `index::MAGIC` bump.
 /// Eight bytes per step: xor, multiply and rotate are each bijective, so inputs of one length
@@ -164,6 +181,31 @@ pub fn prefix_bytes(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_words_match_tokens_or_are_not_offered() {
+        for s in [
+            "[⌘: 🗣] Run away, “quickly” • 2x",
+            "don't stop-gap",
+            "",
+            " — ",
+        ] {
+            let words: Vec<String> = ascii_words(s)
+                .unwrap()
+                .map(str::to_ascii_lowercase)
+                .collect();
+            assert_eq!(words, tokens(s), "{s}");
+        }
+        for s in [
+            "café",
+            "cafe\u{301}",
+            "Q &amp; A",
+            "soft\u{ad}ware",
+            "straße",
+        ] {
+            assert!(ascii_words(s).is_none(), "{s}");
+        }
+    }
 
     #[test]
     fn content_hash_is_stable_and_tells_inputs_apart() {

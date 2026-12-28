@@ -226,3 +226,19 @@ fn edit_cost_matches_a_table_per_prefix_on_random_words() {
         }
     }
 }
+
+#[test]
+fn the_first_two_letters_may_be_swapped() {
+    let (_d, ix) = build(&[
+        ("believe", "believed", "x"),
+        ("belie", "", "x"),
+        ("form", "", "x"),
+    ]);
+    assert_eq!(titles(&ix, "eblieve"), ["believe"]);
+    assert_eq!(titles(&ix, "ebliev"), ["believe"]);
+    // nothing else about a wrong first letter is guessed
+    assert!(titles(&ix, "relieve").is_empty());
+    assert!(titles(&ix, "eblieev").is_empty());
+    // and words too short for typos are left alone
+    assert!(titles(&ix, "ofrm").is_empty());
+}
