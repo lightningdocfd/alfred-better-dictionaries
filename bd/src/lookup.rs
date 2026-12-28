@@ -21,6 +21,7 @@ use rayon::prelude::*;
 use repair::{attach_repair_notice, first_run, start_repair, upgrade_status, Cause};
 use rows::{guarded, item_json, message, missing_row, render_row, unwritable};
 use serde_json::{json, Value};
+use std::cmp::Reverse;
 use std::fs::File;
 use std::path::Path;
 
@@ -105,9 +106,32 @@ enum Labels {
 }
 
 /// Order merged hits best first, across dictionaries.
+///
+/// Matches by title, forms or typos (tier 50 and up) compare across dictionaries: tier and title
+/// length (`key >> 32`) first, then dictionary order, then the in-dictionary key. Definition-text
+/// hits below them are scored against their own dictionary's words and entries, so the
+/// dictionaries take turns, each in its own order: otherwise one full of synonym lists pushes
+/// the other's entries out. In a turn, a match of every word goes before a partial one.
 fn order_hits(all: &mut [(usize, Hit)]) {
-    // tier and title length (key >> 32) first, then dictionary order, then the in-dictionary key
-    all.sort_by_key(|(i, h)| (std::cmp::Reverse(h.key >> 32), *i, std::cmp::Reverse(h.key)));
+    all.sort_by_key(|(i, h)| (*i, Reverse(h.key)));
+    let (mut dict, mut turn) = (None, 0);
+    let mut ranked: Vec<_> = all
+        .iter()
+        .map(|&(i, h)| {
+            if query::tier_of(h.key) >= query::T_TYPO {
+                return ((false, 0, false, Reverse(h.key >> 32), i), (i, h));
+            }
+            turn = if dict == Some(i) { turn + 1 } else { 0 };
+            dict = Some(i);
+            let partial = query::tier_of(h.key) < query::T_FULL;
+            ((true, turn, partial, Reverse(0), i), (i, h))
+        })
+        .collect();
+    // stable: hits of one dictionary that tie here stay in key order
+    ranked.sort_by_key(|r| r.0);
+    for (slot, (_, hit)) in all.iter_mut().zip(ranked) {
+        *slot = hit;
+    }
 }
 
 /// One merged result list across several opened dictionaries, in search order, and whether an

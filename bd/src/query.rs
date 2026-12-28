@@ -1,6 +1,6 @@
 //! Query engine over a memory-mapped [`Index`].
 //!
-//! Ranking, best first (ties: shorter title, then dictionary order):
+//! Ranking, best first (ties: shorter title, then dictionary order; tiers 40-48 differ, below):
 //!   100 title is exactly the query
 //!    90 the query is one of the entry's inflected forms (a whole form, not a word inside one)
 //!    80 title starts with the query
@@ -8,13 +8,16 @@
 //!    60 every query word is a word of title or forms
 //!    52-57 the title is a contiguous part of a multi-word query (2 words: 52 ... 7 or more: 57)
 //!    50 same as 60, allowing typos (fewer edits first)
-//!    40-48 every query word occurs in the definition text (+2 per query word that is a title word)
+//!    40-48 every query word occurs in the definition text (+2 per query word that is a title word);
+//!          ties: the result line holds the query as written, then all its content words, then
+//!          neither; then the shorter definition
 //!    20-39 some of the query words occur (only when nothing better exists)
+//! Tiers below 50 are comparable only within one dictionary (`lookup` takes turns between them).
 //! A query without letters or digits (`€`) finds only the entries titled exactly that.
 mod typos;
 
 use crate::index::{fold_key, Index, Terms};
-use crate::text::{tokens, unescape_entities};
+use crate::text::{ascii_words, tokens, unescape_entities};
 use std::collections::HashMap;
 use typos::{fuzzy_terms, typo_distance};
 
@@ -52,6 +55,37 @@ pub struct Hit {
 
 pub fn tier_of(key: u64) -> u64 {
     key >> 48
+}
+
+/// Definition-text key: `line_match` (bits 46-47), then shorter definition (bits 32-45, in steps of
+/// 16 bytes), then lower doc id. A title says little about such a match: the shortest titles are
+/// words like "do" and "cut", whose long entries hold almost any words somewhere.
+fn mk_full_key(tier: u64, line: u64, size: u64, doc: u32) -> u64 {
+    (tier << 48) | (line << 46) | (0x3FFF - (size >> 4).min(0x3FFF)) << 32 | (u32::MAX - doc) as u64
+}
+
+/// How well an entry's result line (its first sense or synonyms) matches: 2 holds the whole query
+/// as written, 1 holds every word of it that is not a function word, 0 otherwise.
+fn line_match(line: &str, qt: &[String]) -> u64 {
+    match ascii_words(line) {
+        Some(words) => words_match(&words.collect::<Vec<_>>(), qt, str::eq_ignore_ascii_case),
+        None => words_match(&tokens(line), qt, |w, q| w == q),
+    }
+}
+
+fn words_match<W: AsRef<str>>(words: &[W], qt: &[String], same: fn(&str, &str) -> bool) -> u64 {
+    let same = |w: &W, q: &String| same(w.as_ref(), q);
+    if words
+        .windows(qt.len())
+        .any(|w| w.iter().zip(qt).all(|(w, q)| same(w, q)))
+    {
+        return 2;
+    }
+    let mut content = qt
+        .iter()
+        .filter(|q| !STOPWORDS.contains(&q.as_str()))
+        .peekable();
+    u64::from(content.peek().is_some() && content.all(|q| words.iter().any(|w| same(w, q))))
 }
 
 fn mk_key(tier: u64, title_chars: usize, doc: u32) -> u64 {
@@ -351,8 +385,10 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                     uniq.sort();
                     uniq.dedup();
                     let named = uniq.len().min(4) as u64;
-                    let chars = tt.join(" ").chars().count();
-                    put(ix, &mut best, doc, mk_key(T_FULL + named * 2, chars, doc));
+                    let line = line_match(ix.shown(doc).subtitle, &qt);
+                    let size = ix.doc(doc).size;
+                    let key = mk_full_key(T_FULL + named * 2, line, size, doc);
+                    put(ix, &mut best, doc, key);
                 }
             }
         }

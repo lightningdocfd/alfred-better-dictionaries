@@ -16,10 +16,18 @@ pub(super) fn typo_distance(ix: &Index, doc: u32, qt: &[String]) -> usize {
         .map(|(j, q)| {
             let k = typos_allowed(q);
             let qc: Vec<char> = q.chars().collect();
+            let swapped: Option<Vec<char>> = swapped_start(q).map(|s| s.chars().collect());
             words
                 .iter()
-                .filter(|wc| wc.first() == qc.first())
-                .filter_map(|wc| edit_cost(&qc, wc, k, j == last))
+                .filter_map(|wc| {
+                    if wc.first() == qc.first() {
+                        edit_cost(&qc, wc, k, j == last)
+                    } else {
+                        let s = swapped.as_ref()?;
+                        let found = wc == s || (j == last && wc.starts_with(s));
+                        found.then_some(1)
+                    }
+                })
                 .min()
                 .unwrap_or(k + 1)
         })
@@ -101,6 +109,14 @@ fn typos_allowed(tok: &str) -> usize {
     }
 }
 
+/// `tok` with its first two letters swapped back, the one mistake in a first letter that is
+/// looked for (anything else would mean scanning every term). Words long enough for typos only.
+fn swapped_start(tok: &str) -> Option<String> {
+    let mut c = tok.chars();
+    let (a, b) = (c.next()?, c.next()?);
+    (a != b && typos_allowed(tok) > 0).then(|| [b, a].into_iter().chain(c).collect())
+}
+
 /// Terms within the typo budget of `tok`, nearest first (then term order), capped at
 /// `TERM_EXPANSION_CAP`. For the last word, also terms whose *beginning* is within budget.
 pub(super) fn fuzzy_terms(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<usize> {
@@ -130,6 +146,14 @@ pub(super) fn fuzzy_terms(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<usize> 
         if let Some(c) = cost {
             found.push((c, i));
         }
+    }
+    if let Some(s) = swapped_start(tok) {
+        let (lo, hi) = if prefix {
+            t.prefix_range(s.as_bytes())
+        } else {
+            t.exact(s.as_bytes()).map_or((0, 0), |i| (i, i + 1))
+        };
+        found.extend((lo..hi.min(lo + TERM_EXPANSION_CAP)).map(|i| (1, i)));
     }
     found.sort_unstable();
     found.truncate(TERM_EXPANSION_CAP);

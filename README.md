@@ -69,8 +69,13 @@ is `bd ui`, the command the window runs.
 **Ranking.** Results are tiered: exact title, inflected form (`ran` finds
 *run*), title prefix, title words, sub-phrases of a longer query (the longer the better),
 typo-tolerant match (fewer edits first; swapped neighbouring letters count as
-one typo, so `beleive` finds *believe*; the first letter must be right), then the words of the
-definition (the whole entry, so an idiom at the end of *go* is found). For multi-word queries, entries whose title is the query or part
+one typo, so `beleive` finds *believe*; the first letter must be right, except
+that the first two may be swapped, as in `eblieve`), then the words of the
+definition (the whole entry, so an idiom at the end of *go* is found). Among
+entries that hold every word, those whose result line (first sense or synonyms)
+holds the query come first, then shorter entries. Matches in definition text are
+ranked within each book, and the books then take turns, so a thesaurus full of
+synonym lists cannot push the dictionary's entries out. For multi-word queries, entries whose title is the query or part
 of it come first. The fallback counts each query term once, prefers exact
 matches to prefixes and gives rare words more weight than common or function words (`run away` returns *run*, `kick the bucket` returns
 *croak* and *expire*). Output is deterministic.
