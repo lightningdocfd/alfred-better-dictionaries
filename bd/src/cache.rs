@@ -3,7 +3,8 @@ use crate::index::DocView;
 use crate::pack::{read_from_pack, title_of};
 use crate::sanitize;
 use crate::store::{
-    lock_shared, modified_within, try_lock_exclusive, write_atomic_with, DataDir, Durability,
+    lock_exclusive, lock_shared, modified_within, try_lock_exclusive, write_atomic_with, DataDir,
+    Durability,
 };
 use anyhow::{bail, Context, Result};
 use std::fs::File;
@@ -170,12 +171,23 @@ pub fn blank_page(data: &DataDir) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Hold off page writes and pruning while the cache is removed.
+pub fn lock_for_removal(data: &DataDir) -> Result<File> {
+    lock_exclusive(&data.file(CACHE_LOCK))
+}
+
+/// True if there is a cache and no pass has pruned it lately.
+pub fn prune_due(data: &DataDir) -> bool {
+    let marker = data.cache().join(".pruned");
+    !modified_within(&marker, PRUNE_EVERY_SECS) && data.cache().is_dir()
+}
+
 /// Drop expired pages and empty folders, then trim older pages toward the size limit.
 pub fn prune(data: &DataDir) {
-    let marker = data.cache().join(".pruned");
-    if modified_within(&marker, PRUNE_EVERY_SECS) || !data.cache().is_dir() {
+    if !prune_due(data) {
         return;
     }
+    let marker = data.cache().join(".pruned");
     let Ok(Some(_pruning)) = try_lock_exclusive(&data.file(CACHE_LOCK)) else {
         return;
     };

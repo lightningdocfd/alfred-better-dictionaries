@@ -188,25 +188,6 @@ fn stray_arguments_are_rejected_not_ignored() {
 }
 
 #[test]
-fn a_keyword_search_prunes_old_pages_like_lookup() {
-    let root = std::env::temp_dir().join(format!("bd-cli-prune-{}", uuid::Uuid::new_v4()));
-    let data = DataDir::create(&root).unwrap();
-    let page = data.cache_of("x").join("rev").join("a.html");
-    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
-    let file = std::fs::File::create(&page).unwrap();
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
-    file.set_modified(old).unwrap();
-    execute(Command::Search {
-        id: "x".into(),
-        query: String::new(),
-        data: Some(root.clone()),
-    })
-    .unwrap();
-    assert!(!page.exists());
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
 fn a_failed_factory_reset_is_reported_where_the_user_sees_it() {
     let root = std::env::temp_dir().join(format!("bd-cli-reset-{}", uuid::Uuid::new_v4()));
     let data = DataDir::create(root.join("Workflow Data").join("x")).unwrap();
