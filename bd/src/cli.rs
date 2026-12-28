@@ -1,7 +1,7 @@
 //! Command-line parsing and dispatch. Each subcommand does its work in its own module.
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
-use crate::store::{imported_ids, share_data, storage_id, DataDir, Job};
+use crate::store::{imported_ids, share_data, storage_id, DataDir, Job, OlderBdClaim};
 use crate::{dict, env, graph, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -302,10 +302,10 @@ fn execute(command: Command) -> Result<()> {
             dest.as_deref().map(Path::new),
             |dest| {
                 let data = env::data_dir(dest)?;
-                let writing = prepare_upgrade(&data, backup)?;
-                Ok((data, writing))
+                let upgrading = prepare_upgrade(&data, backup)?;
+                Ok((data, upgrading))
             },
-            |dest, (data, _writing)| {
+            |dest, (data, _upgrading)| {
                 if !migrate {
                     return Ok(());
                 }
@@ -388,11 +388,19 @@ fn reported<T>(data: &DataDir, what: &str, r: Result<T>) -> Result<T> {
     r
 }
 
+/// What an upgrade holds until its end; dropping it releases both.
+struct Upgrading {
+    /// Keeps factory reset out.
+    _writing: std::fs::File,
+    /// Keeps a `bd` that is being replaced from starting a migration.
+    _claim: OlderBdClaim,
+}
+
 /// Before an upgrade changes any file: refuse while a migration runs, record `--keep-backup` so
 /// a migration that a lookup starts with the new `bd` keeps the old data too, and hold the data
-/// folder for writing (returned) so a factory reset cannot run during the upgrade. The migrate
+/// folder for writing so a factory reset cannot run during the upgrade. The migrate
 /// lock is held while the choice is recorded, so no migration can start before it is.
-fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<std::fs::File> {
+fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<Upgrading> {
     let Some(no_migration) = Job::Migrate.acquire(data)? else {
         bail!("an upgrade of the dictionaries is already running; try again when it has finished");
     };
@@ -400,11 +408,15 @@ fn prepare_upgrade(data: &DataDir, backup: Backup) -> Result<std::fs::File> {
     if Job::Migrate.held_by_older_bd(data, "bd") {
         bail!("the previous version is still upgrading the dictionaries; try again when it has finished");
     }
-    // a pid such a bd left when it crashed is cleared, so a later process given it is not taken for it
-    no_migration.set_len(0).context("clearing migrate.lock")?;
+    // replaces any pid such a bd left when it crashed. One that starts a migration would ignore
+    // the choice to keep a backup, and reads this pid as one already running
+    let claim = OlderBdClaim::new(data, Job::Migrate, &no_migration)?;
     let writing = share_data(data)?;
     migrate::remember_backup(data, backup)?;
-    Ok(writing)
+    Ok(Upgrading {
+        _writing: writing,
+        _claim: claim,
+    })
 }
 
 /// Script-filter output for Alfred: a data folder that cannot be opened, or a failed search,

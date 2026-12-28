@@ -243,7 +243,7 @@ fn an_upgrade_prepares_before_touching_anything() {
         "the upgrade's own migration can start"
     );
     // unlock, not drop: unlocking also releases the copy such a child holds
-    writing.unlock().unwrap();
+    writing._writing.unlock().unwrap();
     assert!(crate::store::try_own_data(&data).unwrap().is_some());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -429,15 +429,13 @@ fn older_bd_stand_in() {
     }
 }
 
-#[test]
-fn an_upgrade_waits_for_an_older_bds_migration() {
-    let root = std::env::temp_dir().join(format!("bd-cli-old-{}", uuid::Uuid::new_v4()));
-    let data = DataDir::create(&root).unwrap();
+/// Start a long-running process whose program is named `bd`, as an older `bd`'s is.
+fn older_bd(root: &std::path::Path) -> std::process::Child {
     // a copy of this (linker-signed) test binary named bd, sleeping in a helper test
     let fake = root.join("bd");
     std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
     // a fork by another test thread may briefly hold the new copy open for writing
-    let mut old = (0..100)
+    (0..100)
         .find_map(|_| {
             match std::process::Command::new(&fake)
                 .args(["--ignored", "--exact", "cli::tests::older_bd_stand_in"])
@@ -452,7 +450,14 @@ fn an_upgrade_waits_for_an_older_bds_migration() {
                 r => Some(r.unwrap()),
             }
         })
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn an_upgrade_waits_for_an_older_bds_migration() {
+    let root = std::env::temp_dir().join(format!("bd-cli-old-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    let mut old = older_bd(&root);
     std::fs::write(Job::Migrate.lock_path(&data), old.id().to_string()).unwrap();
     assert!(Job::Migrate.held_by_older_bd(&data, "bd"));
     assert!(prepare_upgrade(&data, Backup::Discard).is_err());
@@ -463,12 +468,39 @@ fn an_upgrade_waits_for_an_older_bds_migration() {
     old.kill().unwrap();
     old.wait().unwrap();
     assert!(!Job::Migrate.held_by_older_bd(&data, "bd"), "it has exited");
-    assert!(prepare_upgrade(&data, Backup::Discard).is_ok());
+    let upgrading = prepare_upgrade(&data, Backup::Discard).unwrap();
+    let claim = || std::fs::read_to_string(Job::Migrate.lock_path(&data)).unwrap();
     assert_eq!(
-        std::fs::read_to_string(Job::Migrate.lock_path(&data)).unwrap(),
-        "",
-        "the stale pid is cleared"
+        claim(),
+        std::process::id().to_string(),
+        "an older bd's lookup sees a live pid and starts no migration"
     );
+    drop(upgrading);
+    assert_eq!(claim(), "", "no pid is left behind");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_migration_leaves_an_older_bds_migration_alone() {
+    let root = std::env::temp_dir().join(format!("bd-cli-old-mig-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    std::fs::create_dir_all(data.legacy_html("old")).unwrap();
+    std::fs::write(
+        data.legacy_html("old").join("a.html"),
+        r#"<body><d:entry d:title="a">x</d:entry></body>"#,
+    )
+    .unwrap();
+    crate::store::register_dict(&data, "Old", "old").unwrap();
+    let mut old = older_bd(&root);
+    std::fs::write(Job::Migrate.lock_path(&data), old.id().to_string()).unwrap();
+    let during = migrate::run(&data, &root, Backup::Discard);
+    let touched = data.pack("old").exists();
+    old.kill().unwrap();
+    old.wait().unwrap();
+    during.unwrap();
+    assert!(!touched, "migrated beside the older bd");
+    migrate::run(&data, &root, Backup::Discard).unwrap();
+    assert!(data.pack("old").exists(), "its stale pid does not block");
     std::fs::remove_dir_all(&root).unwrap();
 }
 
