@@ -162,7 +162,9 @@ fn search_all(
     // fixes, or the index points to the wrong place, which a rebuild does
     for (i, o) in opened.iter().enumerate() {
         let failed: Vec<usize> = (0..items.len())
-            .filter(|&k| all[k].0 == i && items[k]["subtitle"] == UNREADABLE)
+            // a definition's own line may read the same, but only a failed row is invalid
+            .filter(|&k| all[k].0 == i && items[k]["valid"] == false)
+            .filter(|&k| items[k]["subtitle"] == UNREADABLE)
             .collect();
         if failed.is_empty() {
             continue;

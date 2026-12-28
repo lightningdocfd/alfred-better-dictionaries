@@ -451,6 +451,21 @@ fn an_index_pointing_at_the_wrong_definition_is_rebuilt_from_a_sound_pack() {
     std::fs::remove_dir_all(data.path()).unwrap();
 }
 
+#[test]
+fn a_definition_that_reads_like_the_failure_keeps_its_index() {
+    let data = data_with_good_dict();
+    let text = r#"<d:entry d:title="word">Definition unavailable (try again)</d:entry>"#;
+    pack_and_index(&data, "good", vec![("word".into(), vec![text.into()])]).unwrap();
+    let spawn = |_: &DataDir, _: Job| {};
+    // one dictionary's own search, whose lines carry no label
+    let wf = data.file("wf");
+    let v = search_dict_with(&data, &wf, "good", "word", &spawn, &query::search).unwrap();
+    let line = &v["items"][0]["subtitle"];
+    assert_eq!(line, "Definition unavailable (try again)", "{v}");
+    assert!(data.index("good").exists());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
 fn defn_of(word: &str) -> String {
     format!(r#"<d:entry d:title="{word}">{word}</d:entry>"#)
 }

@@ -60,6 +60,13 @@ pub(super) fn pack_id(header: &[u8]) -> u32 {
     }
 }
 
+/// The generation id of a pack holding these blocks; never 0, which means none is recorded.
+pub(super) fn blocks_id(blocks: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(blocks);
+    crc.sum().max(1)
+}
+
 /// The definitions of an inflated block, each with its position in it. A block with none, or
 /// with a record that runs past its end, is damage.
 pub(super) fn split_block(block: &[u8]) -> Result<Vec<(usize, &[u8])>> {
@@ -190,7 +197,7 @@ impl<W: Write + Seek> PackWriter<W> {
         self.flush(builder)?;
         builder.set_pack_len(self.offset);
         // from the contents, so a rebuilt pack is reproducible; 0 means "none recorded"
-        let id = self.crc.sum().max(1);
+        let id = self.crc.sum().max(1); // as `blocks_id` computes it
         self.out.seek(SeekFrom::Start(PACK_ID_AT))?;
         self.out.write_all(&id.to_le_bytes())?;
         self.out.seek(SeekFrom::Start(self.offset))?;

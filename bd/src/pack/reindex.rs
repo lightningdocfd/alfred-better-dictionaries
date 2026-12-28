@@ -1,7 +1,7 @@
 //! Rebuilding a dictionary's index from its existing pack.
 use super::format::{
-    gunzip_member, pack_id, split_block, GZIP_MAGIC, MAX_DEFINITION_BYTES, PACK_HEADER_LEN,
-    PACK_MAGIC,
+    blocks_id, gunzip_member, pack_id, split_block, GZIP_MAGIC, MAX_DEFINITION_BYTES,
+    PACK_HEADER_LEN, PACK_MAGIC,
 };
 use super::publish::{sync, Publish, PUBLISH};
 use super::titles::{title_of, Namer};
@@ -64,7 +64,7 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
         PACK_HEADER_LEN
     } else {
         // a later version's pack is not damage: a newer bd reads it
-        if !buf.starts_with(&PACK_MAGIC[..PACK_MAGIC.len() - 1]) {
+        if buf.len() < PACK_HEADER_LEN || !buf.starts_with(&PACK_MAGIC[..PACK_MAGIC.len() - 1]) {
             damage::mark(data, id, &file);
         }
         bail!(
@@ -164,6 +164,14 @@ pub fn reindex_from_pack(data: &DataDir, id: &str) -> Result<usize> {
                 damage::mark(data, id, &file);
                 bail!(
                     "{} holds no definitions; re-import the dictionary with .dict-import",
+                    pack_path.display()
+                );
+            }
+            // a pack cut short between two blocks reads cleanly, so only its id can tell
+            if pack_id(&buf) != 0 && pack_id(&buf) != blocks_id(&buf[PACK_HEADER_LEN..]) {
+                damage::mark(data, id, &file);
+                bail!(
+                    "{} is damaged; re-import the dictionary with .dict-import",
                     pack_path.display()
                 );
             }

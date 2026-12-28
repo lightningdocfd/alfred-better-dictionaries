@@ -378,3 +378,28 @@ fn a_reimport_between_the_two_opens_is_opened_again() {
     assert_eq!(html, b[0].1[0].as_bytes());
     std::fs::remove_dir_all(data.path()).unwrap();
 }
+
+/// Whether rebuilding the index of this pack marks it damaged.
+fn marked_after_reindex(data: &DataDir, pack: &[u8]) -> bool {
+    std::fs::write(data.pack("dict"), pack).unwrap();
+    let _ = std::fs::remove_file(data.index("dict"));
+    assert!(reindex_from_pack(data, "dict").is_err());
+    is_damaged(data, "dict")
+}
+
+#[test]
+fn a_pack_cut_short_is_damaged_and_a_newer_one_is_not() {
+    let data = tmp_data("cutshort");
+    let big = |w: &str| (w.to_string(), vec![defn(w, format::BLOCK_BYTES)]);
+    pack_and_index(&data, "dict", vec![big("a"), big("b")]).unwrap();
+    let pack = std::fs::read(data.pack("dict")).unwrap();
+    let header = format::PACK_HEADER_LEN;
+    let (_, first) = format::gunzip_member(&pack[header..]).unwrap();
+    assert!(header + first < pack.len(), "two blocks");
+    assert!(marked_after_reindex(&data, &pack[..header + first]));
+    assert!(marked_after_reindex(&data, &pack[..header - 6]));
+    let mut newer = pack;
+    newer[7] = b'3';
+    assert!(!marked_after_reindex(&data, &newer));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
