@@ -360,3 +360,97 @@ fn an_index_of_the_previous_format_starts_the_upgrade_job() {
     assert!(titles(&v)[0].starts_with("Upgrading"), "{:?}", titles(&v));
     std::fs::remove_dir_all(data.path()).unwrap();
 }
+
+/// Flip a byte inside the only block of the dictionary's pack, keeping its length.
+fn damage_pack(data: &DataDir, id: &str) {
+    let mut pack = std::fs::read(data.pack(id)).unwrap();
+    let at = pack.len() - 6;
+    pack[at] ^= 0xff;
+    // written beside and renamed, as any restore would be: bd never edits a pack in place
+    let new = data.pack(id).with_extension("new");
+    std::fs::write(&new, pack).unwrap();
+    std::fs::rename(new, data.pack(id)).unwrap();
+}
+
+#[test]
+fn a_definition_lost_to_a_damaged_pack_says_to_reimport() {
+    let data = data_with_good_dict();
+    damage_pack(&data, "good");
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    let row = v["items"][0]["subtitle"].as_str().unwrap();
+    assert!(
+        row.contains("damaged") && row.contains(".dict-import"),
+        "{row}"
+    );
+    assert!(
+        data.index("good").exists(),
+        "the other definitions stay searchable"
+    );
+    assert!(started.borrow().is_empty(), "a rebuild would not help");
+    assert!(crate::pack::needs_reimport(&data, "good"));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_damaged_pack_is_not_rebuilt_again_and_again() {
+    let data = data_with_good_dict();
+    damage_pack(&data, "good");
+    std::fs::remove_file(data.index("good")).unwrap();
+    let err = crate::pack::reindex_from_pack(&data, "good").unwrap_err();
+    assert!(format!("{err:#}").contains(".dict-import"), "{err:#}");
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    for query in ["word", ""] {
+        let v = lookup_with(&data, &data.file("wf"), query, &spawn, &query::search).unwrap();
+        assert!(titles(&v).iter().any(|t| t.contains("damaged")), "{v}");
+    }
+    let v = search_dict_with(
+        &data,
+        &data.file("wf"),
+        "good",
+        "word",
+        &spawn,
+        &query::search,
+    );
+    assert!(titles(&v.unwrap())[0].contains("damaged"));
+    assert!(started.borrow().is_empty());
+    assert!(crate::pack::needs_reimport(&data, "good"));
+    // a new pack in its place is judged afresh
+    pack_and_index(&data, "good", vec![("word".into(), vec![defn_of("word")])]).unwrap();
+    assert!(!crate::pack::needs_reimport(&data, "good"));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_index_pointing_at_the_wrong_definition_is_rebuilt_from_a_sound_pack() {
+    let data = data_with_good_dict();
+    // as an older index without a checksum could be: well formed, but wrong
+    let pack = std::fs::read(data.pack("good")).unwrap();
+    let mut b = Builder::new();
+    b.set_pack_len(pack.len() as u64);
+    b.add(&Prepared {
+        rec: DocRec {
+            title: "word".into(),
+            name: "n0.html".into(),
+            off: 17,
+            len: 4,
+            ..Default::default()
+        },
+        full_terms: vec![],
+        shown: Default::default(),
+    });
+    b.finish(data.index("good")).unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(!data.index("good").exists());
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    assert!(!crate::pack::needs_reimport(&data, "good"));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+fn defn_of(word: &str) -> String {
+    format!(r#"<d:entry d:title="{word}">{word}</d:entry>"#)
+}
