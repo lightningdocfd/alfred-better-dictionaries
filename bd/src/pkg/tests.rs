@@ -7,9 +7,14 @@ mod upgrade;
 
 use super::installed::pref_roots;
 use super::objects::{connects_to, find_object, object_type, uid_of};
-use super::{package, patch_plist, replace_dir, upgrade, BUNDLE_ID, FILES, PLIST};
+use super::{package, patched_plist, replace_dir, upgrade, BUNDLE_ID, FILES, PLIST};
 use plist::Value;
 use std::path::{Path, PathBuf};
+
+/// Patch and save, as `upgrade` does.
+fn patch_plist(path: &Path, new: &Value) -> anyhow::Result<()> {
+    patched_plist(path, new)?.map_or(Ok(()), |wf| wf.save())
+}
 
 fn plist(xml: &str) -> Value {
     let doc = format!("<?xml version=\"1.0\"?><plist version=\"1.0\">{xml}</plist>");
