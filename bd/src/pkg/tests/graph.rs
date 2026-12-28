@@ -254,7 +254,8 @@ fn upgrade_converts_both_generations_of_graph_and_preserves_customizations() {
         run();
         assert_eq!([&path, &backup].map(|p| std::fs::read(p).unwrap()), results);
         assert_eq!(
-            std::fs::read(dest.join("info.plist.pre-0.12.0")).unwrap(),
+            std::fs::read(dest.join(concat!("info.plist.pre-", env!("CARGO_PKG_VERSION"))))
+                .unwrap(),
             {
                 let mut xml = Vec::new();
                 original.to_writer_xml(&mut xml).unwrap();

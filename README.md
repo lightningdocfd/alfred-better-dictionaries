@@ -11,7 +11,7 @@ Better search and live previews for built-in macOS dictionaries.
 
 ### Rebuilt in Rust
 This fork replaces the original Python + Meilisearch backend with `bd`, a
-single native Rust binary (v0.12.0, source in `bd/`). The Alfred 6 lookup UI
+single native Rust binary (v0.12.1, source in `bd/`). The Alfred 6 lookup UI
 shows the search field, results, and live definition preview in one window.
 
 **How it is built.** `bd` handles imports, search, first-run setup, upgrades,
