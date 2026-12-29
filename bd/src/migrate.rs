@@ -2,8 +2,8 @@
 use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
-use crate::retry::{end_migration, start_migration};
-use crate::store::{has_registry, imported_ids, share_data, write_atomic, DataDir, Job};
+use crate::retry::{end_migration, record_failure, start_migration};
+use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -40,26 +40,17 @@ pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
 /// runs; a second run while one is active returns at once. A remembered `--keep-backup`
 /// applies even when `backup` says discard.
 pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
-    // recorded even when it fails before the upgrade starts, so lookup backs off and says why
-    run_job(data, wf_dir, backup).inspect_err(|e| record_failure(data, e))
-}
-
-/// Leave the marker that makes lookup back off and say why (best effort).
-fn record_failure(data: &DataDir, error: &anyhow::Error) {
-    let (path, why) = (Job::Migrate.failed_path(data), error.to_string());
-    // a marker another user left cannot be written, only replaced
-    let _ = std::fs::write(&path, &why).or_else(|_| write_atomic(&path, &why));
-}
-
-fn run_job(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
-    let running = Job::Migrate.acquire(data)?;
+    // a failure before the upgrade starts is recorded too, so lookup backs off and says why;
+    // one during it is recorded once, by `run_recorded`, while the locks are still held
+    let record = |e: &anyhow::Error| record_failure(data, Job::Migrate, e);
+    let running = Job::Migrate.acquire(data).inspect_err(record)?;
     // a bd before 0.10.0 runs its migration without the lock
     if running.is_none() || Job::Migrate.held_by_older_bd(data, "bd") {
         println!("A migration is already running; it finishes in the background.");
         return Ok(());
     }
-    let _writing = share_data(data)?;
-    remember_backup(data, backup)?;
+    let _writing = share_data(data).inspect_err(record)?;
+    remember_backup(data, backup).inspect_err(record)?;
     let backup = if keep_marker(data).exists() {
         Backup::Keep
     } else {
@@ -85,7 +76,7 @@ fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()>
         }
         Err(e) => {
             ui::log_line(data, &format!("MIGRATE ERROR: {e:?}"));
-            record_failure(data, e);
+            record_failure(data, Job::Migrate, e);
             ui::notify(data, "Upgrade failed", &format!("{e}"));
         }
     }
@@ -268,8 +259,31 @@ mod tests {
         let marker = Job::Migrate.failed_path(&data);
         // stands in for another user's file, which root could still write
         std::os::unix::fs::symlink(dir.join("missing/marker"), &marker).unwrap();
-        record_failure(&data, &anyhow::anyhow!("why"));
+        record_failure(&data, Job::Migrate, &anyhow::anyhow!("why"));
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "why");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_upgrade_is_recorded_only_once() {
+        let dir = std::env::temp_dir().join(format!("bd-once-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        std::fs::create_dir(data.file("imported.json")).unwrap();
+        // the status write that follows the marker blocks until the pipe is read
+        let status = data.file("progress.txt");
+        let made = std::process::Command::new("mkfifo").arg(&status).status();
+        assert!(made.unwrap().success());
+        let marker = Job::Migrate.failed_path(&data);
+        std::thread::scope(|s| {
+            s.spawn(|| run(&data, &dir, Backup::Keep).unwrap_err());
+            while std::fs::read_to_string(&marker).map_or(true, |why| why.is_empty()) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // as a factory reset would, emptying the folder once the locks are free
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::read(&status).unwrap();
+        });
+        assert!(!marker.exists(), "the failure was recorded a second time");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

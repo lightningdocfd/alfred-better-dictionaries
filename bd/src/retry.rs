@@ -6,6 +6,13 @@ use std::path::PathBuf;
 /// A failed upgrade is not retried for this long.
 pub const MIGRATE_RETRY_SECS: u64 = 600;
 
+/// Leave the marker of a failed job, which makes lookup back off and say why (best effort).
+pub fn record_failure(data: &DataDir, job: Job, error: &anyhow::Error) {
+    let (path, why) = (job.failed_path(data), error.to_string());
+    // a marker another user left cannot be written, only replaced
+    let _ = std::fs::write(&path, &why).or_else(|_| write_atomic(&path, &why));
+}
+
 /// Marker a migration leaves while it runs, holding how many runs before it never finished.
 fn migrate_tried(data: &DataDir) -> PathBuf {
     data.file("migrate.tried")

@@ -1,5 +1,6 @@
 //! `bd setup`: first-run import of Apple's built-in dictionary and thesaurus.
 use crate::import::{import, Objects};
+use crate::retry::record_failure;
 use crate::store::{imported_ids, share_data, write_atomic, DataDir, Job};
 use crate::{dict, ui};
 use anyhow::{bail, Result};
@@ -41,7 +42,7 @@ fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<
     let _ = std::fs::remove_file(Job::Setup.failed_path(data));
     let r = import();
     if let Err(e) = &r {
-        let _ = std::fs::write(Job::Setup.failed_path(data), format!("{e}"));
+        record_failure(data, Job::Setup, e);
         ui::log_line(data, &format!("SETUP ERROR: {e:?}"));
         // a user who already has dictionaries keeps the status file as it was
         if imported_ids(data).map_or(true, |ids| ids.is_empty()) {
@@ -66,7 +67,7 @@ fn record_early(data: &DataDir, background: bool, error: &anyhow::Error) {
             record_attempt(data, attempts);
         }
     }
-    let _ = std::fs::write(Job::Setup.failed_path(data), format!("{error}"));
+    record_failure(data, Job::Setup, error);
 }
 
 fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
@@ -179,6 +180,19 @@ mod tests {
             );
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn an_early_failure_replaces_a_marker_that_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("bd-marker-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        std::fs::create_dir(data.file("data.lock")).unwrap();
+        let marker = Job::Setup.failed_path(&data);
+        // stands in for another user's file, which root could still write
+        std::os::unix::fs::symlink(dir.join("missing/marker"), &marker).unwrap();
+        let why = run_locked(&data, true, || panic!("failed before the import")).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), why.to_string());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
