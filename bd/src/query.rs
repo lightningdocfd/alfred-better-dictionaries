@@ -295,9 +295,8 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         i += 1;
         scanned += 1;
     }
-    // Past the cap only the length of a title can still earn it a row (exact titles sort first,
-    // inflected forms are found in B), so the shortest of the rest are picked without classifying
-    // every one.
+    // Past the cap, pick by title length without classifying every one (exact titles sort first;
+    // inflected forms are B's job, within its own `CANDIDATE_CAP`).
     if scanned == PREFIX_SCAN_CAP {
         let mut rest: Vec<(usize, u32)> = (i..ix.title_prefix_end(&qn))
             .map(|i| ix.sorted_doc(i))
