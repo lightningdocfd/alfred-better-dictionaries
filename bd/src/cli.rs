@@ -447,8 +447,9 @@ fn script_filter(
 
 /// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, imported ones
 /// whose pack and index are unusable or whose per-dictionary keyword is missing, and other
-/// bundles (such as a new edition) with an imported identifier under another folder name, or
-/// under another title than an entry from before folder names were recorded.
+/// bundles (such as a new edition) with an imported identifier under another folder name, under
+/// the recorded one with another title, or under another title than an entry from before folder
+/// names were recorded.
 fn list_unimported(
     data: &DataDir,
     wf_dir: &Path,
@@ -510,17 +511,31 @@ fn other_bundle(
     id: &str,
     listed: &[(String, String)],
 ) -> Option<(String, bool)> {
+    // import refuses these, whatever the entry records
+    if dict::is_impostor(info, path) {
+        return None;
+    }
     let source = dict::source_of(info, path).ok()?;
     let title = entry["title"].as_str()?;
     let recorded = entry["source"].as_str();
     if recorded == Some(source.as_str()) {
-        return None;
+        // a new edition under the same folder name; another copy may still be installed
+        return (title != dict::name_of(info)).then(|| {
+            let sub = format!("Same folder name as \"{title}\", new title: select to replace it");
+            (sub, true)
+        });
     }
     let in_the_way = match recorded.filter(|r| dict::is_renamed_source(info, r)) {
-        Some(recorded) => listed
-            .iter()
-            .any(|(_, s)| s == recorded)
-            .then(|| recorded.rsplit('/').next().unwrap_or(recorded)),
+        Some(recorded) => {
+            // import also looks beside this bundle, where discovery may not have listed it
+            let beside = dict::old_bundle_beside(path, recorded).is_some_and(|old| {
+                dict::read_info(&old)
+                    .and_then(|i| dict::source_of(&i, &old))
+                    .is_ok_and(|s| s == recorded)
+            });
+            (beside || listed.iter().any(|(_, s)| s == recorded))
+                .then(|| recorded.rsplit('/').next().unwrap_or(recorded))
+        }
         // an older entry does not say which folder: only a new title tells a new edition apart
         None => {
             if title == dict::name_of(info)

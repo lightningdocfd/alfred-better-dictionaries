@@ -3,7 +3,6 @@ use crate::graph::{self, Graph};
 use crate::store::{register_import, share_data, storage_id, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Whether an import also gives the dictionary its own keyword and hotkey in the workflow.
@@ -67,12 +66,8 @@ fn import_with_paths(
         {
             return false;
         }
-        // a bundle imported from outside the dictionary folders is looked for beside this one;
-        // an old name that opens this same folder (a volume ignoring case) is not a second one
-        let beside = renamed
-            .and_then(|r| r.rsplit_once('/'))
-            .map(|(_, old)| dict_path.with_file_name(old))
-            .filter(|old| dict::body_path(old).is_some() && !same_file(old, dict_path));
+        // a bundle imported from outside the dictionary folders is looked for beside this one
+        let beside = renamed.and_then(|r| dict::old_bundle_beside(dict_path, r));
         let others: Vec<(String, String)> = installed()
             .into_iter()
             .chain(beside)
@@ -118,12 +113,6 @@ fn import_with_paths(
     };
     ui::notify(data, &title, &detail);
     Ok(format!("{title}: {detail}"))
-}
-
-/// True if both paths lead to one file or folder, however each is spelled.
-fn same_file(a: &Path, b: &Path) -> bool {
-    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    id(a).is_some_and(|found| id(b) == Some(found))
 }
 
 /// Prepare the dictionary's graph changes if the workflow has no working search for it.

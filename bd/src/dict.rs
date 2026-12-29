@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Apple's own English dictionaries and thesauri (US and UK), imported automatically.
@@ -156,6 +157,20 @@ pub fn is_renamed_source(info: &plist::Dictionary, recorded: &str) -> bool {
             .and_then(|r| r.strip_prefix(id))
             .is_some_and(|folder| folder.starts_with('/'))
     })
+}
+
+/// The bundle under `recorded`'s folder name beside the one at `path`, if it has a body and is
+/// another folder: an old name that opens this same one (a volume ignoring case) is not.
+pub fn old_bundle_beside(path: &Path, recorded: &str) -> Option<PathBuf> {
+    let (_, folder) = recorded.rsplit_once('/')?;
+    let old = path.with_file_name(folder);
+    (body_path(&old).is_some() && !same_file(&old, path)).then_some(old)
+}
+
+/// True if both paths lead to one file or folder, however each is spelled.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    id(a).is_some_and(|found| id(b) == Some(found))
 }
 
 /// True if the bundle has no identifier.
