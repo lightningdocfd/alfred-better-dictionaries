@@ -92,7 +92,7 @@ pub struct Prepared {
     pub shown: Shown,
 }
 
-/// The DOM of `source`, or `None` when it nests too deep to parse in reasonable time.
+/// The DOM of `source`, or `None` when it cannot be parsed in reasonable time.
 fn parse(source: &str) -> Option<Html> {
     let source = markup::expand_self_closed(source);
     markup::parse(&source)

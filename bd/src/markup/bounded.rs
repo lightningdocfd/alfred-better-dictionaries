@@ -15,8 +15,15 @@ use super::{too_deep, MAX_DEPTH};
 /// Deepest tree built: over [`MAX_DEPTH`], as implied elements such as `tbody` add levels.
 const MAX_TREE_DEPTH: usize = 2 * MAX_DEPTH;
 
-/// Most attributes on one element; the parser compares them all on each formatting tag.
+/// Most attributes on one element.
 const MAX_ATTRS: usize = 256;
+
+/// Most attributes on an element and its ancestors together: on each formatting tag the parser
+/// sorts and compares those of every like element still open.
+const MAX_PATH_ATTRS: usize = 2 * MAX_ATTRS;
+
+/// What the element budget allows beyond twice the source, so small entries are not refused.
+const SPARE: usize = 64 * 1024;
 
 /// How much is fed to the parser between looks at the limits, which bounds the overshoot.
 const CHUNK: usize = 1024;
@@ -32,13 +39,20 @@ struct Bounded {
 
 impl Bounded {
     fn check(&self, node: NodeId) {
+        if self.over.get() {
+            return;
+        }
         let html = self.inner.0.borrow();
-        let deep = html
-            .tree
-            .get(node)
-            .is_some_and(|n| n.ancestors().nth(MAX_TREE_DEPTH).is_some());
-        if deep {
-            self.over.set(true);
+        let Some(node) = html.tree.get(node) else {
+            return;
+        };
+        let mut attrs = 0;
+        for (depth, n) in std::iter::once(node).chain(node.ancestors()).enumerate() {
+            attrs += n.value().as_element().map_or(0, |e| e.attrs().count());
+            if depth > MAX_TREE_DEPTH || attrs > MAX_PATH_ATTRS {
+                self.over.set(true);
+                return;
+            }
         }
     }
 }
@@ -78,6 +92,8 @@ impl TreeSink for Bounded {
             Some(n) if attrs.len() <= MAX_ATTRS => self.spare.set(n),
             _ => self.over.set(true),
         }
+        // the rest of the chunk is still parsed: don't let it copy attributes about
+        let attrs = if self.over.get() { Vec::new() } else { attrs };
         self.inner.create_element(name, attrs, flags)
     }
 
@@ -173,7 +189,7 @@ fn within_limits(s: &str) -> Option<Html> {
         inner: HtmlTreeSink::new(Html::new_fragment()),
         over: Cell::new(false),
         // source that is not reopened costs less than its own length
-        spare: Cell::new(2 * s.len() + 16),
+        spare: Cell::new(2 * s.len() + SPARE),
     };
     // the parser would drop a U+FEFF at the start of any chunk, not only of the whole source
     let opts = ParseOpts {
@@ -255,6 +271,23 @@ mod tests {
         assert!(within_limits(&format!("<p {}>", names(MAX_ATTRS + 1))).is_none());
         let merged: String = (0..=MAX_ATTRS).map(|i| format!("<html a{i}>")).collect();
         assert!(within_limits(&merged).is_none());
+    }
+
+    #[test]
+    fn attributes_open_together_are_limited() {
+        let names: String = (0..200).map(|i| format!("a{i} ")).collect();
+        // `</<` hides each open `b` from the scan
+        let open =
+            |n: usize| -> String { (0..n).map(|i| format!("<b {names}i={i}></</b>")).collect() };
+        assert!(within_limits(&open(2)).is_some());
+        assert!(within_limits(&open(3)).is_none());
+        // a small entry that reopens a formatting element in each of many short blocks
+        let link = r#"<p><a href="x-dictionary:r:m_en_us1234567:com.apple.dictionary.NOAD">"#;
+        assert!(parse(&format!(
+            "{link}{}</a></p>",
+            "<div class=x>w</div>".repeat(200)
+        ))
+        .is_some());
     }
 
     #[test]
