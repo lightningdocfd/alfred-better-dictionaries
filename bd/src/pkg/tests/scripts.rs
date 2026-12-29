@@ -77,7 +77,7 @@ fn the_ui_runs_bd_after_setup_or_marker_failure_with_an_optional_query() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
-        assert!(!t.0.join(".setup-done").exists());
+        assert!(!t.0.join(".setup-ok").exists());
     }
 }
 
@@ -104,19 +104,21 @@ echo "$1""#,
             assert!(out.status.success(), "{script}: {out:?}");
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), lookup);
         };
+        // left by a setup.sh that reported a failed backup as success
+        std::fs::write(t.0.join(".setup-done"), "").unwrap();
         std::fs::write(t.0.join("fail"), "").unwrap();
         run();
-        assert!(!t.0.join(".setup-done").exists(), "{script}");
+        assert!(!t.0.join(".setup-ok").exists(), "{script}");
         std::fs::remove_file(t.0.join("fail")).unwrap();
         run();
-        assert!(t.0.join(".setup-done").exists(), "{script}");
+        assert!(t.0.join(".setup-ok").exists(), "{script}");
     }
 }
 
 #[test]
 fn a_missing_or_failing_ui_backend_prints_one_error_row_and_stops_the_pulse() {
     let t = Tmp::new();
-    std::fs::write(t.0.join(".setup-done"), "").unwrap();
+    std::fs::write(t.0.join(".setup-ok"), "").unwrap();
     std::fs::write(t.0.join(".dequarantined"), "").unwrap();
     for fails in [false, true] {
         if fails {
@@ -144,7 +146,7 @@ fn the_ui_clears_quarantine_on_bd_even_with_an_existing_marker() {
     let t = Tmp::new();
     let bin = t.0.join("path");
     std::fs::create_dir(&bin).unwrap();
-    std::fs::write(t.0.join(".setup-done"), "").unwrap();
+    std::fs::write(t.0.join(".setup-ok"), "").unwrap();
     std::fs::write(t.0.join(".dequarantined"), "").unwrap();
     std::fs::write(t.0.join("quarantine"), "").unwrap();
     write_program(
@@ -241,4 +243,17 @@ fn setup_never_calls_open_or_defaults() {
 #[test]
 fn the_shipped_workflow_holds_no_applescript() {
     assert!(!std::str::from_utf8(LATEST).unwrap().contains("osascript"));
+}
+
+#[test]
+fn the_lookup_script_runs_bd_when_the_setup_marker_cannot_be_written() {
+    let t = Tmp::new();
+    std::fs::create_dir(t.0.join("path")).unwrap();
+    write_program(&t.0.join("path/touch"), "exit 1");
+    write_program(&t.0.join("setup.sh"), "exit 0");
+    write_program(&t.0.join("bd"), "echo ran");
+    std::fs::write(t.0.join("lookup.sh"), include_str!("../../../../lookup.sh")).unwrap();
+    let out = run_bash(&t.0, &["lookup.sh", "word"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"ran\n");
 }
