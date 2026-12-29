@@ -1,8 +1,9 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{register_import, share_data, storage_id, DataDir};
+use crate::store::{has_namesake, import_id, register_import, share_data, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
+use std::cell::LazyCell;
 use std::path::Path;
 
 /// Whether an import also gives the dictionary its own keyword and hotkey in the workflow.
@@ -19,7 +20,7 @@ pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects)
     import_with_paths(data, wf_dir, dict_path, objects, dict::all_paths)
 }
 
-fn import_with_paths(
+pub(crate) fn import_with_paths(
     data: &DataDir,
     wf_dir: &Path,
     dict_path: &Path,
@@ -32,7 +33,9 @@ fn import_with_paths(
     if dict::is_impostor(&info, dict_path) {
         bail!("{name} claims to be one of Apple's built-in dictionaries but macOS did not install it; nothing was imported");
     }
-    let id = storage_id(data, &info, dict_path)?;
+    let installed = LazyCell::new(installed);
+    let namesake = || has_namesake(&info, dict_path, &installed);
+    let id = import_id(data, &info, dict_path, namesake)?;
     let source = dict::source_of(&info, dict_path)?;
     let body = dict::body_path(dict_path).context("no Body.data in dictionary")?;
 
@@ -57,25 +60,47 @@ fn import_with_paths(
         bail!("{name} has no definitions; nothing was imported");
     }
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
-    // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder keeps
-    // its entry while the name is unchanged and the recorded bundle is no longer installed.
+    // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder, such
+    // as a new edition's, takes the entry, under any name, once the recorded bundle is gone. With
+    // no identifier only the name tells which bundle it was, so the name must be unchanged and no
+    // installed one may share it.
     let may_claim = |recorded: Option<&str>, title_matches: bool| {
-        let renamed = recorded.filter(|r| title_matches && dict::is_renamed_source(&info, r));
+        let renamed = recorded.filter(|r| dict::is_renamed_source(&info, dict_path, r));
         if renamed.is_none()
             && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
         {
             return false;
         }
-        let others: Vec<(String, String)> = installed()
-            .into_iter()
+        // moved or renamed without an identifier: only the name tells which bundle it was
+        if let Some(recorded) = recorded.filter(|_| dict::is_unidentified(&info)) {
+            if !title_matches || namesake() {
+                return false;
+            }
+            // one moved under the same folder name competes by id too, as below
+            if !dict::is_earlier_source(&info, dict_path, recorded) {
+                return true;
+            }
+        }
+        // A numbered id is no bundle's own, so rivals are those with this one's folder-derived
+        // id. The shared `dict` entry belongs to no folder, so only that very id competes for it.
+        let own = if id == dict::UNIDENTIFIED_ID {
+            id.clone()
+        } else {
+            dict::id_of(&info, dict_path)
+        };
+        // a bundle imported from outside the dictionary folders is looked for beside this one
+        let beside = renamed.and_then(|r| dict::old_bundle_beside(dict_path, r));
+        let others: Vec<(String, String)> = installed
+            .iter()
+            .chain(beside.iter())
             .filter_map(|path| {
-                let info = dict::read_info(&path).ok()?;
-                let other = dict::source_of(&info, &path).ok()?;
-                (dict::id_of(&info, &path) == id && other != source)
+                let info = dict::read_info(path).ok()?;
+                let other = dict::source_of(&info, path).ok()?;
+                (dict::id_of(&info, path) == own && other != source)
                     .then(|| (other, dict::name_of(&info)))
             })
             .collect();
-        if let Some(recorded) = renamed {
+        if let Some(recorded) = renamed.filter(|_| !dict::is_unidentified(&info)) {
             return others.iter().all(|(other, _)| other != recorded);
         }
         match others.split_first() {
@@ -85,6 +110,8 @@ fn import_with_paths(
             }
         }
     };
+    // publishing replaces the index that may be the only sign of an older --keep-backup
+    crate::migrate::remember_earlier_keep(data)?;
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
         register_import(data, &name, &id, &source, may_claim, publish)
     })?;
@@ -200,6 +227,24 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn a_re_import_before_the_migration_keeps_an_older_backup() {
+        let root = template_in_tmp("older-backup");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let book = root.join("book.dictionary");
+        appledict::test_bundle(&book, "book", "A Book", "word");
+        import(&data, &root, &book, Objects::Skip).unwrap();
+        let mut index = std::fs::read(data.index("book")).unwrap();
+        index[..8].copy_from_slice(b"BDIDX002");
+        std::fs::write(data.index("book"), index).unwrap();
+        std::fs::create_dir_all(data.file("db")).unwrap();
+        // replaces the only index that shows an older bd kept the database
+        import(&data, &root, &book, Objects::Skip).unwrap();
+        crate::migrate::run(&data, &root, crate::migrate::Backup::Discard).unwrap();
+        assert!(data.file("db").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -531,6 +576,54 @@ mod tests {
         std::fs::remove_dir_all(&v1).unwrap();
         import(&data, &root, &v2, Objects::Skip).unwrap();
         assert_eq!(titles(&data), [("x-a".into(), "Book".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_edition_takes_over_once_the_recorded_bundle_is_gone() {
+        let root = template_in_tmp("new-edition");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let v1 = book(&root, "1e.dictionary", Some("x.a"), "Book (1st)");
+        import(&data, &root, &v1, Objects::Skip).unwrap();
+        let v2 = book(&root, "2e.dictionary", Some("x.a"), "Book (2nd)");
+        // refused while the old one is installed, in the standard folders or beside the new one
+        let elsewhere = root.join("new/2e.dictionary");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        book(&root, "new/2e.dictionary", Some("x.a"), "Book (2nd)");
+        let installed = || vec![v1.clone(), elsewhere.clone()];
+        import_with_paths(&data, &root, &elsewhere, Objects::Skip, installed).unwrap_err();
+        import(&data, &root, &v2, Objects::Skip).unwrap_err();
+        std::fs::remove_dir_all(&v1).unwrap();
+        import(&data, &root, &v2, Objects::Skip).unwrap();
+        assert_eq!(titles(&data), [("x-a".into(), "Book (2nd)".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_old_folder_name_that_opens_the_new_bundle_is_not_a_second_one() {
+        let root = template_in_tmp("case-rename");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let old = book(&root, "book.dictionary", Some("x.a"), "Book");
+        import(&data, &root, &old, Objects::Skip).unwrap();
+        let new = root.join("Book.dictionary");
+        std::fs::rename(&old, &new).unwrap();
+        // a volume that ignores case still opens the old name; elsewhere a link stands in for that
+        if !old.exists() {
+            std::os::unix::fs::symlink(&new, &old).unwrap();
+        }
+        import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_of_the_old_bundle_without_a_body_does_not_block_the_new_one() {
+        let root = template_in_tmp("leftover");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let old = book(&root, "1e.dictionary", Some("x.a"), "Book");
+        import(&data, &root, &old, Objects::Skip).unwrap();
+        std::fs::remove_file(dict::body_path(&old).unwrap()).unwrap();
+        let new = book(&root, "2e.dictionary", Some("x.a"), "Book");
+        import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
