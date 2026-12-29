@@ -10,7 +10,8 @@
 //!    50 same as 60, allowing typos (fewer edits first)
 //!    40-48 every query word occurs in the definition text (+2 per query word that is a title word);
 //!          ties: the result line holds the query as written, then all its content words, then
-//!          neither; then common words before names and places; then the shorter definition
+//!          neither; then common words before names and places; then the shorter definition.
+//!          Every entry holding all the words is ranked, however many there are.
 //!    20-39 some of the query words occur (only when nothing better exists)
 //! Tiers below 50 are comparable only within one dictionary (`lookup` takes turns between them).
 //! A query without letters or digits (`€`) finds only the entries titled exactly that.
@@ -394,22 +395,46 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
             for l in it {
                 acc.retain(|d| l.binary_search(d).is_ok());
             }
-            for doc in acc.into_iter().take(CANDIDATE_CAP) {
-                if !best.contains_key(&doc) {
-                    let tt = tokens(ix.doc(doc).title);
-                    let mut uniq: Vec<&String> = qt
-                        .iter()
-                        .filter(|q| tt.contains(q) && !STOPWORDS.contains(&q.as_str()))
-                        .collect();
+            // Every match is ranked: a cut by doc id would hide better entries further on. Only
+            // titles the index says hold a query word are tokenized, and only the top keys kept.
+            let words: Vec<&String> = qt
+                .iter()
+                .filter(|q| !STOPWORDS.contains(&q.as_str()))
+                .collect();
+            let mut titled: Vec<u32> = vec![];
+            for q in &words {
+                let docs = head_docs(&head, q, false);
+                titled.extend(docs.into_iter().filter(|d| d.1).map(|d| d.0));
+            }
+            titled.sort_unstable();
+            let mut keys: Vec<(u64, u32)> = vec![];
+            for doc in acc {
+                if best.contains_key(&doc) {
+                    continue;
+                }
+                let d = ix.doc(doc);
+                let mut named = 0;
+                if titled.binary_search(&doc).is_ok() {
+                    let tt = tokens(d.title);
+                    let mut uniq: Vec<&&String> = words.iter().filter(|q| tt.contains(q)).collect();
                     uniq.sort();
                     uniq.dedup();
-                    let named = uniq.len().min(4) as u64;
-                    let line = line_match(ix.shown(doc).subtitle, &qt);
-                    let size = ix.doc(doc).size;
-                    let common = !ix.doc(doc).title.starts_with(char::is_uppercase);
-                    let key = mk_full_key(T_FULL + named * 2, line, common, size, doc);
-                    put(ix, &mut best, doc, key);
+                    named = uniq.len().min(4) as u64;
                 }
+                let line = line_match(ix.shown(doc).subtitle, &qt);
+                let common = !d.title.starts_with(char::is_uppercase);
+                let key = mk_full_key(T_FULL + named * 2, line, common, d.size, doc);
+                // `put` drops untitled entries, so they must not take a place among the kept
+                if !d.title.trim().is_empty() {
+                    keys.push((key, doc));
+                }
+            }
+            if keys.len() > limit {
+                keys.select_nth_unstable_by_key(limit, |k| std::cmp::Reverse(k.0));
+                keys.truncate(limit);
+            }
+            for (key, doc) in keys {
+                put(ix, &mut best, doc, key);
             }
         }
     }
