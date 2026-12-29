@@ -162,7 +162,7 @@ fn a_new_index_published_since_the_damaged_one_was_opened_is_kept() {
 fn a_recent_upgrade_failure_is_shown_not_retried() {
     let data = data_with_good_dict();
     add_broken_dict(&data);
-    std::fs::write(Job::Migrate.failed_path(&data), "disk full").unwrap();
+    crate::retry::record_migrate_failure(&data, "disk full").unwrap();
     let started = RefCell::new(vec![]);
     let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
     let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
@@ -496,4 +496,21 @@ fn a_definition_that_reads_like_the_failure_keeps_its_index() {
 
 fn defn_of(word: &str) -> String {
     format!(r#"<d:entry d:title="{word}">{word}</d:entry>"#)
+}
+
+#[test]
+fn an_upgrade_failure_another_bd_recorded_does_not_delay_the_rebuild() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    // bd 0.12.2 and earlier wrote the reason alone; later versions put their own first
+    for marker in ["invalid gzip header", "bd 0.0.1: invalid gzip header"] {
+        std::fs::write(Job::Migrate.failed_path(&data), marker).unwrap();
+        assert!(!crate::pack::needs_reimport(&data, "bad"), "{marker}");
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert_eq!(*started.borrow(), [Job::Migrate], "{marker}");
+        assert!(titles(&v).iter().any(|t| t.starts_with("Upgrading your")));
+    }
+    std::fs::remove_dir_all(data.path()).unwrap();
 }

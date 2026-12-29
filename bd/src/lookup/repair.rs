@@ -2,7 +2,7 @@
 //! while it runs or after it fails.
 use super::rows::{message, message_rerun};
 use super::Spawn;
-use crate::retry::{migrate_crashed, setup_attempt, MIGRATE_RETRY_SECS};
+use crate::retry::{migrate_crashed, recent_migrate_failure, setup_attempt};
 use crate::store::{modified_within, DataDir, DictRef, Job};
 use serde_json::{json, Value};
 
@@ -77,12 +77,8 @@ pub(super) enum Repair {
 
 /// Start the upgrade of broken indexes, unless one failed recently (then say why, and retry later).
 pub(super) fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
-    let failed = Job::Migrate.failed_path(data);
-    match std::fs::read_to_string(&failed) {
-        Ok(why) if modified_within(&failed, MIGRATE_RETRY_SECS) => {
-            return Repair::Failed(why.trim().to_string());
-        }
-        _ => {}
+    if let Some(why) = recent_migrate_failure(data) {
+        return Repair::Failed(why);
     }
     if migrate_crashed(data) {
         return Repair::Failed("The upgrade stopped before it finished".to_string());

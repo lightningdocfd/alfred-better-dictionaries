@@ -2,7 +2,7 @@
 use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
-use crate::retry::{end_migration, start_migration};
+use crate::retry::{end_migration, record_migrate_failure, start_migration};
 use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
@@ -73,7 +73,7 @@ fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()>
         }
         Err(e) => {
             ui::log_line(data, &format!("MIGRATE ERROR: {e:?}"));
-            let _ = std::fs::write(Job::Migrate.failed_path(data), format!("{e}"));
+            let _ = record_migrate_failure(data, &e.to_string());
             ui::notify(data, "Upgrade failed", &format!("{e}"));
         }
     }

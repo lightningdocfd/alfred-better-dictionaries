@@ -6,6 +6,23 @@ use std::path::PathBuf;
 /// A failed upgrade is not retried for this long.
 pub const MIGRATE_RETRY_SECS: u64 = 600;
 
+/// Starts `migrate.failed`, naming the bd that wrote it: what one version could not convert says
+/// nothing about another.
+const FAILED_BY: &str = concat!("bd ", env!("CARGO_PKG_VERSION"), ": ");
+
+/// Record why a migration failed.
+pub fn record_migrate_failure(data: &DataDir, why: &str) -> anyhow::Result<()> {
+    write_atomic(&Job::Migrate.failed_path(data), format!("{FAILED_BY}{why}"))
+}
+
+/// Why a migration by this version failed, if it did so too recently to try again.
+pub fn recent_migrate_failure(data: &DataDir) -> Option<String> {
+    let failed = Job::Migrate.failed_path(data);
+    let text = std::fs::read_to_string(&failed).ok()?;
+    let why = text.strip_prefix(FAILED_BY)?;
+    modified_within(&failed, MIGRATE_RETRY_SECS).then(|| why.trim().to_string())
+}
+
 /// Marker a migration leaves while it runs, holding how many runs before it never finished.
 fn migrate_tried(data: &DataDir) -> PathBuf {
     data.file("migrate.tried")

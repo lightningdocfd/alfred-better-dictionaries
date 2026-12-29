@@ -106,10 +106,7 @@ pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
     let rebuildable = File::open(data.pack(id)).is_ok() || data.legacy_html(id).is_dir();
     !rebuildable
         || crate::retry::migrate_crashed(data)
-        || crate::store::modified_within(
-            &crate::store::Job::Migrate.failed_path(data),
-            crate::retry::MIGRATE_RETRY_SECS,
-        )
+        || crate::retry::recent_migrate_failure(data).is_some()
 }
 
 /// Delete temp files a crashed build left in the dictionary's folder. Callers hold the
