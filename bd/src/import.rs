@@ -116,7 +116,7 @@ fn import_with_paths(
                 "; run .dict-import again"
             };
             let why = format!("{e:#}").replace('\n', " ");
-            detail += &format!(", but its keyword could not be added: {why}{retry}");
+            detail += &format!(", but the workflow could not be updated: {why}{retry}");
         }
     }
     ui::notify(data, &title, &detail);
@@ -587,7 +587,7 @@ mod tests {
             // a folder where a file belongs stops even root, unlike a read-only mode
             std::fs::create_dir(root.join(&blocked)).unwrap();
             let line = import(&data, &root, &a, Objects::Create).unwrap();
-            assert!(line.contains("keyword could not be added"), "{line}");
+            assert!(line.contains("workflow could not be updated"), "{line}");
             assert!(line.contains(".dict-import again"), "{line}");
             assert_eq!(titles(&data).len(), 1);
             assert_eq!(std::fs::read(&plist).unwrap(), before);
