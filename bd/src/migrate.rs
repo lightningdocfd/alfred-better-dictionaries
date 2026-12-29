@@ -1,4 +1,8 @@
 //! `bd migrate`: bring every imported dictionary to the current pack-and-index layout.
+mod empty_id;
+
+pub use empty_id::adopt as adopt_empty_id;
+
 use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
@@ -135,6 +139,7 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
 /// Upgrade every dictionary, carrying on past a failed one so it cannot hold the others back;
 /// the failures are reported together at the end.
 fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
+    adopt_empty_id(data, wf_dir)?;
     let mut done_any = false;
     let mut failed = vec![];
     for id in &imported_ids(data)? {

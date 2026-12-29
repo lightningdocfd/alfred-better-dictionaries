@@ -311,6 +311,8 @@ fn execute(command: Command) -> Result<()> {
             |dest| {
                 let data = env::data_dir(dest)?;
                 let upgrading = prepare_upgrade(&data, backup)?;
+                // before the graph is patched, which converts only a search that names an id
+                migrate::adopt_empty_id(&data, dest)?;
                 Ok((data, upgrading))
             },
             |dest, (data, _upgrading)| {
