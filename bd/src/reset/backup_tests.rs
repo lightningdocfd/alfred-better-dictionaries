@@ -14,10 +14,10 @@ fn setup_replaces_a_backup_that_does_not_parse_and_keeps_a_copy() {
         // a live graph that could not be reset to never becomes the backup
         std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
         std::fs::write(&backup, bad).unwrap();
-        save_original(&wf).unwrap();
+        save_original(&wf, true).unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), bad);
         std::fs::write(wf.join("info.plist"), original()).unwrap();
-        save_original(&wf).unwrap();
+        save_original(&wf, true).unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), bad);
     }
@@ -58,7 +58,7 @@ fn a_new_backup_has_no_imported_dictionaries() {
             Some(torn) => std::fs::write(&backup, torn).unwrap(),
             None => std::fs::remove_file(&backup).unwrap(),
         }
-        save_original(&wf).unwrap();
+        save_original(&wf, true).unwrap();
         let saved = std::fs::read_to_string(&backup).unwrap();
         assert!(saved.contains(&both));
         assert!(others.iter().all(|uid| saved.contains(uid)));
@@ -83,7 +83,7 @@ fn setup_replaces_a_backup_that_reset_would_refuse_and_keeps_a_copy() {
     });
     graph::write_plist(&backup, &Value::Dictionary(broken)).unwrap();
     let bad = std::fs::read(&backup).unwrap();
-    save_original(&wf).unwrap();
+    save_original(&wf, true).unwrap();
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
     assert_eq!(
         std::fs::read(wf.join("info.plist.orig.damaged")).unwrap(),
@@ -94,7 +94,7 @@ fn setup_replaces_a_backup_that_reset_would_refuse_and_keeps_a_copy() {
     let torn = foreign.replace(graph::LOOKUP_DISPATCH, "gone");
     for theirs in [&foreign, &torn] {
         std::fs::write(&backup, theirs).unwrap();
-        save_original(&wf).unwrap();
+        save_original(&wf, true).unwrap();
         assert_eq!(&std::fs::read_to_string(&backup).unwrap(), theirs);
     }
     // one that names no workflow is damaged: it is replaced, but never without a copy
@@ -104,7 +104,7 @@ fn setup_replaces_a_backup_that_reset_would_refuse_and_keeps_a_copy() {
         original().replace("<string>com.example.bd</string>", "<integer>1</integer>"),
     ] {
         std::fs::write(&backup, &nameless).unwrap();
-        save_original(&wf).unwrap();
+        save_original(&wf, true).unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), nameless);
     }
@@ -113,7 +113,7 @@ fn setup_replaces_a_backup_that_reset_would_refuse_and_keeps_a_copy() {
     let old = include_str!("../../testdata/info-0.11.0.plist")
         .replace("mr.pennyworth.betterDicts", "com.example.bd");
     std::fs::write(&backup, old).unwrap();
-    save_original(&wf).unwrap();
+    save_original(&wf, true).unwrap();
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
     assert!(!kept.exists());
     run(&data, &wf).unwrap();
