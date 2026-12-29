@@ -457,7 +457,8 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
 
 /// Check an import's storage id against the registry under its lock, run `publish`, and only
 /// then record the entry, so a failed publish leaves no entry. `may_claim` is given the source an
-/// entry of the same id records (none for a legacy entry) and the title it records, and says whether this source may take it over.
+/// entry of the same id records (none for a legacy entry) and the title it records, and says
+/// whether this source may take it over.
 pub fn register_import(
     data: &DataDir,
     title: &str,
