@@ -11,7 +11,7 @@ pub(super) fn uid_of(o: &Value) -> Option<String> {
 }
 
 /// Remove objects with their canvas metadata and all incoming and outgoing connections.
-pub(super) fn remove_objects(root: &mut Dictionary, removed: &[&str]) {
+pub(crate) fn remove_objects(root: &mut Dictionary, removed: &[&str]) {
     if let Some(Value::Array(objects)) = root.get_mut("objects") {
         objects.retain(|o| !uid_of(o).is_some_and(|uid| removed.contains(&uid.as_str())));
     }
@@ -74,7 +74,7 @@ pub(super) fn connection(destination: &str, modifiers: i64) -> Value {
     Value::Dictionary(c)
 }
 
-pub(super) fn connects_to(c: &Value, destination: &str) -> bool {
+pub(crate) fn connects_to(c: &Value, destination: &str) -> bool {
     c.as_dictionary()
         .and_then(|c| c.get("destinationuid"))
         .and_then(Value::as_string)

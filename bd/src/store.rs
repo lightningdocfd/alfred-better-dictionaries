@@ -7,6 +7,9 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod identity;
+pub use identity::{has_namesake, import_id, storage_id};
+
 /// The folder holding every imported dictionary, its caches, locks and logs.
 /// Never empty, so a missing setting cannot turn into paths at the filesystem root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,12 +143,16 @@ pub fn write_atomic_with(
 }
 
 /// Replace `to` with a copy of `from` through a temp file and a rename, so a reader (or a running
-/// script) never sees it half-written; a failure leaves `to` as it was.
+/// script) never sees it half-written; a failure leaves `to` as it was. The copy is synced first,
+/// so a power cut cannot leave `to` empty or torn.
 pub fn copy_atomic(from: &Path, to: &Path) -> Result<()> {
     let tmp = temp_path(to);
     let res = std::fs::copy(from, &tmp)
         .with_context(|| format!("copying {}", from.display()))
         .and_then(|_| {
+            File::open(&tmp)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("syncing {}", tmp.display()))?;
             std::fs::rename(&tmp, to).with_context(|| format!("replacing {}", to.display()))
         });
     if res.is_err() {
@@ -363,7 +370,7 @@ fn registry_path(data: &DataDir) -> PathBuf {
 
 /// The registry; a missing file is an empty one, an unreadable or malformed one is an error
 /// (so a damaged list is reported, never silently replaced).
-fn read_registry(data: &DataDir) -> Result<Value> {
+pub fn read_registry(data: &DataDir) -> Result<Value> {
     let path = registry_path(data);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -426,31 +433,6 @@ pub fn update_registry<T>(
 /// True if the registry file exists, whatever it holds.
 pub fn has_registry(data: &DataDir) -> bool {
     registry_path(data).is_file()
-}
-
-/// The storage id for the bundle at `path`: [`dict::id_of`], except that a bundle without an
-/// identifier keeps the shared `dict` entry an earlier import of it made.
-pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
-    if dict::is_unidentified(info) {
-        let registry = read_registry(data)?;
-        let legacy = registry["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["arg"] == dict::UNIDENTIFIED_ID);
-        if let Some(item) = legacy {
-            let same = match item["source"].as_str() {
-                None => item["title"] == dict::name_of(info),
-                Some(s) => {
-                    s == dict::source_of(info, path)? || dict::is_earlier_source(info, path, s)
-                }
-            };
-            if same {
-                return Ok(dict::UNIDENTIFIED_ID.to_string());
-            }
-        }
-    }
-    Ok(dict::id_of(info, path))
 }
 
 /// Check an import's storage id against the registry under its lock, run `publish`, and only
