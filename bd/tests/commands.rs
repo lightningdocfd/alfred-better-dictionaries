@@ -337,13 +337,14 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// Wait for the upgrade a lookup started in the background: its results, then its lock.
-fn wait_for_upgrade(s: &Sandbox) {
+fn wait_for_upgrade(s: &Sandbox, release: &str) {
     let done = (0..1000).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(10));
         titles(&s.json(&["lookup", "glimmerwick"])) == ["glimmerwick"]
             && std::fs::File::open(s.path("data/migrate.lock")).is_ok_and(|f| f.try_lock().is_ok())
     });
-    assert!(done, "the upgrade did not finish");
+    let last = || s.json(&["lookup", "glimmerwick"]);
+    assert!(done, "{release}: the upgrade did not finish: {}", last());
 }
 
 /// Data written by real earlier releases (see `testdata/releases/README.md`), not by this code.
@@ -361,6 +362,7 @@ fn data_written_by_earlier_releases_is_searched_and_reimported() {
         ("0.9.0", true, true), // one gzip member per definition, BDIDX002, no `source`
         ("0.10.0", true, false), // a pack with no generation id, BDIDX005
         ("0.12.0", false, false), // BDIDX006 without a checksum trailer or a pack generation id
+        ("0.12.1", false, false), // with both
     ] {
         let s = Sandbox::new();
         let old = Path::new(RELEASES).join(release);
@@ -373,7 +375,7 @@ fn data_written_by_earlier_releases_is_searched_and_reimported() {
                 titles(&first)[0].starts_with("Upgrading your"),
                 "{release}: {first}"
             );
-            wait_for_upgrade(&s);
+            wait_for_upgrade(&s, release);
         }
         // an exact title and an inflected form
         for (query, title, text) in [
@@ -414,6 +416,15 @@ fn data_written_by_earlier_releases_is_searched_and_reimported() {
         let before = inode();
         s.json(&["lookup", "glimmerwick"]);
         assert_eq!(inode(), before, "{release}");
+
+        // the pack's generation id still vouches for it when its index has to be rebuilt
+        if release == "0.12.1" {
+            std::fs::remove_file(s.path("data").join(&index)).unwrap();
+            let out = s.bd(&["migrate"]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(file(&s, &index), original(&index));
+            assert!(!s.path("data").join(ID).join("defs.pack.damaged").exists());
+        }
 
         let out = s.bd(&["import", &bundle]);
         assert!(out.status.success(), "{release}: {out:?}");
