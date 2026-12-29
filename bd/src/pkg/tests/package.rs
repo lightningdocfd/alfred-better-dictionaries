@@ -1,6 +1,6 @@
 //! `bd package`.
 use super::*;
-use crate::pkg::export::{check_package_out, empty_out};
+use crate::pkg::export::{check_package_out, empty_out, PACKAGE_MARKER};
 
 #[test]
 fn package_exports_the_ui_and_stock_graph_without_the_pane_or_local_searches() {
@@ -52,11 +52,19 @@ fn package_never_empties_the_checkout_or_an_unrelated_folder() {
     let t = Tmp::new();
     let repo = make_repo(&t.0, "new");
     for out in [repo.clone(), t.0.clone()] {
-        assert!(package(&repo, &out).is_err());
+        // with the marker, only the check for the checkout itself can refuse
+        std::fs::write(out.join(PACKAGE_MARKER), "").unwrap();
+        let error = package(&repo, &out).err().map(|e| e.to_string());
         assert!(
             repo.join("lookup.sh").exists(),
             "{} was emptied",
             out.display()
+        );
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.ends_with("it holds the repository")),
+            "{error:?}"
         );
     }
     let unrelated = t.0.join("documents");
