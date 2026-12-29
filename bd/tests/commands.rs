@@ -414,7 +414,8 @@ fn data_written_by_earlier_releases_is_searched_and_reimported() {
                 .ino()
         };
         let before = inode();
-        s.json(&["lookup", "glimmerwick"]);
+        let again = s.json(&["lookup", "glimmerwick"]);
+        assert_eq!(titles(&again), ["glimmerwick"], "{release}: {again}");
         assert_eq!(inode(), before, "{release}");
 
         // the pack's generation id still vouches for it when its index has to be rebuilt
@@ -422,8 +423,13 @@ fn data_written_by_earlier_releases_is_searched_and_reimported() {
             std::fs::remove_file(s.path("data").join(&index)).unwrap();
             let out = s.bd(&["migrate"]);
             assert!(out.status.success(), "{out:?}");
-            assert_eq!(file(&s, &index), original(&index));
+            assert!(s.path("data").join(&index).exists(), "{out:?}");
+            assert_eq!(file(&s, &pack), original(&pack));
             assert!(!s.path("data").join(ID).join("defs.pack.damaged").exists());
+            let out = s.json(&["lookup", "snorbitted"]);
+            assert_eq!(titles(&out), ["snorbit"], "{out}");
+            let subtitle = out["items"][0]["subtitle"].as_str().unwrap();
+            assert!(subtitle.contains("fold a map"), "{out}");
         }
 
         let out = s.bd(&["import", &bundle]);
