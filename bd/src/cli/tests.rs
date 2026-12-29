@@ -150,6 +150,17 @@ fn the_removed_text_view_is_not_a_subcommand() {
 }
 
 #[test]
+fn the_usage_line_names_every_subcommand() {
+    let (_, names) = USAGE.split_once('<').unwrap();
+    let names: Vec<&str> = names.split_once('>').unwrap().0.split('|').collect();
+    let all = "import list-unimported migrate setup prepare-workflow search lookup ui \
+               factory-reset prune package upgrade say-ipa version";
+    for name in all.split_whitespace() {
+        assert!(names.contains(&name), "{name} is missing from {USAGE}");
+    }
+}
+
+#[test]
 fn an_empty_data_argument_means_the_default_folder() {
     assert_eq!(
         parsed(&["lookup", "word", ""]).unwrap(),
