@@ -59,21 +59,42 @@ pub(super) fn replace_dir(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn swap_dir(new: &Path, to: &Path, _old: &Path) -> std::io::Result<()> {
+fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let new = std::ffi::CString::new(new.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let from = std::ffi::CString::new(new.as_os_str().as_bytes())?;
+    let dest = std::ffi::CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: Both paths are valid NUL-terminated strings.
-    let status = unsafe { libc::renamex_np(new.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
-    if status == 0 {
+    let status = unsafe { libc::renamex_np(from.as_ptr(), dest.as_ptr(), libc::RENAME_SWAP) };
+    let swapped = if status == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
-    }
+    };
+    or_two_renames(swapped, new, to, old)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
+use two_renames as swap_dir;
+
+/// Fall back to two renames when the volume cannot swap (exFAT, SMB and the like).
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn or_two_renames(
+    swapped: std::io::Result<()>,
+    new: &Path,
+    to: &Path,
+    old: &Path,
+) -> std::io::Result<()> {
+    match swapped {
+        // ENOTSUP is what renamex_np(2) documents; EINVAL covers a rejected flag.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {
+            two_renames(new, to, old)
+        }
+        other => other,
+    }
+}
+
+/// Replace `to` with `new` by way of `old`, from which `replace_dir` recovers after a crash.
+fn two_renames(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
     std::fs::rename(to, old)?;
     if let Err(e) = std::fs::rename(new, to) {
         let _ = std::fs::rename(old, to);

@@ -1,6 +1,6 @@
 //! Replacing an installed folder and removing retired files.
 use super::*;
-use crate::pkg::files::remove_entry;
+use crate::pkg::files::{or_two_renames, remove_entry};
 
 #[test]
 fn a_retry_after_a_stop_between_the_renames_keeps_the_installed_ui() {
@@ -53,4 +53,36 @@ fn only_a_missing_file_counts_as_already_removed() {
     assert!(remove_entry(&file.join("inside")).is_err());
     remove_entry(&file).unwrap();
     assert!(!file.exists());
+}
+
+/// Stands in for a `renamex_np` failure, which no Linux file system can produce.
+fn swap_fails_with(errno: i32) -> (Tmp, std::io::Result<()>) {
+    let t = Tmp::new();
+    let (new, to) = (t.0.join("ui.new"), t.0.join("ui"));
+    for (dir, text) in [(&new, "new"), (&to, "installed")] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("ui.sh"), text).unwrap();
+    }
+    let swapped = Err(std::io::Error::from_raw_os_error(errno));
+    let result = or_two_renames(swapped, &new, &to, &t.0.join("ui.old"));
+    (t, result)
+}
+
+#[test]
+fn a_volume_that_cannot_swap_folders_still_gets_the_new_one() {
+    for errno in [libc::ENOTSUP, libc::EINVAL] {
+        let (t, result) = swap_fails_with(errno);
+        result.unwrap();
+        let installed = std::fs::read_to_string(t.0.join("ui/ui.sh")).unwrap();
+        assert_eq!(installed, "new");
+        assert!(!t.0.join("ui.new").exists() && !t.0.join("ui.old").exists());
+    }
+}
+
+#[test]
+fn any_other_swap_failure_is_reported_and_keeps_the_installed_folder() {
+    let (t, result) = swap_fails_with(libc::EACCES);
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EACCES));
+    let installed = std::fs::read_to_string(t.0.join("ui/ui.sh")).unwrap();
+    assert_eq!(installed, "installed");
 }
