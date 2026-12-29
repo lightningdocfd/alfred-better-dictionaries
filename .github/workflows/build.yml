@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -17,8 +16,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A pull request branch is also a push. Its push run skips every job, so CI runs once;
+  # a trigger filter would have to name the default branch, and would break if renamed.
   lint:
     name: Lint (ubuntu-latest)
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -48,6 +50,7 @@ jobs:
 
   test:
     name: Test (ubuntu-latest)
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -68,6 +71,7 @@ jobs:
 
   deny:
     name: Dependency audit
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -81,6 +85,7 @@ jobs:
 
   shellcheck:
     name: ShellCheck
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
