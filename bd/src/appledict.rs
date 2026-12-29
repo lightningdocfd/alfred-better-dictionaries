@@ -56,12 +56,27 @@ fn inflate(comp: &[u8], cap: u64) -> Result<Vec<u8>> {
 /// Keep one definition, taking from `remaining` what it holds beyond the inflated bytes already
 /// counted. Without this, millions of tiny records would use many times the total cap.
 fn keep(bytes: &[u8], remaining: &mut u64, out: &mut Vec<String>) -> Result<()> {
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    // Replacing invalid UTF-8 never shortens the text, and can triple it.
-    let extra = DEFINITION_OVERHEAD + (text.len() - bytes.len()) as u64;
+    // Replacing invalid UTF-8 never shortens the text, and can triple it, so the decoded length
+    // is charged before the text is allocated.
+    let replacement = char::REPLACEMENT_CHARACTER;
+    let len: usize = bytes
+        .utf8_chunks()
+        .map(|c| match c.invalid() {
+            [] => c.valid().len(),
+            _ => c.valid().len() + replacement.len_utf8(),
+        })
+        .sum();
+    let extra = DEFINITION_OVERHEAD + (len - bytes.len()) as u64;
     *remaining = remaining
         .checked_sub(extra)
         .context("the definitions are too many or too large together")?;
+    let mut text = String::with_capacity(len);
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(replacement);
+        }
+    }
     out.push(text);
     Ok(())
 }
@@ -438,6 +453,20 @@ mod tests {
         let total = 2000;
         let err = format!("{:#}", parse(&d, Caps { total, ..CAPS }).unwrap_err());
         assert!(err.contains("together"), "{err}");
+    }
+
+    #[test]
+    fn replaced_text_is_sized_before_it_is_allocated() {
+        // lone bytes, a cut-off sequence, a surrogate and valid text around them
+        let bytes = b"a\xff\xfe b\xe2\x82 \xed\xa0\x80 \xc3\xa9 \xf0\x9f";
+        let mut out = Vec::new();
+        let mut remaining = 1000;
+        keep(bytes, &mut remaining, &mut out).unwrap();
+        assert_eq!(out[0], String::from_utf8_lossy(bytes));
+        // no spare capacity, which the budget would not count
+        assert_eq!(out[0].capacity(), out[0].len());
+        let extra = (out[0].len() - bytes.len()) as u64;
+        assert_eq!(remaining, 1000 - DEFINITION_OVERHEAD - extra);
     }
 
     #[test]
