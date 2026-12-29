@@ -25,36 +25,51 @@ pub fn stop(data: &DataDir, wf_dir: &Path) {
         .chain(list_pids().into_iter().filter(|p| Some(*p) != recorded))
     {
         // only a recorded pid may be known by the path it was started from
-        let started = [executable.clone(), wf_dir.join(SERVER)];
-        let started = if recorded == Some(pid) {
-            &started[..]
-        } else {
-            &[]
-        };
-        if is_ours(pid, &executable, started, &databases) {
+        let folder = (recorded == Some(pid)).then_some(wf.as_path());
+        if is_ours(pid, &executable, folder, &databases) {
             // SAFETY: A positive PID targets one process.
             unsafe { libc::kill(pid, SIGTERM) };
         }
     }
 }
 
-/// True if `pid` serves one of `databases` and its executable is `executable` now, or was started
-/// as one of `started`: a moved or deleted binary no longer has its old path. A relative start
-/// path never counts, since it does not say which folder it was in.
-fn is_ours(pid: c_int, executable: &Path, started: &[PathBuf], databases: &[PathBuf]) -> bool {
+/// True if `pid` serves one of `databases` and its executable is `executable` now, or, given
+/// `folder`, was started as the server in it: a moved or deleted binary no longer has its old path.
+fn is_ours(pid: c_int, executable: &Path, folder: Option<&Path>, databases: &[PathBuf]) -> bool {
     let here = || executable_path(pid).as_deref() == Some(executable);
     let at_path = pid > 0 && here();
-    if pid <= 0 || (!at_path && started.is_empty()) {
+    if pid <= 0 || (!at_path && folder.is_none()) {
         return false;
     }
-    arguments(pid).is_some_and(|(launched, args)| {
-        uses_database(&args, databases)
-            && (launched.starts_with(b"/")
-                && started
-                    .iter()
-                    .any(|path| path.as_os_str().as_bytes() == launched)
-                || at_path && here())
-    })
+    verified(|| arguments(pid), || at_path && here(), folder, databases)
+}
+
+/// Judge what `read` reports for a process, then look at the process again, by `read` or `here`:
+/// the checks take time, in which its pid may have passed to another one.
+fn verified(
+    mut read: impl FnMut() -> Option<Arguments>,
+    here: impl FnOnce() -> bool,
+    folder: Option<&Path>,
+    databases: &[PathBuf],
+) -> bool {
+    let Some(seen) = read() else {
+        return false;
+    };
+    uses_database(&seen.1, databases)
+        && (folder.is_some_and(|folder| started_in(&seen.0, folder))
+            && read().as_ref() == Some(&seen)
+            || here())
+}
+
+/// True if `launched` is an absolute path, through any links, to the server in `folder`, which
+/// is canonical. A relative path never counts, since it does not say which folder it was in.
+fn started_in(launched: &[u8], folder: &Path) -> bool {
+    let path = Path::new(OsStr::from_bytes(launched));
+    path.is_absolute()
+        && path.file_name().is_some_and(|name| name == SERVER)
+        && path
+            .parent()
+            .is_some_and(|parent| parent.canonicalize().is_ok_and(|p| p == folder))
 }
 
 /// True if `pid` runs a program called `name`, by its file now or by the name it was started
@@ -116,8 +131,10 @@ fn read_sysctl(mut mib: impl AsMut<[c_int]>, bytes: &mut [u8]) -> Option<usize> 
     (err == 0 && size <= bytes.len()).then_some(size)
 }
 
-/// The path a PID's program was started from, as given then, and its arguments.
-fn arguments(pid: c_int) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+/// The path a program was started from, as given then, and its arguments.
+type Arguments = (Vec<u8>, Vec<Vec<u8>>);
+
+fn arguments(pid: c_int) -> Option<Arguments> {
     let mut limit = [0; size_of::<c_int>()];
     read_sysctl([CTL_KERN, KERN_ARGMAX], &mut limit)?;
     let mut bytes = vec![0; usize::try_from(c_int::from_ne_bytes(limit)).ok()?];
@@ -164,6 +181,7 @@ fn uses_database(args: &[Vec<u8>], databases: &[PathBuf]) -> bool {
 mod tests {
     use super::*;
     use std::io::BufRead;
+    use std::os::unix::ffi::OsStringExt;
 
     struct Child(std::process::Child);
 
@@ -217,15 +235,22 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let data = DataDir::create(root.join("data")).unwrap();
         let executable = root.join(SERVER);
-        for moved in [Some(root.join("old server")), None] {
-            let mut child = serve(&executable, &data.file("db"));
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let moves = [Some(root.join("old server")), None];
+        let launches = [executable.clone(), link.join(SERVER)];
+        for (launch, moved) in launches
+            .iter()
+            .flat_map(|launch| moves.iter().map(move |moved| (launch, moved)))
+        {
+            let mut child = serve(launch, &data.file("db"));
             // macOS kills a program that is moved or deleted while it is still starting
             let mut started = String::new();
             let output = child.0.stdout.as_mut().unwrap();
             std::io::BufReader::new(output)
                 .read_line(&mut started)
                 .unwrap();
-            match &moved {
+            match moved {
                 Some(to) => std::fs::rename(&executable, to).unwrap(),
                 None => std::fs::remove_file(&executable).unwrap(),
             }
@@ -233,10 +258,13 @@ mod tests {
             // without the pid record, the path it was started from is not enough
             std::fs::write(data.file("server.pid"), "0").unwrap();
             stop(&data, &root);
-            assert!(!exits(&mut child), "unrecorded, moved to {moved:?}");
+            assert!(
+                !exits(&mut child),
+                "unrecorded, {launch:?} moved to {moved:?}"
+            );
             std::fs::write(data.file("server.pid"), pid.to_string()).unwrap();
             stop(&data, &root);
-            assert!(exits(&mut child), "recorded, moved to {moved:?}");
+            assert!(exits(&mut child), "recorded, {launch:?} moved to {moved:?}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -263,11 +291,50 @@ mod tests {
         let pid = child.0.id() as c_int;
         let launched = arguments(pid).unwrap().0;
         assert_eq!(launched, relative.as_os_str().as_bytes());
+        // the path would name the server in our own folder, were it resolved from here
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         let elsewhere = root.join("elsewhere");
         let databases = std::slice::from_ref(&database);
-        assert!(!is_ours(pid, &elsewhere, &[relative], databases));
+        assert!(!is_ours(pid, &elsewhere, Some(&here), databases));
         drop(child);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_start_path_must_name_the_server_in_the_folder() {
+        let root = std::env::temp_dir().join(format!("bd-start-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let link = root.join("other").join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let started = |path: PathBuf| started_in(path.as_os_str().as_bytes(), &root);
+        assert!(started(link.join(SERVER)));
+        assert!(!started(link.join("another program")));
+        assert!(!started(root.join("other").join(SERVER)));
+        assert!(!started(root.join("missing").join(SERVER)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_process_that_changed_while_it_was_checked_is_not_identified() {
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        let database = folder.join("db");
+        let server = |database: &Path| {
+            let args = [b"server".as_slice(), b"--db-path"]
+                .into_iter()
+                .chain([database.as_os_str().as_bytes()])
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>();
+            Some((folder.join(SERVER).into_os_string().into_vec(), args))
+        };
+        let judge = |second: Option<Arguments>| {
+            let mut reads = [server(&database), second].into_iter();
+            let databases = std::slice::from_ref(&database);
+            verified(|| reads.next().unwrap(), || false, Some(&folder), databases)
+        };
+        assert!(judge(server(&database)));
+        assert!(!judge(server(&folder.join("another"))));
+        assert!(!judge(None));
     }
 
     #[test]
@@ -304,13 +371,12 @@ mod tests {
         assert!(!is_ours(
             pid,
             &other_executable,
-            std::slice::from_ref(&other_executable),
+            Some(&other),
             std::slice::from_ref(&database)
         ));
-        let started = std::slice::from_ref(&executable);
-        assert!(!is_ours(pid, &executable, started, &[other.join("db")]));
+        assert!(!is_ours(pid, &executable, Some(&root), &[other.join("db")]));
         assert!(
-            is_ours(pid, &executable, &[], std::slice::from_ref(&database)),
+            is_ours(pid, &executable, None, std::slice::from_ref(&database)),
             "path {:?}, arguments {:?}",
             executable_path(pid),
             arguments(pid)
