@@ -5,7 +5,9 @@ use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -149,11 +151,34 @@ pub enum Playback {
 struct AudioFile {
     path: PathBuf,
     keep: bool,
+    /// Open handle of a temp file `bd` created itself, which curl writes to.
+    handle: Option<File>,
 }
 
 impl AudioFile {
     fn new(path: PathBuf, keep: bool) -> Self {
-        Self { path, keep }
+        Self {
+            path,
+            keep,
+            handle: None,
+        }
+    }
+
+    /// A new file in `dir`, removed on drop. `dir` may be shared (`/tmp`), so the name is
+    /// random and an existing file or symlink of that name is never opened.
+    fn temp(dir: &Path) -> Result<Self> {
+        let path = dir.join(format!("bd-ipa-{}.mp3", uuid::Uuid::new_v4().simple()));
+        let handle = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        Ok(Self {
+            path,
+            keep: false,
+            handle: Some(handle),
+        })
     }
 }
 
@@ -177,14 +202,20 @@ fn afplay(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// GET `url` into `to`. The URL holds the session token and signature, so curl reads it from
+/// GET `url` into `to`. A temp file is written through its open handle, so curl never opens
+/// its path. The URL holds the session token and signature, so curl reads it from
 /// stdin, which keeps it out of the process list.
-fn download(curl: &str, url: &str, to: &Path) -> Result<()> {
+fn download(curl: &str, url: &str, to: &AudioFile) -> Result<()> {
     let referer = format!("Referer: {REFERER}");
-    let mut child = Command::new(curl)
+    let mut command = Command::new(curl);
+    command
         .args(["-q", "-sS", "--fail", "--max-time", "20"])
-        .args(["-H", &referer, "-o"])
-        .arg(to)
+        .args(["-H", &referer]);
+    match &to.handle {
+        Some(file) => command.stdout(file.try_clone().context("opening the audio file")?),
+        None => command.arg("-o").arg(&to.path),
+    };
+    let mut child = command
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .spawn()
@@ -205,10 +236,7 @@ fn download(curl: &str, url: &str, to: &Path) -> Result<()> {
 pub fn say_ipa(ipa: &str, voice: &str, out: Option<&Path>, playback: Playback) -> Result<()> {
     let file = match out {
         Some(p) => AudioFile::new(p.to_path_buf(), true),
-        None => AudioFile::new(
-            std::env::temp_dir().join(format!("bd-ipa-{}.mp3", std::process::id())),
-            false,
-        ),
+        None => AudioFile::temp(&std::env::temp_dir())?,
     };
     let id = curl_json("GetId", &json!({"IdentityPoolId": POOL_ID}))?;
     let id = id["IdentityId"].as_str().context("no IdentityId")?;
@@ -230,7 +258,7 @@ pub fn say_ipa(ipa: &str, voice: &str, out: Option<&Path>, playback: Playback) -
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let url = presign(ak, sk, tok, &ssml, voice, now);
-    download(CURL, &url, &file.path)?;
+    download(CURL, &url, &file)?;
     if playback == Playback::Play {
         afplay(&file.path)?;
     }
@@ -295,7 +323,8 @@ mod tests {
         let url = "https://example.invalid/speech?X-Amz-Security-Token=secret";
         // another test's fork may briefly hold the new script open, so starting it is retried
         let ran = (0..100).any(|_| {
-            download(fake.to_str().unwrap(), url, &dir.join("a.mp3"))
+            let to = AudioFile::new(dir.join("a.mp3"), true);
+            download(fake.to_str().unwrap(), url, &to)
                 .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(20)))
                 .is_ok()
         });
@@ -313,20 +342,48 @@ mod tests {
     #[test]
     fn curl_reads_the_url_from_its_config_and_reports_failure() {
         let from = scratch("from");
-        let to = from.with_extension("out");
-        let path = from
+        let to = AudioFile::new(from.with_extension("out"), true);
+        let url = file_url(&from);
+        download(CURL, &url, &to).unwrap();
+        assert_eq!(std::fs::read(&to.path).unwrap(), b"audio");
+        std::fs::remove_file(&from).unwrap();
+        std::fs::remove_file(&to.path).unwrap();
+        assert!(download(CURL, &url, &to).is_err());
+    }
+
+    fn file_url(path: &Path) -> String {
+        let path = path
             .to_str()
             .unwrap()
             .split('/')
             .map(uri_encode)
             .collect::<Vec<_>>()
             .join("/");
-        let url = format!("file://{path}");
-        download(CURL, &url, &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"audio");
-        std::fs::remove_file(&from).unwrap();
-        std::fs::remove_file(&to).unwrap();
-        assert!(download(CURL, &url, &to).is_err());
+        format!("file://{path}")
+    }
+
+    #[test]
+    fn temp_download_never_writes_through_a_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("bd-say-{}-link", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (victim, from) = (dir.join("victim"), dir.join("from"));
+        std::fs::write(&victim, b"precious").unwrap();
+        std::fs::write(&from, b"audio").unwrap();
+        // the name `bd` used to take, which another account could plant first
+        let old = dir.join(format!("bd-ipa-{}.mp3", std::process::id()));
+        symlink(&victim, &old).unwrap();
+        let to = AudioFile::temp(&dir).unwrap();
+        assert_ne!(to.path, old);
+        assert_ne!(to.path, AudioFile::temp(&dir).unwrap().path);
+        let mode = std::fs::metadata(&to.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+        // even a link swapped in after the file was made is not followed
+        std::fs::remove_file(&to.path).unwrap();
+        symlink(&victim, &to.path).unwrap();
+        download(CURL, &file_url(&from), &to).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
