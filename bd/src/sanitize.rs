@@ -492,6 +492,8 @@ mod tests {
             format!("{open}<script><!--<script></script>{close}--><script></script>").repeat(6),
             // HTML after SVG still reads a style as text
             format!("<svg></svg>{open}<style><!--</style>").repeat(6),
+            // `xmp` text read as a `<plaintext>` tag ends the scan there
+            format!("<xmp><plaintext></xmp>{}", "<div>".repeat(4 * n)),
         ] {
             let out = sanitize(s.as_bytes());
             assert!(
