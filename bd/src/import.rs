@@ -57,17 +57,25 @@ fn import_with_paths(
         bail!("{name} has no definitions; nothing was imported");
     }
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
-    // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder keeps
-    // its entry while the name is unchanged and the recorded bundle is no longer installed.
+    // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder, such
+    // as a new edition's, takes the entry, under any name, once the recorded bundle is gone.
     let may_claim = |recorded: Option<&str>, title_matches: bool| {
-        let renamed = recorded.filter(|r| title_matches && dict::is_renamed_source(&info, r));
+        let renamed = recorded.filter(|r| dict::is_renamed_source(&info, r));
         if renamed.is_none()
             && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
         {
             return false;
         }
+        // a bundle imported from outside the dictionary folders is looked for beside this one (on
+        // a volume that ignores case, a name differing only in case is this bundle itself)
+        let beside = renamed
+            .and_then(|r| r.rsplit_once('/'))
+            .zip(dict_path.file_name())
+            .filter(|((_, old), new)| old.to_lowercase() != new.to_string_lossy().to_lowercase())
+            .map(|((_, old), _)| dict_path.with_file_name(old));
         let others: Vec<(String, String)> = installed()
             .into_iter()
+            .chain(beside)
             .filter_map(|path| {
                 let info = dict::read_info(&path).ok()?;
                 let other = dict::source_of(&info, &path).ok()?;
@@ -502,6 +510,38 @@ mod tests {
         std::fs::remove_dir_all(&v1).unwrap();
         import(&data, &root, &v2, Objects::Skip).unwrap();
         assert_eq!(titles(&data), [("x-a".into(), "Book".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_edition_takes_over_once_the_recorded_bundle_is_gone() {
+        let root = template_in_tmp("new-edition");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let v1 = book(&root, "1e.dictionary", Some("x.a"), "Book (1st)");
+        import(&data, &root, &v1, Objects::Skip).unwrap();
+        let v2 = book(&root, "2e.dictionary", Some("x.a"), "Book (2nd)");
+        // refused while the old one is installed, in the standard folders or beside the new one
+        let elsewhere = root.join("new/2e.dictionary");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        book(&root, "new/2e.dictionary", Some("x.a"), "Book (2nd)");
+        let installed = || vec![v1.clone(), elsewhere.clone()];
+        import_with_paths(&data, &root, &elsewhere, Objects::Skip, installed).unwrap_err();
+        import(&data, &root, &v2, Objects::Skip).unwrap_err();
+        std::fs::remove_dir_all(&v1).unwrap();
+        import(&data, &root, &v2, Objects::Skip).unwrap();
+        assert_eq!(titles(&data), [("x-a".into(), "Book (2nd)".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_renamed_only_in_case_is_not_taken_for_a_second_bundle() {
+        let root = template_in_tmp("case-rename");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let old = book(&root, "book.dictionary", Some("x.a"), "Book");
+        import(&data, &root, &old, Objects::Skip).unwrap();
+        // what a volume that ignores case shows: the old name still opens the renamed folder
+        let new = book(&root, "Book.dictionary", Some("x.a"), "Book");
+        import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,10 +1,13 @@
 //! Command-line parsing and dispatch. Each subcommand does its work in its own module.
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
-use crate::store::{imported_ids, share_data, storage_id, DataDir, Job, OlderBdClaim};
+use crate::store::{
+    imported_ids, share_data, storage_id, update_registry, DataDir, Job, OlderBdClaim,
+};
 use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: bd <import|search|lookup|ui|setup|list-unimported|prepare-workflow|migrate|factory-reset|package|upgrade|say-ipa|version> ...";
@@ -443,14 +446,20 @@ fn script_filter(
     json!({"items": [{"title": title, "subtitle": format!("{err:#}"), "valid": false}]})
 }
 
-/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, and imported
-/// ones whose pack and index are unusable or whose per-dictionary keyword is missing.
+/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, imported ones
+/// whose pack and index are unusable or whose per-dictionary keyword is missing, and other
+/// bundles (such as a new edition) with an imported identifier under another folder name.
 fn list_unimported(
     data: &DataDir,
     wf_dir: &Path,
     paths: Vec<PathBuf>,
 ) -> Result<serde_json::Value> {
     let imported = imported_ids(data)?;
+    let entries = update_registry(data, |items| Ok((items.clone(), false)))?;
+    let sources: HashSet<String> = paths
+        .iter()
+        .filter_map(|p| dict::source_of(&dict::read_info(p).ok()?, p).ok())
+        .collect();
     let wf = graph::Graph::load(wf_dir.join("info.plist")).ok();
     let unwired =
         |id: &str| !dict::is_builtin(id) && wf.as_ref().is_some_and(|g| !g.has_search_for(id));
@@ -465,6 +474,27 @@ fn list_unimported(
                 );
                 if !imported.contains(&id) {
                     items.push(json!({"title": name, "arg": arg}));
+                    continue;
+                }
+                // recorded under another folder name: import takes it over only once that is gone
+                let other = entries.iter().find(|e| e["arg"] == *id).and_then(|e| {
+                    let recorded = e["source"].as_str()?;
+                    let differs = dict::is_renamed_source(&info, recorded)
+                        && dict::source_of(&info, &p).is_ok_and(|source| source != recorded);
+                    differs.then_some((e["title"].as_str()?, recorded))
+                });
+                if let Some((title, recorded)) = other {
+                    if sources.contains(recorded) {
+                        let folder = recorded.rsplit('/').next().unwrap_or(recorded);
+                        let sub = format!("Same identifier as \"{title}\": remove {folder} to import this instead");
+                        items.push(
+                            json!({"title": name, "subtitle": sub, "arg": arg, "valid": false}),
+                        );
+                    } else {
+                        let sub =
+                            format!("Replaces \"{title}\", whose bundle is no longer installed");
+                        items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
+                    }
                 } else if crate::pack::needs_reimport(data, &id) {
                     let sub = "Imported, but its search data is unavailable: select to re-import";
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg}));

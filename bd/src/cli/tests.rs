@@ -280,6 +280,48 @@ fn unimported_dictionaries_are_told_apart_by_id_not_name() {
 }
 
 #[test]
+fn the_picker_offers_a_new_edition_and_says_when_the_old_one_is_in_the_way() {
+    let root = std::env::temp_dir().join(format!("bd-picker-edition-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let bundle = |dir: &str, name: &str| {
+        let p = root.join(dir);
+        crate::appledict::test_bundle(&p, "x.a", name, "word");
+        p
+    };
+    let old = bundle("1e.dictionary", "Book (1st)");
+    import::import(&data, &root, &old, Objects::Skip).unwrap();
+    let new = bundle("2e.dictionary", "Book (2nd)");
+    let pick = |paths: &[&PathBuf]| {
+        let paths = paths.iter().map(|p| p.to_path_buf()).collect();
+        list_unimported(&data, &root, paths).unwrap()["items"].clone()
+    };
+
+    let items = pick(&[&old, &new]);
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    assert_eq!(items[0]["arg"].as_str(), new.to_str());
+    assert_eq!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(
+        why.contains("Book (1st)") && why.contains("1e.dictionary"),
+        "{why}"
+    );
+
+    std::fs::remove_dir_all(&old).unwrap();
+    let items = pick(&[&new]);
+    assert_eq!(items[0]["arg"].as_str(), new.to_str());
+    assert_ne!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(
+        why.contains("Replaces") && why.contains("Book (1st)"),
+        "{why}"
+    );
+
+    import::import(&data, &root, &new, Objects::Skip).unwrap();
+    assert_eq!(pick(&[&new]), json!([]));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_failed_lookup_repair_leads_to_a_working_reimport() {
     let root = std::env::temp_dir().join(format!("bd-picker-repair-{}", uuid::Uuid::new_v4()));
     let data = DataDir::create(root.join("data")).unwrap();
