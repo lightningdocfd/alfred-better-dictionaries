@@ -2,7 +2,8 @@
 //! while it runs or after it fails.
 use super::rows::{message, message_rerun};
 use super::Spawn;
-use crate::retry::{migrate_crashed, recent_migrate_failure, setup_attempt};
+use crate::migrate::failure_covers;
+use crate::retry::{is_rebuild_wanted, migrate_crashed, recent_migrate_failure, setup_attempt};
 use crate::store::{modified_within, DataDir, DictRef, Job};
 use serde_json::{json, Value};
 
@@ -98,14 +99,33 @@ pub(super) enum Repair {
     Failed(String),
 }
 
-/// Start the upgrade of broken indexes, unless one failed recently (then say why, and retry later).
-pub(super) fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
+/// Start the upgrade of the `broken` indexes among `dicts`, unless it failed recently for them
+/// (then say why, and retry later).
+pub(super) fn start_repair(
+    data: &DataDir,
+    spawn: Spawn<'_>,
+    dicts: &[DictRef],
+    broken: &[DictRef],
+) -> Repair {
     if let Some(why) = recent_migrate_failure(data) {
-        return Repair::Failed(why);
+        let all = dicts.iter().map(|d| d.id.as_str());
+        if failure_covers(&why, all, broken.iter().map(|d| d.id.as_str())) {
+            return Repair::Failed(why);
+        }
     }
-    if migrate_crashed(data) {
+    // a crash since an index was discarded may have been on another dictionary after the running
+    // migration had passed it: one more run is allowed for it
+    if migrate_crashed(data) && !broken.iter().any(|d| is_rebuild_wanted(data, &d.id)) {
         return Repair::Failed("The upgrade stopped before it finished".to_string());
     }
+    spawn(data, Job::Migrate);
+    Repair::Running
+}
+
+/// Start the rebuild of an index just discarded as damaged, without the backoff: an earlier
+/// failure or crash, maybe another dictionary's, says nothing about this new fault. A missing
+/// index cannot be discarded again, so this cannot repeat until something rebuilds it.
+pub(super) fn rebuild_discarded(data: &DataDir, spawn: Spawn<'_>) -> Repair {
     spawn(data, Job::Migrate);
     Repair::Running
 }

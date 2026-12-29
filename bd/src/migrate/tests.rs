@@ -458,3 +458,23 @@ fn migration_reindexes_a_dictionary_whose_index_is_missing() {
     assert!(!Job::Migrate.failed_path(&data).exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_run_clears_every_rebuild_mark_before_its_work() {
+    let dir = std::env::temp_dir().join(format!("bd-mark-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::new(dir).unwrap();
+    std::fs::create_dir_all(data.dict_dir("a")).unwrap();
+    std::fs::write(
+        data.file("imported.json"),
+        r#"{"items":[{"title":"A","arg":"a"}]}"#,
+    )
+    .unwrap();
+    crate::retry::want_rebuild(&data, "a");
+    assert!(crate::retry::is_rebuild_wanted(&data, "a"));
+    run_recorded(&data, || {
+        assert!(!crate::retry::is_rebuild_wanted(&data, "a"));
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_dir_all(data.path()).unwrap();
+}

@@ -6,7 +6,9 @@ pub use empty_id::{adopt as adopt_empty_id, differs_from_adopted};
 use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
-use crate::retry::{clear_migrate_failure, end_migration, record_failure, start_migration};
+use crate::retry::{
+    clear_migrate_failure, clear_rebuild, end_migration, record_failure, start_migration,
+};
 use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
@@ -120,6 +122,10 @@ pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
 /// Run `work` between the markers that make a crash or a failure back off. Callers hold the
 /// migrate lock.
 fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    // this run is the one any discarded index was waiting for
+    for id in imported_ids(data).unwrap_or_default() {
+        clear_rebuild(data, &id);
+    }
     if let Err(e) = start_migration(data) {
         ui::log_line(
             data,
@@ -151,6 +157,8 @@ enum Outcome {
 
 /// Bring one dictionary to the current layout.
 fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
+    // reached, so from here a crash backs off as usual
+    clear_rebuild(data, id);
     if index_ok(data, id) {
         return Ok(Outcome::Skipped);
     }
@@ -191,6 +199,23 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
         return Ok(Outcome::Skipped);
     }
     Ok(Outcome::Upgraded)
+}
+
+/// Whether the recorded failure `why` is about all of `broken`. One it does not name among others
+/// of `all` it does, such as an index discarded after the migration had passed it, is a new fault.
+/// A failure that names no dictionary of `all` is about all of them.
+pub fn failure_covers<'a>(
+    why: &str,
+    all: impl IntoIterator<Item = &'a str>,
+    broken: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    !all.into_iter().any(|id| failed_on(why, id)) || broken.into_iter().all(|id| failed_on(why, id))
+}
+
+/// Whether the recorded failure `why` names dictionary `id`, as [`migrate_all`] writes it.
+fn failed_on(why: &str, id: &str) -> bool {
+    let prefix = format!("{id}: ");
+    why.starts_with(&prefix) || why.contains(&format!("; {prefix}"))
 }
 
 /// Upgrade every dictionary, carrying on past a failed one so it cannot hold the others back;
