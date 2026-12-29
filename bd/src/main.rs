@@ -24,6 +24,7 @@ mod say;
 mod scope;
 mod setup;
 mod store;
+mod sweep;
 mod text;
 mod ui;
 

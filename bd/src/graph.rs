@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 /// Lock serialising every editor of the plists in the workflow folder `wf_dir`; it lives in that
 /// folder, so processes using different data folders still exclude each other.
 pub fn lock_workflow(wf_dir: &Path) -> Result<File> {
-    lock_exclusive(&wf_dir.join(".info.plist.lock"))
+    let lock = lock_exclusive(&wf_dir.join(".info.plist.lock"))?;
+    // a killed editor's or upgrade's half-written files; this folder may be synced
+    crate::sweep::workflow_folder(wf_dir);
+    Ok(lock)
 }
 
 /// Write `value` to `path` as XML atomically; a failure leaves `path` untouched.

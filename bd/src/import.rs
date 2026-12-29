@@ -157,12 +157,14 @@ pub(crate) fn import_with_paths(
 }
 
 /// Add or repair the dictionary's workflow objects; false if there was nothing to change, in
-/// which case the workflow folder is not written to.
+/// which case a folder that cannot be written to is no error.
 fn save_workflow_objects(data: &DataDir, wf_dir: &Path, name: &str, id: &str) -> Result<bool> {
     let plist = wf_dir.join("info.plist");
     // unlocked: the plist is replaced whole, and locking writes to the folder. A factory reset
     // can remove the objects after this returns, with or without a lock around the read.
     if with_workflow_objects(data, &plist, name, id)?.is_none() {
+        // taking the lock clears what a killed editor left; best effort, as nothing needs saving
+        let _ = graph::lock_workflow(wf_dir);
         return Ok(false);
     }
     // two imports at once must not both load, edit and save the same plist
