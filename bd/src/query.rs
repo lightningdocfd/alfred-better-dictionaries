@@ -18,7 +18,8 @@ mod typos;
 
 use crate::index::{fold_key, Index, Terms};
 use crate::text::{ascii_words, tokens, unescape_entities};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use typos::{fuzzy_terms, typo_distance};
 
 pub const T_EXACT: u64 = 100;
@@ -143,7 +144,14 @@ fn all_match(qt: &[String], toks: &[String]) -> bool {
 
 /// True if the query is one whole inflected form (`sons-in-law`), not just a word inside one.
 fn is_form(forms: &str, qt: &[String]) -> bool {
-    forms.split(", ").any(|f| tokens(f) == qt)
+    forms.split(", ").any(|f| match ascii_words(f) {
+        Some(mut words) => {
+            qt.iter()
+                .all(|q| words.next().is_some_and(|w| w.eq_ignore_ascii_case(q)))
+                && words.next().is_none()
+        }
+        None => tokens(f) == qt,
+    })
 }
 
 /// Tier a document earns for the query (whatever route found it).
@@ -173,6 +181,35 @@ fn key_chars(title: &str) -> usize {
         Some(words) => words.map(|w| w.len() + 1).sum::<usize>().saturating_sub(1),
         None => fold_key(title).chars().count(),
     }
+}
+
+/// The best `limit` of `docs`, all of whose titles start with `qn`, as `(doc, key)`: the key
+/// `classify` would give, without tokenizing each title.
+fn top_past_cap(
+    ix: &Index,
+    docs: impl Iterator<Item = u32>,
+    qt: &[String],
+    qn: &str,
+    limit: usize,
+) -> impl Iterator<Item = (u32, u64)> {
+    let exact_chars = qn.chars().count();
+    let mut top: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
+    for doc in docs {
+        let d = ix.doc(doc);
+        let chars = key_chars(d.title);
+        let tier = if chars == exact_chars {
+            T_EXACT
+        } else if is_form(d.forms, qt) {
+            T_FORM
+        } else {
+            T_PREFIX
+        };
+        top.push(Reverse((mk_key(tier, chars, doc), doc)));
+        if top.len() > limit {
+            top.pop();
+        }
+    }
+    top.into_iter().map(|Reverse((key, doc))| (doc, key))
 }
 
 /// Sorted, de-duplicated docs for one query word as `(doc, in_title)`.
@@ -295,16 +332,13 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         i += 1;
         scanned += 1;
     }
-    // Past the cap, pick by title length without classifying every one (exact titles sort first;
-    // inflected forms are B's job, within its own `CANDIDATE_CAP`).
-    if scanned == PREFIX_SCAN_CAP {
-        let mut rest: Vec<(usize, u32)> = (i..ix.title_prefix_end(&qn))
-            .map(|i| ix.sorted_doc(i))
-            .map(|doc| (key_chars(ix.doc(doc).title), doc))
-            .collect();
-        rest.sort_unstable();
-        for (_, doc) in rest.into_iter().take(limit) {
-            put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
+    // Past the cap, only exact titles and recorded forms can outrank shorter titles; enough
+    // exact ones from the scan (they sort first, equal ones by doc id) leave nothing to find.
+    let exact = best.values().filter(|&&k| tier_of(k) == T_EXACT).count();
+    if scanned == PREFIX_SCAN_CAP && exact < limit {
+        let rest = (i..ix.title_prefix_end(&qn)).map(|i| ix.sorted_doc(i));
+        for (doc, key) in top_past_cap(ix, rest, &qt, &qn, limit) {
+            put(ix, &mut best, doc, key);
         }
     }
 
@@ -501,7 +535,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         .into_iter()
         .map(|(doc, key)| Hit { doc, key })
         .collect();
-    hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.key));
+    hits.sort_unstable_by_key(|a| Reverse(a.key));
     hits.truncate(limit);
     hits
 }

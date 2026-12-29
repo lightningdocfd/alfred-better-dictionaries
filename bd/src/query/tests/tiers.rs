@@ -180,3 +180,15 @@ fn the_shortest_titles_past_the_prefix_scan_cap_are_ranked() {
     );
     assert_eq!(r[4], hit("sb000", T_PREFIX));
 }
+
+#[test]
+fn a_whole_form_past_the_prefix_scan_cap_is_ranked_before_shorter_titles() {
+    // `CANDIDATE_CAP` title-word matches come before it, so only the title scan can find it
+    let mut words: Vec<String> = (0..CANDIDATE_CAP).map(|i| format!("sa {i:04}")).collect();
+    words.extend((0..9).map(|i| format!("sb{i}")));
+    let mut docs: Vec<(&str, &str, &str)> = words.iter().map(|w| (w.as_str(), "", "x")).collect();
+    docs.push(("szzzzzzzzzz", "s", "x"));
+    let (_d, ix) = build(&docs);
+    let r = ranked(&ix, "s");
+    assert_eq!(r[..2], [hit("szzzzzzzzzz", T_FORM), hit("sb0", T_PREFIX)]);
+}
