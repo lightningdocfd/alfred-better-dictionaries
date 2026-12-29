@@ -24,19 +24,51 @@ pub fn stop(data: &DataDir, wf_dir: &Path) {
         .into_iter()
         .chain(list_pids().into_iter().filter(|p| Some(*p) != recorded))
     {
-        if is_ours(pid, &executable, &databases)
-            && executable_path(pid).as_deref() == Some(&executable)
-        {
+        // only a recorded pid may be known by the path it was started from
+        let started = [executable.clone(), wf_dir.join(SERVER)];
+        let started = if recorded == Some(pid) {
+            &started[..]
+        } else {
+            &[]
+        };
+        if is_ours(pid, &executable, started, &databases) {
             // SAFETY: A positive PID targets one process.
             unsafe { libc::kill(pid, SIGTERM) };
         }
     }
 }
 
-fn is_ours(pid: c_int, executable: &Path, databases: &[PathBuf]) -> bool {
-    pid > 0
-        && executable_path(pid).as_deref() == Some(executable)
-        && arguments(pid).is_some_and(|args| uses_database(&args, databases))
+/// True if `pid` serves one of `databases` and its executable is `executable` now, or was started
+/// as one of `started`: a moved or deleted binary no longer has its old path.
+fn is_ours(pid: c_int, executable: &Path, started: &[PathBuf], databases: &[PathBuf]) -> bool {
+    let here = || executable_path(pid).as_deref() == Some(executable);
+    let at_path = pid > 0 && here();
+    if pid <= 0 || (!at_path && started.is_empty()) {
+        return false;
+    }
+    arguments(pid).is_some_and(|(launched, args)| {
+        uses_database(&args, databases)
+            && (started
+                .iter()
+                .any(|path| path.as_os_str().as_bytes() == launched)
+                || at_path && here())
+    })
+}
+
+/// True if `pid` runs a program called `name`, by its file now or by the name it was started
+/// with, which outlives the file being moved or deleted.
+pub fn is_program(pid: c_int, name: &str) -> bool {
+    executable_path(pid).is_some_and(|p| p.file_name().is_some_and(|n| n == name))
+        || process_name(pid).is_some_and(|n| n == name.as_bytes())
+}
+
+/// The name the kernel recorded for a PID when its program started.
+fn process_name(pid: c_int) -> Option<Vec<u8>> {
+    let mut name = [0u8; 64];
+    // SAFETY: The buffer is writable for exactly name.len() bytes.
+    let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    let name = name.get(..usize::try_from(n).ok()?)?;
+    (!name.is_empty()).then(|| name.to_vec())
 }
 
 fn list_pids() -> Vec<c_int> {
@@ -82,7 +114,8 @@ fn read_sysctl(mut mib: impl AsMut<[c_int]>, bytes: &mut [u8]) -> Option<usize> 
     (err == 0 && size <= bytes.len()).then_some(size)
 }
 
-fn arguments(pid: c_int) -> Option<Vec<Vec<u8>>> {
+/// The path a PID's program was started from, as given then, and its arguments.
+fn arguments(pid: c_int) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let mut limit = [0; size_of::<c_int>()];
     read_sysctl([CTL_KERN, KERN_ARGMAX], &mut limit)?;
     let mut bytes = vec![0; usize::try_from(c_int::from_ne_bytes(limit)).ok()?];
@@ -101,7 +134,7 @@ fn arguments(pid: c_int) -> Option<Vec<Vec<u8>>> {
         .take(argc)
         .map(<[u8]>::to_vec)
         .collect();
-    (args.len() == argc).then_some(args)
+    (args.len() == argc).then(|| (rest[..end].to_vec(), args))
 }
 
 fn uses_database(args: &[Vec<u8>], databases: &[PathBuf]) -> bool {
@@ -233,11 +266,13 @@ mod tests {
         assert!(!is_ours(
             pid,
             &other_executable,
+            std::slice::from_ref(&other_executable),
             std::slice::from_ref(&database)
         ));
-        assert!(!is_ours(pid, &executable, &[other.join("db")]));
+        let started = std::slice::from_ref(&executable);
+        assert!(!is_ours(pid, &executable, started, &[other.join("db")]));
         assert!(
-            is_ours(pid, &executable, std::slice::from_ref(&database)),
+            is_ours(pid, &executable, &[], std::slice::from_ref(&database)),
             "path {:?}, arguments {:?}",
             executable_path(pid),
             arguments(pid)
