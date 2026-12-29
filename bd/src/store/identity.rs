@@ -21,7 +21,10 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
     }
     if let Some(item) = entries(&registry).find(|i| i["arg"] == dict::UNIDENTIFIED_ID) {
         let same = match item["source"].as_str() {
-            None => item["title"] == dict::name_of(info),
+            // with no source the name is all there is, and a blank one names nothing
+            None => item["title"]
+                .as_str()
+                .is_some_and(|t| dict::clean_name(t).is_some() && t == dict::written_name_of(info)),
             Some(s) => dict::is_earlier_source(info, path, s),
         };
         if same {
@@ -64,7 +67,7 @@ pub fn import_id(
         if recording(&registry, &dict::source_of(info, path)?).is_none() {
             let mut left = entries(&registry)
                 .filter(|i| {
-                    i["title"] == name
+                    i["title"] == dict::written_name_of(info)
                         && i["source"]
                             .as_str()
                             .is_some_and(|r| dict::is_renamed_source(info, path, r))
@@ -83,14 +86,14 @@ pub fn import_id(
 /// True if another bundle of `installed` without an identifier has the name of the one at `path`,
 /// so a renamed folder cannot be told from it.
 pub fn has_namesake(info: &plist::Dictionary, path: &Path, installed: &[PathBuf]) -> bool {
-    let name = dict::name_of(info);
+    let name = dict::written_name_of(info);
     let Ok(source) = dict::source_of(info, path) else {
         return true;
     };
     installed.iter().any(|other| {
         dict::read_info(other).is_ok_and(|info| {
             dict::is_unidentified(&info)
-                && dict::name_of(&info) == name
+                && dict::written_name_of(&info) == name
                 && dict::source_of(&info, other).is_ok_and(|s| s != source)
         })
     })

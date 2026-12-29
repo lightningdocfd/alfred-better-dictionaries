@@ -30,6 +30,7 @@ pub(crate) fn import_with_paths(
     let _writing = share_data(data)?;
     let info = dict::read_info(dict_path)?;
     let name = dict::name_of(&info);
+    let written = dict::written_name_of(&info);
     if dict::is_impostor(&info, dict_path) {
         bail!("{name} claims to be one of Apple's built-in dictionaries but macOS did not install it; nothing was imported");
     }
@@ -64,7 +65,8 @@ pub(crate) fn import_with_paths(
     // as a new edition's, takes the entry, under any name, once the recorded bundle is gone. With
     // no identifier only the name tells which bundle it was, so the name must be unchanged and no
     // installed one may share it.
-    let may_claim = |recorded: Option<&str>, title_matches: bool| {
+    let may_claim = |recorded: Option<&str>, title: Option<&str>| {
+        let title_matches = title.is_some_and(|t| t == written);
         let renamed = recorded.filter(|r| dict::is_renamed_source(&info, dict_path, r));
         if renamed.is_none()
             && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
@@ -90,30 +92,27 @@ pub(crate) fn import_with_paths(
         };
         // a bundle imported from outside the dictionary folders is looked for beside this one
         let beside = renamed.and_then(|r| dict::old_bundle_beside(dict_path, r));
-        let others: Vec<(String, String)> = installed
+        let others: Vec<(String, plist::Dictionary)> = installed
             .iter()
             .chain(beside.iter())
             .filter_map(|path| {
                 let info = dict::read_info(path).ok()?;
                 let other = dict::source_of(&info, path).ok()?;
-                (dict::id_of(&info, path) == own && other != source)
-                    .then(|| (other, dict::name_of(&info)))
+                (dict::id_of(&info, path) == own && other != source).then_some((other, info))
             })
             .collect();
         if let Some(recorded) = renamed.filter(|_| !dict::is_unidentified(&info)) {
             return others.iter().all(|(other, _)| other != recorded);
         }
-        match others.split_first() {
-            None => true,
-            Some(((_, first), rest)) => {
-                title_matches && *first != name && rest.iter().all(|(_, n)| *n != name)
-            }
-        }
+        // beside other bundles of this id, only the one bundle the title names may claim it
+        others.is_empty()
+            || title_matches
+                && title.is_some_and(|t| others.iter().all(|(_, o)| dict::written_name_of(o) != t))
     };
     // publishing replaces the index that may be the only sign of an older --keep-backup
     crate::migrate::remember_earlier_keep(data)?;
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
-        register_import(data, &name, &id, &source, may_claim, publish)
+        register_import(data, &name, written, &id, &source, may_claim, publish)
     })?;
 
     // the dictionary is published by now, so a failure here must not be reported as a failed import

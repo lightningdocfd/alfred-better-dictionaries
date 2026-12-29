@@ -520,11 +520,12 @@ fn other_bundle(
         return None;
     }
     let source = dict::source_of(info, path).ok()?;
-    let title = entry["title"].as_str()?;
+    let written = entry["title"].as_str()?;
+    let title = dict::clean_name(written).unwrap_or_else(|| "Dictionary".to_string());
     let recorded = entry["source"].as_str();
     if recorded == Some(source.as_str()) {
         // a new edition under the same folder name; another copy may still be installed
-        return (title != dict::name_of(info)).then(|| {
+        return (written != dict::written_name_of(info)).then(|| {
             let sub = format!("Same folder name as \"{title}\", new title: select to replace it");
             (sub, true)
         });
@@ -542,7 +543,7 @@ fn other_bundle(
         }
         // an older entry does not say which folder: only a new title tells a new edition apart
         None => {
-            if title == dict::name_of(info)
+            if written == dict::written_name_of(info)
                 || recorded.is_some_and(|r| !dict::is_earlier_source(info, path, r))
             {
                 return None;

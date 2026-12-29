@@ -7,6 +7,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod entry;
+use entry::{record, shown_title};
 mod identity;
 pub use identity::{has_namesake, import_id, storage_id};
 
@@ -396,7 +398,7 @@ pub fn imported_dicts(data: &DataDir) -> Result<Vec<DictRef>> {
         .filter_map(|i| {
             let id = i["arg"].as_str().filter(|id| is_safe_id(id))?;
             Some(DictRef {
-                title: i["title"].as_str()?.to_string(),
+                title: shown_title(i)?,
                 id: id.to_string(),
             })
         })
@@ -437,31 +439,33 @@ pub fn has_registry(data: &DataDir) -> bool {
 
 /// Check an import's storage id against the registry under its lock, run `publish`, and only
 /// then record the entry, so a failed publish leaves no entry. `may_claim` is given the source an
-/// entry of the same id records (none for a legacy entry) and whether its title equals `title`,
-/// and says whether this source may take it over.
+/// entry of the same id records (none for a legacy entry) and the name its bundle wrote, and says
+/// whether this source may take it over. `written` is this bundle's name before cleaning, which
+/// is recorded; `name` is what it is shown as.
 pub fn register_import(
     data: &DataDir,
-    title: &str,
+    name: &str,
+    written: &str,
     id: &str,
     source: &str,
-    may_claim: impl FnOnce(Option<&str>, bool) -> bool,
+    may_claim: impl FnOnce(Option<&str>, Option<&str>) -> bool,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
-    register(data, title, id, Some(source), may_claim, publish)
+    register(data, (written, name), id, Some(source), may_claim, publish)
 }
 
 /// Register fixture data in the legacy registry format.
 #[cfg(test)]
 pub fn register_dict(data: &DataDir, title: &str, id: &str) -> Result<bool> {
-    register(data, title, id, None, |_, _| true, || Ok(()))
+    register(data, (title, title), id, None, |_, _| true, || Ok(()))
 }
 
 fn register(
     data: &DataDir,
-    title: &str,
+    (written, name): (&str, &str),
     id: &str,
     source: Option<&str>,
-    may_claim: impl FnOnce(Option<&str>, bool) -> bool,
+    may_claim: impl FnOnce(Option<&str>, Option<&str>) -> bool,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     if !is_safe_id(id) {
@@ -475,9 +479,9 @@ fn register(
         });
         let Some(item) = existing else {
             publish()?;
-            let mut item = json!({"title": title, "arg": id});
+            let mut item = json!({"title": written, "arg": id});
             if let Some(source) = source {
-                item["source"] = json!(source);
+                record(&mut item, written, name, source);
             }
             items.push(item);
             return Ok((true, true));
@@ -485,22 +489,19 @@ fn register(
         let Some(source) = source else {
             return Ok((false, false));
         };
-        let same_title = item["title"] == title;
         if item["arg"] == id
-            && (item["source"] == source || may_claim(item["source"].as_str(), same_title))
+            && (item["source"] == source
+                || may_claim(item["source"].as_str(), item["title"].as_str()))
         {
             publish()?;
-            let changed = item["source"] != source || !same_title;
-            item["source"] = json!(source);
-            item["title"] = json!(title);
-            return Ok((false, changed));
+            return Ok((false, record(item, written, name, source)));
         }
         let from = item["source"]
             .as_str()
             .map_or_else(String::new, |s| format!(" (from {s})"));
         bail!(
-            "'{title}' maps to storage id '{id}', already used by {}{from}; nothing was imported",
-            item["title"]
+            "'{name}' maps to storage id '{id}', already used by {:?}{from}; nothing was imported",
+            shown_title(item).unwrap_or_default()
         );
     })
 }
@@ -586,7 +587,15 @@ mod tests {
         )
         .unwrap();
         let register = |title: &str, claim: bool| {
-            register_import(&data, title, "com-foo-x", "src", |_, _| claim, || Ok(()))
+            register_import(
+                &data,
+                title,
+                title,
+                "com-foo-x",
+                "src",
+                |_, _| claim,
+                || Ok(()),
+            )
         };
         assert!(
             register("Oxford X 2", false).is_err(),
@@ -602,7 +611,15 @@ mod tests {
     #[test]
     fn a_failed_publish_leaves_no_registry_entry() {
         let data = tmp("publish-fails");
-        let err = register_import(&data, "New", "new", "src", |_, _| true, || bail!("disk"));
+        let err = register_import(
+            &data,
+            "New",
+            "New",
+            "new",
+            "src",
+            |_, _| true,
+            || bail!("disk"),
+        );
         assert!(err.is_err());
         assert!(imported_ids(&data).unwrap().is_empty());
         std::fs::remove_dir_all(data.path()).unwrap();
