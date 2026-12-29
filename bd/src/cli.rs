@@ -471,10 +471,10 @@ fn script_filter(
 }
 
 /// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, imported ones
-/// whose pack and index are unusable or whose per-dictionary keyword is missing, and other
-/// bundles (such as a new edition) with an imported identifier under another folder name, under
-/// the recorded one with another title, or under another title than an entry from before folder
-/// names were recorded.
+/// that need a re-import (`pack::needs_reimport`) or whose per-dictionary keyword is missing, and
+/// other bundles (such as a new edition) with an imported identifier under another folder name,
+/// under the recorded one with another title, or under another title than an entry from before
+/// folder names were recorded.
 fn list_unimported(
     data: &DataDir,
     wf_dir: &Path,

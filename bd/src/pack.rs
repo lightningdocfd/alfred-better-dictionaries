@@ -95,7 +95,7 @@ pub fn index_ok(data: &DataDir, id: &str) -> bool {
 
 /// True if lookup's automatic repair cannot bring the dictionary back, so only a re-import can:
 /// its pack is known to be damaged, or its index does not open and there is no readable pack or
-/// legacy HTML folder to rebuild from, or a migration crashed, or failed on it, recently.
+/// legacy HTML page to rebuild from, or a migration crashed, or failed on it, recently.
 pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
     if is_damaged(data, id) {
         return true;
@@ -103,8 +103,17 @@ pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
     if index_ok(data, id) {
         return false;
     }
-    let rebuildable = File::open(data.pack(id)).is_ok() || data.legacy_html(id).is_dir();
+    let rebuildable = File::open(data.pack(id)).is_ok() || has_legacy_page(data, id);
     !rebuildable || crate::retry::migrate_crashed(data) || failed_recently(data, id)
+}
+
+/// Whether the legacy HTML folder holds a page; migration has nothing to build from otherwise.
+fn has_legacy_page(data: &DataDir, id: &str) -> bool {
+    std::fs::read_dir(data.legacy_html(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().as_encoded_bytes().ends_with(b".html"))
 }
 
 /// Whether a migration failed recently and what it recorded applies to `id`.
