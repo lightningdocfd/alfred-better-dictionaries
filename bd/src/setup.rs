@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 /// Background workers respect the retry window after acquiring the setup lock.
 pub fn run(data: &DataDir, wf_dir: &Path, background: bool) -> Result<()> {
     run_locked(data, background, || {
-        import_builtin(data, wf_dir, dict::builtin_paths())
+        import_builtin(data, dict::builtin_paths(), |path| {
+            import(data, wf_dir, path, Objects::Skip).map(drop)
+        })
     })
 }
 
@@ -45,7 +47,11 @@ fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<
 }
 
 /// Import each of the `found` (path, id) books that is not registered or whose pack is damaged.
-fn import_builtin(data: &DataDir, wf_dir: &Path, found: Vec<(PathBuf, String)>) -> Result<()> {
+fn import_builtin(
+    data: &DataDir,
+    found: Vec<(PathBuf, String)>,
+    mut import: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     if found.is_empty() {
         bail!("No built-in dictionary found. Open Dictionary.app > Settings and tick New Oxford American Dictionary and the Thesaurus, then try again (or .dict-import another)");
     }
@@ -55,7 +61,7 @@ fn import_builtin(data: &DataDir, wf_dir: &Path, found: Vec<(PathBuf, String)>) 
         if have.contains(id) && !crate::pack::needs_reimport(data, id) {
             continue;
         }
-        if let Err(e) = import(data, wf_dir, path, Objects::Skip) {
+        if let Err(e) = import(path) {
             ui::log_line(data, &format!("ERROR importing {id}: {e:?}"));
             failed.push(format!("{id}: {e}"));
         }
@@ -191,19 +197,32 @@ mod tests {
             std::fs::create_dir_all(data.dict_dir(id)).unwrap();
             std::fs::write(data.pack(id), "").unwrap();
         }
-        // nothing is there to import from, so an attempt shows as that book's error
-        let found = || {
-            ids.map(|id| (dir.join("gone.dictionary"), id.to_string()))
-                .to_vec()
+        let paths = ids.map(|id| dir.join(format!("{id}.dictionary")));
+        let mut received = vec![];
+        // the importer fails, so each attempt also shows as that book's error
+        let mut run = || {
+            received.clear();
+            let found = paths.iter().cloned().zip(ids.map(String::from)).collect();
+            let result = import_builtin(&data, found, |path| {
+                received.push(path.to_path_buf());
+                bail!("not imported")
+            });
+            (result.map_err(|e| e.to_string()), received.clone())
         };
-        import_builtin(&data, &dir, found()).unwrap();
-        std::fs::write(data.pack(ids[0]), "BDPACK02 junk after the header").unwrap();
-        crate::pack::reindex_from_pack(&data, ids[0]).unwrap_err();
-        let err = import_builtin(&data, &dir, found())
-            .unwrap_err()
-            .to_string();
-        assert!(err.starts_with(&format!("{}: ", ids[0])), "{err}");
-        assert!(!err.contains(ids[1]), "{err}");
+        assert_eq!(run(), (Ok(()), vec![]));
+        let damage = |id| {
+            std::fs::write(data.pack(id), "BDPACK02 junk after the header").unwrap();
+            crate::pack::reindex_from_pack(&data, id).unwrap_err();
+        };
+        for (id, path) in ids.iter().zip(&paths) {
+            damage(id);
+            let err = format!("{id}: not imported");
+            assert_eq!(run(), (Err(err), vec![path.clone()]));
+            std::fs::write(data.pack(id), "").unwrap(); // sound again
+        }
+        ids.into_iter().for_each(damage);
+        let err = ids.map(|id| format!("{id}: not imported")).join("; ");
+        assert_eq!(run(), (Err(err), paths.to_vec()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
