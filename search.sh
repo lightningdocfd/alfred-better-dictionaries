@@ -1,5 +1,5 @@
 #!/bin/bash
-# Kept for one version: per-dictionary search objects now call `bd search` themselves; this
+# Still shipped: `upgrade` turns generated per-dictionary search objects into keywords; this
 # serves one the user edited, which `upgrade` leaves alone: ./search.sh "<query>" "<id>".
 set -euo pipefail
 cd "$(dirname "$0")"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Kept for one version: the workflow's objects now call `bd` themselves; this serves an object
+# Still shipped: `upgrade` turns the stock lookup filters into keywords, so this serves an object
 # that still runs the script (one `upgrade` did not patch).
 set -euo pipefail
 cd "$(dirname "$0")"
