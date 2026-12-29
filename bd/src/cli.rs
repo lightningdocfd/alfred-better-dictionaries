@@ -1,10 +1,14 @@
 //! Command-line parsing and dispatch. Each subcommand does its work in its own module.
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
-use crate::store::{imported_ids, share_data, storage_id, DataDir, Job, OlderBdClaim};
-use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, ui};
+use crate::store::{
+    has_namesake, import_id, imported_ids, read_registry, share_data, storage_id, DataDir, Job,
+    OlderBdClaim,
+};
+use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, sweep, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: bd <import|search|lookup|ui|setup|list-unimported|prepare-workflow|migrate|factory-reset|package|upgrade|say-ipa|version> ...";
@@ -49,26 +53,28 @@ enum Command {
         data: Option<PathBuf>,
     },
     Package {
-        repo: String,
-        out: String,
+        repo: PathBuf,
+        out: PathBuf,
     },
     Upgrade {
-        repo: String,
-        dest: Option<String>,
+        repo: PathBuf,
+        dest: Option<PathBuf>,
         migrate: bool,
         backup: Backup,
     },
     SayIpa {
         ipa: String,
         voice: String,
-        out: Option<String>,
+        out: Option<PathBuf>,
         play: bool,
     },
     Version,
 }
 
 /// The arguments after the subcommand name, consumed flag by flag and then positionally.
-struct Args(Vec<String>);
+/// Paths are kept as given; text (queries, ids) has bytes that are not UTF-8 replaced, so no
+/// argument can stop a script filter from printing its JSON.
+struct Args(Vec<OsString>);
 
 impl Args {
     /// Remove `--name` wherever it appears; true if it was there.
@@ -79,7 +85,7 @@ impl Args {
     }
 
     /// Remove `--name <value>`; an error if the flag has no value.
-    fn value(&mut self, name: &str) -> Result<Option<String>> {
+    fn value(&mut self, name: &str) -> Result<Option<OsString>> {
         let Some(at) = self.0.iter().position(|a| a == name) else {
             return Ok(None);
         };
@@ -93,19 +99,28 @@ impl Args {
 
     /// Fail on any `--option` nobody consumed (a typo such as `--keep-backups`).
     fn no_unknown_flags(&self) -> Result<()> {
-        match self.0.iter().find(|a| a.starts_with("--")) {
-            Some(f) => bail!("unknown option {f}"),
+        match self
+            .0
+            .iter()
+            .find(|a| a.as_encoded_bytes().starts_with(b"--"))
+        {
+            Some(f) => bail!("unknown option {}", f.to_string_lossy()),
             None => Ok(()),
         }
     }
 
     /// The next positional argument.
-    fn next(&mut self) -> Option<String> {
+    fn next(&mut self) -> Option<OsString> {
         (!self.0.is_empty()).then(|| self.0.remove(0))
     }
 
+    /// The next positional argument as text.
+    fn text(&mut self) -> Option<String> {
+        self.next().map(lossy)
+    }
+
     /// The next positional argument, or a usage error.
-    fn required(&mut self, usage: &str) -> Result<String> {
+    fn required(&mut self, usage: &str) -> Result<OsString> {
         self.next().with_context(|| format!("usage: {usage}"))
     }
 
@@ -113,6 +128,10 @@ impl Args {
     fn data(&mut self) -> Option<PathBuf> {
         self.next().filter(|d| !d.is_empty()).map(PathBuf::from)
     }
+}
+
+fn lossy(arg: OsString) -> String {
+    arg.to_string_lossy().into_owned()
 }
 
 fn backup_of(keep: bool) -> Backup {
@@ -123,9 +142,9 @@ fn backup_of(keep: bool) -> Backup {
     }
 }
 
-fn parse(args: Vec<String>) -> Result<Command> {
+fn parse(args: Vec<OsString>) -> Result<Command> {
     let mut args = Args(args);
-    let Some(cmd) = args.next() else {
+    let Some(cmd) = args.text() else {
         bail!(USAGE);
     };
     // Search commands take raw query text, which may begin with dashes.
@@ -134,7 +153,7 @@ fn parse(args: Vec<String>) -> Result<Command> {
     let keep_backup = takes(&["migrate", "upgrade"]) && args.flag("--keep-backup");
     let migrate_after = !(takes(&["upgrade"]) && args.flag("--no-migrate"));
     let voice = if takes(&["say-ipa"]) {
-        args.value("--voice")?
+        args.value("--voice")?.map(lossy)
     } else {
         None
     };
@@ -165,37 +184,38 @@ fn parse(args: Vec<String>) -> Result<Command> {
         },
         "prepare-workflow" => Command::PrepareWorkflow { no_orig },
         "search" => Command::Search {
-            id: args.required("bd search <dict_id> <query>")?,
-            query: args.next().unwrap_or_default(),
+            id: lossy(args.required("bd search <dict_id> <query>")?),
+            query: args.text().unwrap_or_default(),
             data: args.data(),
         },
         "lookup" => Command::Lookup {
-            query: args.next().unwrap_or_default(),
+            query: args.text().unwrap_or_default(),
             data: args.data(),
         },
         "ui" => Command::Ui {
-            query: args.next().unwrap_or_default(),
+            query: args.text().unwrap_or_default(),
         },
         "factory-reset" => Command::FactoryReset { data: args.data() },
         "prune" => Command::Prune { data: args.data() },
         "package" => {
             let usage = "bd package <repo> <out_dir>";
             Command::Package {
-                repo: args.required(usage)?,
-                out: args.required(usage)?,
+                repo: args.required(usage)?.into(),
+                out: args.required(usage)?.into(),
             }
         }
         "upgrade" => Command::Upgrade {
             repo: args
-                .required("bd upgrade <repo> [workflow_dir] [--no-migrate] [--keep-backup]")?,
-            dest: args.next(),
+                .required("bd upgrade <repo> [workflow_dir] [--no-migrate] [--keep-backup]")?
+                .into(),
+            dest: args.next().map(PathBuf::from),
             migrate: migrate_after,
             backup: backup_of(keep_backup),
         },
         "say-ipa" => Command::SayIpa {
-            ipa: args.required("bd say-ipa <ipa> [--voice Salli]")?,
+            ipa: lossy(args.required("bd say-ipa <ipa> [--voice Salli]")?),
             voice: voice.unwrap_or_else(|| "Salli".into()),
-            out,
+            out: out.map(PathBuf::from),
             play,
         },
         "version" => Command::Version,
@@ -209,7 +229,7 @@ fn parse(args: Vec<String>) -> Result<Command> {
 }
 
 /// Parse `args` (everything after the program name) and run the subcommand.
-pub fn run(args: Vec<String>) -> Result<()> {
+pub fn run(args: Vec<OsString>) -> Result<()> {
     execute(parse(args)?)
 }
 
@@ -294,21 +314,28 @@ fn execute(command: Command) -> Result<()> {
             announced(&data, "Factory reset", r)
         }
         Command::Prune { data } => {
-            lookup::prune_cache(&data_dir(data, &wf_dir)?);
+            let data = data_dir(data, &wf_dir)?;
+            lookup::prune_cache(&data);
+            sweep::data_folder(&data);
             Ok(())
         }
-        Command::Package { repo, out } => pkg::package(Path::new(&repo), Path::new(&out)),
+        Command::Package { repo, out } => pkg::package(&repo, &out),
         Command::Upgrade {
             repo,
             dest,
             migrate,
             backup,
         } => pkg::upgrade(
-            Path::new(&repo),
-            dest.as_deref().map(Path::new),
+            &repo,
+            dest.as_deref(),
             |dest| {
                 let data = env::data_dir(dest)?;
                 let upgrading = prepare_upgrade(&data, backup)?;
+                // before the graph is patched, which converts only a search that names an id
+                // so a failure stops the upgrade: its keyword would never be converted afterwards
+                migrate::adopt_empty_id(&data, dest).context(
+                    "keeping a dictionary stored under an empty id; nothing was upgraded",
+                )?;
                 Ok((data, upgrading))
             },
             |dest, (data, _upgrading)| {
@@ -329,7 +356,7 @@ fn execute(command: Command) -> Result<()> {
         } => say::say_ipa(
             &ipa,
             &voice,
-            out.as_deref().map(Path::new),
+            out.as_deref(),
             if play {
                 say::Playback::Play
             } else {
@@ -441,28 +468,51 @@ fn script_filter(
     json!({"items": [{"title": title, "subtitle": format!("{err:#}"), "valid": false}]})
 }
 
-/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, and imported
-/// ones whose pack and index are unusable or whose per-dictionary keyword is missing.
+/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, imported ones
+/// whose pack and index are unusable or whose per-dictionary keyword is missing, and other
+/// bundles (such as a new edition) with an imported identifier under another folder name, under
+/// the recorded one with another title, or under another title than an entry from before folder
+/// names were recorded.
 fn list_unimported(
     data: &DataDir,
     wf_dir: &Path,
     paths: Vec<PathBuf>,
 ) -> Result<serde_json::Value> {
     let imported = imported_ids(data)?;
+    let registry = read_registry(data)?;
+    let listed: Vec<(String, String)> = paths
+        .iter()
+        .filter_map(|p| {
+            let info = dict::read_info(p).ok()?;
+            Some((dict::id_of(&info, p), dict::source_of(&info, p).ok()?))
+        })
+        .collect();
     let wf = graph::Graph::load(wf_dir.join("info.plist")).ok();
     let unwired =
         |id: &str| !dict::is_builtin(id) && wf.as_ref().is_some_and(|g| !g.has_search_for(id));
     let mut items = vec![];
-    for p in paths {
-        match dict::read_info(&p) {
+    for p in &paths {
+        match dict::read_info(p) {
             Ok(info) => {
                 let (id, name, arg) = (
-                    storage_id(data, &info, &p).unwrap_or_else(|_| dict::id_of(&info, &p)),
+                    storage_id(data, &info, p).unwrap_or_else(|_| dict::id_of(&info, p)),
                     dict::name_of(&info),
                     p.to_string_lossy(),
                 );
+                // a renamed dictionary that import would give an entry other than `id`
+                let renamed = import_id(data, &info, p, || has_namesake(&info, p, &paths))
+                    .is_ok_and(|to| to != id);
                 if !imported.contains(&id) {
                     items.push(json!({"title": name, "arg": arg}));
+                } else if renamed {
+                    let sub = "Imported under its old folder name: select to update";
+                    items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
+                } else if let Some((sub, valid)) = registry["items"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|e| e["arg"] == *id))
+                    .and_then(|e| other_bundle(e, &info, p, &id, &listed))
+                {
+                    items.push(json!({"title": name, "subtitle": sub, "arg": arg, "valid": valid}));
                 } else if crate::pack::needs_reimport(data, &id) {
                     let sub = "Imported, but its search data is unavailable: select to re-import";
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
@@ -476,6 +526,66 @@ fn list_unimported(
         }
     }
     Ok(json!({"items": items}))
+}
+
+/// For a bundle that is not the one `entry` records: the picker's subtitle, and whether import
+/// would let it take the entry over. `listed` holds the id and source of every listed bundle.
+fn other_bundle(
+    entry: &serde_json::Value,
+    info: &plist::Dictionary,
+    path: &Path,
+    id: &str,
+    listed: &[(String, String)],
+) -> Option<(String, bool)> {
+    // import refuses these, whatever the entry records
+    if dict::is_impostor(info, path) {
+        return None;
+    }
+    let source = dict::source_of(info, path).ok()?;
+    let written = entry["title"].as_str()?;
+    let title = dict::clean_name(written).unwrap_or_else(|| "Dictionary".to_string());
+    let recorded = entry["source"].as_str();
+    if recorded == Some(source.as_str()) {
+        // a new edition under the same folder name; another copy may still be installed
+        return (written != dict::written_name_of(info)).then(|| {
+            let sub = format!("Same folder name as \"{title}\", new title: select to replace it");
+            (sub, true)
+        });
+    }
+    let in_the_way = match recorded.filter(|r| dict::is_renamed_source(info, path, r)) {
+        Some(recorded) => {
+            // import also looks beside this bundle, where discovery may not have listed it
+            let beside = dict::old_bundle_beside(path, recorded).is_some_and(|old| {
+                dict::read_info(&old)
+                    .and_then(|i| dict::source_of(&i, &old))
+                    .is_ok_and(|s| s == recorded)
+            });
+            (beside || listed.iter().any(|(_, s)| s == recorded))
+                .then(|| recorded.rsplit('/').next().unwrap_or(recorded))
+        }
+        // an older entry does not say which folder: only a new title tells a new edition apart
+        None => {
+            if written == dict::written_name_of(info)
+                || recorded.is_some_and(|r| !dict::is_earlier_source(info, path, r))
+            {
+                return None;
+            }
+            listed
+                .iter()
+                .any(|(other, s)| other == id && *s != source)
+                .then_some("the other one")
+        }
+    };
+    Some(match in_the_way {
+        Some(what) => (
+            format!("Same identifier as \"{title}\": remove {what} to import this instead"),
+            false,
+        ),
+        None => (
+            format!("Replaces \"{title}\", whose bundle is no longer installed"),
+            true,
+        ),
+    })
 }
 
 #[cfg(test)]

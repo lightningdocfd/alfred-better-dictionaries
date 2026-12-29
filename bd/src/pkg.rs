@@ -12,11 +12,13 @@ pub use export::package;
 use crate::graph;
 use crate::store::{copy_atomic, sibling};
 use anyhow::{bail, Context, Result};
-use files::{keep_copy, remove_entry, replace_dir};
+pub(crate) use files::keep_copy;
+use files::{remove_entry, replace_dir};
 use installed::find_installed;
-pub(crate) use patch::patched_plist;
+pub(crate) use objects::{connects_to, remove_objects};
+use patch::patched_plist;
 use plist::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Files that make up the workflow (besides `bd` itself).
 pub const FILES: &[&str] = &[
@@ -31,11 +33,11 @@ pub const FILES: &[&str] = &[
     "setup.sh",
 ];
 /// The workflow file whose settings belong to the installed copy; `upgrade` patches it instead of replacing it.
-const PLIST: &str = "info.plist";
+pub(crate) const PLIST: &str = "info.plist";
 /// The shared UI is installed as a directory.
-const UI_DIR: &str = "lookup.alfredui";
+pub(crate) const UI_DIR: &str = "lookup.alfredui";
 /// Workflow files users are invited to edit (`.dict-css`); upgrade keeps their copy as a backup.
-const USER_EDITABLE: &[&str] = &["dict-entry.css"];
+pub(crate) const USER_EDITABLE: &[&str] = &["dict-entry.css"];
 /// The workflow's bundle id; `upgrade` refuses a folder holding any other workflow.
 const BUNDLE_ID: &str = "mr.pennyworth.betterDicts";
 /// Retired workflow files are removed after migration finishes.
@@ -113,7 +115,9 @@ pub fn upgrade<T>(
         );
     }
     check_sources(repo)?;
-    let new = Value::from_file(repo.join(PLIST))?;
+    let new = graph::read_plist(&repo.join(PLIST))?;
+    // `prepare` moves data, so a plist that cannot be patched is found before it
+    patched_plists(&dest, &new)?;
     let prepared = prepare(&dest)?;
     let ver = new
         .as_dictionary()
@@ -125,15 +129,7 @@ pub fn upgrade<T>(
     // Serialize file installation and graph edits for this workflow.
     let wf_lock = graph::lock_workflow(&dest)?;
     // Patch both plists in memory first, so one that cannot be patched changes nothing.
-    let mut plists = vec![];
-    for name in ["info.plist.orig", PLIST] {
-        let p = dest.join(name);
-        if p.exists() {
-            let patched = patched_plist(&p, &new)
-                .with_context(|| format!("patching {name}; nothing was changed"))?;
-            plists.push((name, p, patched));
-        }
-    }
+    let plists = patched_plists(&dest, &new)?;
     for f in FILES.iter().filter(|f| **f != PLIST) {
         let from = repo.join(f);
         let to = dest.join(f);
@@ -173,6 +169,29 @@ pub fn upgrade<T>(
     }
     println!("Done. Existing dictionaries, keywords and hotkeys are untouched.");
     Ok(())
+}
+
+/// The workflow's plists as the upgrade will save them: name, path and graph (none if unchanged).
+fn patched_plists(
+    dest: &Path,
+    new: &Value,
+) -> Result<Vec<(&'static str, PathBuf, Option<graph::Graph>)>> {
+    let mut plists = vec![];
+    for name in ["info.plist.orig", PLIST] {
+        let p = dest.join(name);
+        if p.exists() {
+            let patched = patched_plist(&p, new).with_context(|| {
+                let mut why = format!("patching {name}; nothing was changed");
+                if name != PLIST {
+                    let file = p.display();
+                    why += &format!(" (if {file} is damaged, delete it and run the upgrade again)");
+                }
+                why
+            })?;
+            plists.push((name, p, patched));
+        }
+    }
+    Ok(plists)
 }
 
 /// Stop a retired pane only when macOS confirms its executable is inside this workflow.
