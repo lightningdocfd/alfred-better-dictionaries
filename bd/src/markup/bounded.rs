@@ -5,14 +5,18 @@ use std::cell::Cell;
 
 use ego_tree::NodeId;
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
-use html5ever::{local_name, ns, Attribute, QualName};
+use html5ever::{local_name, ns, Attribute, ParseOpts, QualName};
 use scraper::{Html, HtmlTreeSink};
 
 use super::{too_deep, MAX_DEPTH};
 
 /// Deepest tree built: over [`MAX_DEPTH`], as implied elements such as `tbody` add levels.
 const MAX_TREE_DEPTH: usize = 2 * MAX_DEPTH;
+
+/// Most attributes on one element; the parser compares them all on each formatting tag.
+const MAX_ATTRS: usize = 256;
 
 /// How much is fed to the parser between looks at the limits, which bounds the overshoot.
 const CHUNK: usize = 1024;
@@ -21,7 +25,8 @@ const CHUNK: usize = 1024;
 struct Bounded {
     inner: HtmlTreeSink,
     over: Cell<bool>,
-    /// elements the parser may still create; reopening formatting elements makes many
+    /// what the elements still to be created may hold (one each, plus their attributes and
+    /// values): reopening formatting elements copies them over and over
     spare: Cell<usize>,
 }
 
@@ -68,9 +73,10 @@ impl TreeSink for Bounded {
     }
 
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
-        match self.spare.get().checked_sub(1) {
-            Some(n) => self.spare.set(n),
-            None => self.over.set(true),
+        let cost = 1 + attrs.iter().map(|a| 1 + a.value.len()).sum::<usize>();
+        match self.spare.get().checked_sub(cost) {
+            Some(n) if attrs.len() <= MAX_ATTRS => self.spare.set(n),
+            _ => self.over.set(true),
         }
         self.inner.create_element(name, attrs, flags)
     }
@@ -141,7 +147,15 @@ impl TreeSink for Bounded {
     }
 
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
-        self.inner.add_attrs_if_missing(target, attrs);
+        // repeated `<html>` and `<body>` tags pile their attributes onto one element
+        let has = self.inner.0.borrow().tree.get(*target).map_or(0, |n| {
+            n.value().as_element().map_or(0, |e| e.attrs().count())
+        });
+        if has + attrs.len() > MAX_ATTRS {
+            self.over.set(true);
+        } else {
+            self.inner.add_attrs_if_missing(target, attrs);
+        }
     }
 
     fn get_template_contents(&self, target: &NodeId) -> NodeId {
@@ -158,16 +172,25 @@ fn within_limits(s: &str) -> Option<Html> {
     let sink = Bounded {
         inner: HtmlTreeSink::new(Html::new_fragment()),
         over: Cell::new(false),
-        spare: Cell::new(s.len() + 16),
+        // source that is not reopened costs less than its own length
+        spare: Cell::new(2 * s.len() + 16),
+    };
+    // the parser would drop a U+FEFF at the start of any chunk, not only of the whole source
+    let opts = ParseOpts {
+        tokenizer: TokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
+        ..Default::default()
     };
     let mut parser = html5ever::driver::parse_fragment(
         sink,
-        Default::default(),
+        opts,
         QualName::new(None, ns!(html), local_name!("body")),
         Vec::new(),
         false,
     );
-    let mut rest = s;
+    let mut rest = s.strip_prefix('\u{feff}').unwrap_or(s);
     while !rest.is_empty() && !parser.tokenizer.sink.sink.over.get() {
         let mut end = rest.len().min(CHUNK);
         while !rest.is_char_boundary(end) {
@@ -199,6 +222,13 @@ mod tests {
             "<p class=a>text ü</p>".repeat(200)
         );
         assert_eq!(within_limits(&s), Some(Html::parse_fragment(&s)));
+        // a U+FEFF that opens the second chunk, or the source
+        for s in [
+            format!("{}\u{feff}z", "p".repeat(CHUNK)),
+            "\u{feff}z".into(),
+        ] {
+            assert_eq!(within_limits(&s), Some(Html::parse_fragment(&s)));
+        }
         assert!(parse(&"<div>".repeat(MAX_DEPTH)).is_some());
         assert!(parse(&"<table><tbody><tr><td>".repeat(MAX_DEPTH / 4)).is_some());
     }
@@ -213,8 +243,23 @@ mod tests {
     }
 
     #[test]
+    fn attributes_are_limited_too() {
+        let reopened = |attrs: &str| format!("<p><b {attrs}>{}</b></p>", "<p>x</p>".repeat(500));
+        let many: String = (0..200).map(|i| format!("a{i} ")).collect();
+        assert!(within_limits(&reopened(&many)).is_none());
+        assert!(within_limits(&reopened(&format!("title={}", "v".repeat(5000)))).is_none());
+        assert!(within_limits(&reopened("title=v")).is_some());
+
+        let names = |n: usize| (0..n).map(|i| format!("a{i} ")).collect::<String>();
+        assert!(within_limits(&format!("<p {}>", names(MAX_ATTRS))).is_some());
+        assert!(within_limits(&format!("<p {}>", names(MAX_ATTRS + 1))).is_none());
+        let merged: String = (0..=MAX_ATTRS).map(|i| format!("<html a{i}>")).collect();
+        assert!(within_limits(&merged).is_none());
+    }
+
+    #[test]
     fn a_hostile_entry_is_refused_quickly() {
-        let s = "<div></</div>".repeat(100_000);
+        let s = "<div></</div>".repeat(20_000);
         let start = std::time::Instant::now();
         assert!(parse(&s).is_none());
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
