@@ -11,7 +11,9 @@
 //!    50 same as 60, allowing typos (fewer edits first)
 //!    40-48 every query word occurs in the definition text (+2 per query word that is a title word);
 //!          ties: the result line holds the query as written, then all its content words, then
-//!          neither; then common words before names and places; then the shorter definition
+//!          neither; then common words before names and places; then the shorter definition.
+//!          Every entry found for all the words is ranked, however many there are (a partly
+//!          typed last word is still expanded to a limited number of terms).
 //!    20-39 some of the query words occur (only when nothing better exists)
 //! Tiers below 50 are comparable only within one dictionary (`lookup` takes turns between them).
 //! A query without letters or digits (`€`) finds only the entries titled exactly that.
@@ -19,7 +21,8 @@ mod typos;
 
 use crate::index::{fold_key, Index, Terms};
 use crate::text::{ascii_words, tokens, unescape_entities};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use typos::{fuzzy_terms, typo_distance};
 use unicode_normalization::UnicodeNormalization;
 
@@ -153,6 +156,21 @@ fn mk_typo_key(dist: usize, title_chars: usize, doc: u32) -> u64 {
         | ((15 - dist.min(15)) as u64) << 44
         | ((0xFFF - title_chars.min(0xFFF)) as u64) << 32
         | (u32::MAX - doc) as u64
+}
+
+/// The `limit` highest keys seen so far, with their docs; the lowest of them is on top. Keys are
+/// unique (they hold the doc id), so which are kept does not depend on the order of offering.
+type Top = BinaryHeap<Reverse<(u64, u32)>>;
+
+/// Keep `(key, doc)` if it is among the best `limit`, never holding more than that.
+fn keep_top(top: &mut Top, limit: usize, key: u64, doc: u32) {
+    if top.len() < limit {
+        top.push(Reverse((key, doc)));
+    } else if let Some(mut lowest) = top.peek_mut() {
+        if key > lowest.0 .0 {
+            *lowest = Reverse((key, doc));
+        }
+    }
 }
 
 /// Record a candidate; untitled entries (front matter) are never results.
@@ -485,22 +503,42 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
             for l in it {
                 acc.retain(|d| l.binary_search(d).is_ok());
             }
-            for doc in acc.into_iter().take(CANDIDATE_CAP) {
-                if !best.contains_key(&doc) {
-                    let tt = tokens(ix.doc(doc).title);
-                    let mut uniq: Vec<&String> = qt
-                        .iter()
-                        .filter(|q| tt.contains(q) && !STOPWORDS.contains(&q.as_str()))
-                        .collect();
+            // Every match is ranked: a cut by doc id would hide better entries further on. Only
+            // titles the index says hold a query word are tokenized, and only the top keys are held.
+            let words: Vec<&String> = qt
+                .iter()
+                .filter(|q| !STOPWORDS.contains(&q.as_str()))
+                .collect();
+            let mut titled: Vec<u32> = vec![];
+            for q in &words {
+                let docs = head_docs(&head, q, false);
+                titled.extend(docs.into_iter().filter(|d| d.1).map(|d| d.0));
+            }
+            titled.sort_unstable();
+            let mut top = Top::new();
+            for doc in acc {
+                if best.contains_key(&doc) {
+                    continue;
+                }
+                let d = ix.doc(doc);
+                let mut named = 0;
+                if titled.binary_search(&doc).is_ok() {
+                    let tt = tokens(d.title);
+                    let mut uniq: Vec<&&String> = words.iter().filter(|q| tt.contains(q)).collect();
                     uniq.sort();
                     uniq.dedup();
-                    let named = uniq.len().min(4) as u64;
-                    let line = line_match(ix.shown(doc).subtitle, qt);
-                    let size = ix.doc(doc).size;
-                    let common = !ix.doc(doc).title.starts_with(char::is_uppercase);
-                    let key = mk_full_key(T_FULL + named * 2, line, common, size, doc);
-                    put(ix, &mut best, doc, key);
+                    named = uniq.len().min(4) as u64;
                 }
+                let line = line_match(ix.shown(doc).subtitle, qt);
+                let common = !d.title.starts_with(char::is_uppercase);
+                let key = mk_full_key(T_FULL + named * 2, line, common, d.size, doc);
+                // `put` drops untitled entries, so they must not take a place among the kept
+                if !d.title.trim().is_empty() {
+                    keep_top(&mut top, limit, key, doc);
+                }
+            }
+            for Reverse((key, doc)) in top {
+                put(ix, &mut best, doc, key);
             }
         }
     }
@@ -572,7 +610,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         .into_iter()
         .map(|(doc, key)| Hit { doc, key })
         .collect();
-    hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.key));
+    hits.sort_unstable_by_key(|a| Reverse(a.key));
     hits.truncate(limit);
     hits
 }
