@@ -462,6 +462,25 @@ fn an_upgrade_waits_for_an_older_bds_migration() {
 }
 
 #[test]
+fn an_older_bd_is_recognised_after_its_binary_is_moved_or_deleted() {
+    let root = std::env::temp_dir().join(format!("bd-cli-old-gone-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    for moved in [Some(root.join("trashed")), None] {
+        let mut old = older_bd(&root);
+        std::fs::write(Job::Migrate.lock_path(&data), old.id().to_string()).unwrap();
+        match &moved {
+            Some(to) => std::fs::rename(root.join("bd"), to).unwrap(),
+            None => std::fs::remove_file(root.join("bd")).unwrap(),
+        }
+        let held = Job::Migrate.held_by_older_bd(&data, "bd");
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(held, "moved to {moved:?}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_migration_leaves_an_older_bds_migration_alone() {
     let root = std::env::temp_dir().join(format!("bd-cli-old-mig-{}", uuid::Uuid::new_v4()));
     let data = DataDir::create(&root).unwrap();

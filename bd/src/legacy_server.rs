@@ -144,6 +144,61 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
+    /// Start this test binary as `executable`, a fake server on `database`.
+    fn serve(executable: &Path, database: &Path) -> Child {
+        std::fs::copy(std::env::current_exe().unwrap(), executable).unwrap();
+        // The test harness accepts its helper arguments before the database flag via --.
+        Child(
+            std::process::Command::new(executable)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "legacy_server::tests::fake_server",
+                    "--",
+                    "--db-path",
+                ])
+                .arg(database)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn exits(child: &mut Child) -> bool {
+        (0..100).any(|_| {
+            if child.0.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            false
+        })
+    }
+
+    #[test]
+    fn a_recorded_server_is_stopped_after_its_binary_is_moved_or_deleted() {
+        let root = std::env::temp_dir().join(format!("bd-moved-server-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let data = DataDir::create(root.join("data")).unwrap();
+        let executable = root.join(SERVER);
+        for moved in [Some(root.join("old server")), None] {
+            let mut child = serve(&executable, &data.file("db"));
+            match &moved {
+                Some(to) => std::fs::rename(&executable, to).unwrap(),
+                None => std::fs::remove_file(&executable).unwrap(),
+            }
+            let pid = child.0.id();
+            // without the pid record, the path it was started from is not enough
+            std::fs::write(data.file("server.pid"), "0").unwrap();
+            stop(&data, &root);
+            assert!(!exits(&mut child), "unrecorded, moved to {moved:?}");
+            std::fs::write(data.file("server.pid"), pid.to_string()).unwrap();
+            stop(&data, &root);
+            assert!(exits(&mut child), "recorded, moved to {moved:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn legacy_server_verifies_both_executable_and_database() {
         let root = std::env::temp_dir().join(format!("bd-legacy-server-{}", uuid::Uuid::new_v4()));
