@@ -516,3 +516,13 @@ fn probes_do_not_read_each_other_as_a_running_job() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Over NFSv4 a shared lock on a write-only handle can be refused, so a held one would read as free.
+#[test]
+fn lock_files_are_opened_for_reading() {
+    use std::io::Read;
+    let path = std::env::temp_dir().join(format!("bd-cli-lock-{}", uuid::Uuid::new_v4()));
+    let mut held = crate::store::lock_shared(&path).unwrap();
+    assert!(held.read(&mut [0]).is_ok(), "a lock file must be readable");
+    std::fs::remove_file(&path).unwrap();
+}

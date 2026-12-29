@@ -181,6 +181,8 @@ fn open_lock_file(path: &Path) -> Result<File> {
     OpenOptions::new()
         .create(true)
         .truncate(false)
+        // over NFSv4 a shared flock may need read access and an exclusive one write access
+        .read(true)
         .write(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))
