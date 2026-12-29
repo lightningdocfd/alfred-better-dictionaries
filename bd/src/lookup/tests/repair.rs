@@ -1,6 +1,6 @@
 //! First-run setup and the rebuild of indexes that do not open or turn out damaged.
 use super::*;
-use crate::lookup::repair::{DAMAGED, STATUS_FRESH_SECS};
+use crate::lookup::repair::{attach_repair_notice, Cause, Repair, DAMAGED, STATUS_FRESH_SECS};
 use crate::retry::MIGRATE_RETRY_SECS;
 
 #[test]
@@ -162,7 +162,7 @@ fn a_new_index_published_since_the_damaged_one_was_opened_is_kept() {
 fn a_recent_upgrade_failure_is_shown_not_retried() {
     let data = data_with_good_dict();
     add_broken_dict(&data);
-    std::fs::write(Job::Migrate.failed_path(&data), "disk full").unwrap();
+    crate::retry::record_migrate_failure(&data, "disk full").unwrap();
     let started = RefCell::new(vec![]);
     let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
     let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
@@ -188,6 +188,64 @@ fn a_recent_upgrade_failure_is_shown_not_retried() {
         .unwrap()
         .contains(".dict-import"));
     std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_setup_failure_whose_reason_could_not_be_saved_still_says_something() {
+    // what a full disk leaves
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "").unwrap();
+    std::fs::write(data.file("setup.tried"), "0").unwrap();
+    let spawn = |_: &DataDir, _: Job| {};
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(
+        v["items"][0]["subtitle"],
+        "The reason could not be recorded (is the disk full?)"
+    );
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_empty_setup_failure_is_shown_even_when_a_retry_is_due() {
+    // a full disk cannot write setup.tried either, so a retry is always due
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(
+        v["items"][0]["subtitle"],
+        "The reason could not be recorded (is the disk full?)"
+    );
+    assert_eq!(v["rerun"], 1, "the retry's results appear by themselves");
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_setup_failure_whose_attempt_could_not_be_recorded_is_shown() {
+    // a disk that filled after an earlier failure: replacing setup.failed frees the room for the
+    // new reason, but setup.tried stays as it was, or was never written
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "no space left\n").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(v["items"][0]["subtitle"], "no space left");
+    assert_eq!(v["rerun"], 1);
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_upgrade_failure_without_a_reason_still_says_something() {
+    let mut v = serde_json::json!({"items": []});
+    attach_repair_notice(&mut v, Repair::Failed(String::new()), Cause::Upgrade, None);
+    let subtitle = v["items"][0]["subtitle"].as_str().unwrap();
+    assert!(
+        subtitle.starts_with("The reason could not be recorded (is the disk full?). Details"),
+        "{subtitle}"
+    );
 }
 
 #[test]
@@ -229,12 +287,14 @@ fn a_failed_setup_says_why_until_it_may_be_tried_again() {
     assert!(started.borrow().is_empty());
     // two minutes on, it is retried for someone with nothing to search, not for someone who has
     let earlier = SystemTime::now() - Duration::from_secs(120);
-    File::options()
-        .write(true)
-        .open(&tried)
-        .unwrap()
-        .set_modified(earlier)
-        .unwrap();
+    for marker in [&tried, &Job::Setup.failed_path(&data)] {
+        File::options()
+            .write(true)
+            .open(marker)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+    }
     let other = DictRef {
         title: "Other".into(),
         id: "other".into(),
@@ -496,4 +556,65 @@ fn a_definition_that_reads_like_the_failure_keeps_its_index() {
 
 fn defn_of(word: &str) -> String {
     format!(r#"<d:entry d:title="{word}">{word}</d:entry>"#)
+}
+
+#[test]
+fn an_upgrade_failure_whose_reason_cannot_be_written_still_delays_the_retry() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    // a folder in the marker's place fails the write, as a full disk does
+    std::fs::create_dir(Job::Migrate.failed_path(&data)).unwrap();
+    assert!(crate::retry::record_migrate_failure(&data, "disk full").is_err());
+    assert!(crate::pack::needs_reimport(&data, "bad"));
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(titles(&v).iter().any(|t| t.ends_with("failed")));
+    assert!(started.borrow().is_empty());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_marker_left_without_its_reason_gives_its_place_to_the_fallback() {
+    // on a disk with room for one more file, keeping both would leave only the one ignored
+    let data = data_with_good_dict();
+    let marker = Job::Migrate.failed_path(&data);
+    std::os::unix::fs::symlink("/dev/full", &marker).unwrap();
+    assert!(crate::retry::record_migrate_failure(&data, "disk full").is_err());
+    assert!(marker.symlink_metadata().is_err());
+    assert!(crate::retry::recent_migrate_failure(&data).is_some());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_failure_reason_cut_inside_a_character_still_delays_the_retry() {
+    let data = data_with_good_dict();
+    crate::retry::record_migrate_failure(&data, "Petit Larouss\u{e9}").unwrap();
+    let marker = Job::Migrate.failed_path(&data);
+    let mut bytes = std::fs::read(&marker).unwrap();
+    bytes.pop();
+    std::fs::write(&marker, bytes).unwrap();
+    let why = crate::retry::recent_migrate_failure(&data).unwrap();
+    assert!(why.starts_with("Petit Larouss"), "{why}");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_upgrade_failure_another_bd_recorded_does_not_delay_the_rebuild() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    // bd 0.12.2 and earlier wrote the reason alone, or nothing on a full disk; later versions put
+    // their own first
+    std::fs::write(data.file("migrate.failed.0.0.1"), "").unwrap();
+    for marker in ["", "invalid gzip header", "bd 0.0.1: invalid gzip header"] {
+        std::fs::write(Job::Migrate.failed_path(&data), marker).unwrap();
+        assert!(!crate::pack::needs_reimport(&data, "bad"), "{marker}");
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+        let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+        assert_eq!(*started.borrow(), [Job::Migrate], "{marker}");
+        assert!(titles(&v).iter().any(|t| t.starts_with("Upgrading your")));
+    }
+    std::fs::remove_dir_all(data.path()).unwrap();
 }

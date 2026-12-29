@@ -15,12 +15,12 @@ mod titles;
 pub use damage::{check_damaged, is_damaged};
 #[cfg(test)]
 pub use format::single_definition_pack;
-pub use format::{read_from_pack, MAX_DEFINITION_BYTES};
+pub use format::{definition_hashes, read_from_pack, MAX_DEFINITION_BYTES};
 pub use reindex::reindex_from_pack;
 pub use titles::{group_by_title, title_of};
 
-use crate::store::{lock_exclusive, DataDir};
-use crate::{index, item, ui};
+use crate::store::{lock_exclusive, try_lock_exclusive, DataDir};
+use crate::{index, item, sweep, ui};
 use anyhow::{bail, Result};
 use publish::{sync, Publish, PUBLISH};
 use rayon::prelude::*;
@@ -106,25 +106,46 @@ pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
     let rebuildable = File::open(data.pack(id)).is_ok() || data.legacy_html(id).is_dir();
     !rebuildable
         || crate::retry::migrate_crashed(data)
-        || crate::store::modified_within(
-            &crate::store::Job::Migrate.failed_path(data),
-            crate::retry::MIGRATE_RETRY_SECS,
-        )
+        || crate::retry::recent_migrate_failure(data).is_some()
 }
 
-/// Delete temp files a crashed build left in the dictionary's folder. Callers hold the
-/// dictionary's lock, so no live writer owns them.
-fn remove_stale_temps(data: &DataDir, id: &str) {
-    for e in std::fs::read_dir(data.dict_dir(id))
+/// True if `name` is a half-written file that the holder of the dictionary lock may delete.
+fn is_stale_temp(name: &str) -> bool {
+    name == "index.bin.new"
+        || match sweep::temp_of(name) {
+            // builds write these, under the lock
+            Some(("defs.pack" | "index.bin" | "index.bin.new", _)) => true,
+            // lookups write these without it
+            Some(("index.bin.ok" | "defs.pack.damaged", pid)) => sweep::gone(pid),
+            _ => false,
+        }
+}
+
+/// The half-written files in the dictionary's folder.
+fn stale_temps(data: &DataDir, id: &str) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(data.dict_dir(id))
         .into_iter()
         .flatten()
         .flatten()
-    {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        let is_file = e.file_type().is_ok_and(|t| t.is_file());
-        if is_file && (name.ends_with(".tmp") || name.starts_with("index.bin.new")) {
+        .filter(|e| e.file_name().to_str().is_some_and(is_stale_temp))
+}
+
+/// Delete temp files a crashed build or lookup left in the dictionary's folder. Callers hold the
+/// dictionary's lock.
+fn remove_stale_temps(data: &DataDir, id: &str) {
+    for e in stale_temps(data, id) {
+        if e.file_type().is_ok_and(|t| t.is_file()) {
             let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Clear a crashed writer's leftovers from the folder `id`, unless a build holds it. Only a
+/// folder with such a file is locked, and only those files go, so `cache/` and old data never do.
+pub fn sweep_temps(data: &DataDir, id: &str) {
+    if stale_temps(data, id).next().is_some() {
+        if let Ok(Some(_lock)) = try_lock_exclusive(&data.dict_lock(id)) {
+            remove_stale_temps(data, id);
         }
     }
 }
