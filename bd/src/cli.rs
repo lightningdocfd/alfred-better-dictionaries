@@ -8,6 +8,7 @@ use crate::store::{
 use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, sweep, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: bd <import|search|lookup|ui|setup|list-unimported|prepare-workflow|migrate|factory-reset|package|upgrade|say-ipa|version> ...";
@@ -52,26 +53,28 @@ enum Command {
         data: Option<PathBuf>,
     },
     Package {
-        repo: String,
-        out: String,
+        repo: PathBuf,
+        out: PathBuf,
     },
     Upgrade {
-        repo: String,
-        dest: Option<String>,
+        repo: PathBuf,
+        dest: Option<PathBuf>,
         migrate: bool,
         backup: Backup,
     },
     SayIpa {
         ipa: String,
         voice: String,
-        out: Option<String>,
+        out: Option<PathBuf>,
         play: bool,
     },
     Version,
 }
 
 /// The arguments after the subcommand name, consumed flag by flag and then positionally.
-struct Args(Vec<String>);
+/// Paths are kept as given; text (queries, ids) has bytes that are not UTF-8 replaced, so no
+/// argument can stop a script filter from printing its JSON.
+struct Args(Vec<OsString>);
 
 impl Args {
     /// Remove `--name` wherever it appears; true if it was there.
@@ -82,7 +85,7 @@ impl Args {
     }
 
     /// Remove `--name <value>`; an error if the flag has no value.
-    fn value(&mut self, name: &str) -> Result<Option<String>> {
+    fn value(&mut self, name: &str) -> Result<Option<OsString>> {
         let Some(at) = self.0.iter().position(|a| a == name) else {
             return Ok(None);
         };
@@ -96,19 +99,28 @@ impl Args {
 
     /// Fail on any `--option` nobody consumed (a typo such as `--keep-backups`).
     fn no_unknown_flags(&self) -> Result<()> {
-        match self.0.iter().find(|a| a.starts_with("--")) {
-            Some(f) => bail!("unknown option {f}"),
+        match self
+            .0
+            .iter()
+            .find(|a| a.as_encoded_bytes().starts_with(b"--"))
+        {
+            Some(f) => bail!("unknown option {}", f.to_string_lossy()),
             None => Ok(()),
         }
     }
 
     /// The next positional argument.
-    fn next(&mut self) -> Option<String> {
+    fn next(&mut self) -> Option<OsString> {
         (!self.0.is_empty()).then(|| self.0.remove(0))
     }
 
+    /// The next positional argument as text.
+    fn text(&mut self) -> Option<String> {
+        self.next().map(lossy)
+    }
+
     /// The next positional argument, or a usage error.
-    fn required(&mut self, usage: &str) -> Result<String> {
+    fn required(&mut self, usage: &str) -> Result<OsString> {
         self.next().with_context(|| format!("usage: {usage}"))
     }
 
@@ -116,6 +128,10 @@ impl Args {
     fn data(&mut self) -> Option<PathBuf> {
         self.next().filter(|d| !d.is_empty()).map(PathBuf::from)
     }
+}
+
+fn lossy(arg: OsString) -> String {
+    arg.to_string_lossy().into_owned()
 }
 
 fn backup_of(keep: bool) -> Backup {
@@ -126,9 +142,9 @@ fn backup_of(keep: bool) -> Backup {
     }
 }
 
-fn parse(args: Vec<String>) -> Result<Command> {
+fn parse(args: Vec<OsString>) -> Result<Command> {
     let mut args = Args(args);
-    let Some(cmd) = args.next() else {
+    let Some(cmd) = args.text() else {
         bail!(USAGE);
     };
     // Search commands take raw query text, which may begin with dashes.
@@ -137,7 +153,7 @@ fn parse(args: Vec<String>) -> Result<Command> {
     let keep_backup = takes(&["migrate", "upgrade"]) && args.flag("--keep-backup");
     let migrate_after = !(takes(&["upgrade"]) && args.flag("--no-migrate"));
     let voice = if takes(&["say-ipa"]) {
-        args.value("--voice")?
+        args.value("--voice")?.map(lossy)
     } else {
         None
     };
@@ -168,37 +184,38 @@ fn parse(args: Vec<String>) -> Result<Command> {
         },
         "prepare-workflow" => Command::PrepareWorkflow { no_orig },
         "search" => Command::Search {
-            id: args.required("bd search <dict_id> <query>")?,
-            query: args.next().unwrap_or_default(),
+            id: lossy(args.required("bd search <dict_id> <query>")?),
+            query: args.text().unwrap_or_default(),
             data: args.data(),
         },
         "lookup" => Command::Lookup {
-            query: args.next().unwrap_or_default(),
+            query: args.text().unwrap_or_default(),
             data: args.data(),
         },
         "ui" => Command::Ui {
-            query: args.next().unwrap_or_default(),
+            query: args.text().unwrap_or_default(),
         },
         "factory-reset" => Command::FactoryReset { data: args.data() },
         "prune" => Command::Prune { data: args.data() },
         "package" => {
             let usage = "bd package <repo> <out_dir>";
             Command::Package {
-                repo: args.required(usage)?,
-                out: args.required(usage)?,
+                repo: args.required(usage)?.into(),
+                out: args.required(usage)?.into(),
             }
         }
         "upgrade" => Command::Upgrade {
             repo: args
-                .required("bd upgrade <repo> [workflow_dir] [--no-migrate] [--keep-backup]")?,
-            dest: args.next(),
+                .required("bd upgrade <repo> [workflow_dir] [--no-migrate] [--keep-backup]")?
+                .into(),
+            dest: args.next().map(PathBuf::from),
             migrate: migrate_after,
             backup: backup_of(keep_backup),
         },
         "say-ipa" => Command::SayIpa {
-            ipa: args.required("bd say-ipa <ipa> [--voice Salli]")?,
+            ipa: lossy(args.required("bd say-ipa <ipa> [--voice Salli]")?),
             voice: voice.unwrap_or_else(|| "Salli".into()),
-            out,
+            out: out.map(PathBuf::from),
             play,
         },
         "version" => Command::Version,
@@ -212,7 +229,7 @@ fn parse(args: Vec<String>) -> Result<Command> {
 }
 
 /// Parse `args` (everything after the program name) and run the subcommand.
-pub fn run(args: Vec<String>) -> Result<()> {
+pub fn run(args: Vec<OsString>) -> Result<()> {
     execute(parse(args)?)
 }
 
@@ -304,15 +321,15 @@ fn execute(command: Command) -> Result<()> {
             sweep::data_folder(&data);
             Ok(())
         }
-        Command::Package { repo, out } => pkg::package(Path::new(&repo), Path::new(&out)),
+        Command::Package { repo, out } => pkg::package(&repo, &out),
         Command::Upgrade {
             repo,
             dest,
             migrate,
             backup,
         } => pkg::upgrade(
-            Path::new(&repo),
-            dest.as_deref().map(Path::new),
+            &repo,
+            dest.as_deref(),
             |dest| {
                 let data = env::data_dir(dest)?;
                 let upgrading = prepare_upgrade(&data, backup)?;
@@ -341,7 +358,7 @@ fn execute(command: Command) -> Result<()> {
         } => say::say_ipa(
             &ipa,
             &voice,
-            out.as_deref().map(Path::new),
+            out.as_deref(),
             if play {
                 say::Playback::Play
             } else {

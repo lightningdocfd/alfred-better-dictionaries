@@ -319,6 +319,37 @@ fn a_keyword_search_has_old_pages_pruned_by_another_process() {
     assert!(!page.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_does_not_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = Sandbox::new();
+    let run = |args: &[&[u8]]| {
+        Command::new(env!("CARGO_BIN_EXE_bd"))
+            .args(args.iter().map(|a| OsStr::from_bytes(a)))
+            .env("BD_WORKFLOW_DIR", sandbox.path("wf"))
+            .env("alfred_workflow_data", sandbox.path("data"))
+            .env("HOME", &sandbox.0)
+            .env("dict_id", "")
+            .output()
+            .unwrap()
+    };
+    std::fs::write(sandbox.path("data/setup.tried"), "").unwrap();
+    // the script filters still answer with JSON
+    for args in [
+        &[&b"lookup"[..], b"caf\xe9"][..],
+        &[b"search", b"d\xe9", b"caf\xe9"],
+        &[b"ui", b"caf\xe9"],
+    ] {
+        printed(&run(args));
+    }
+    // a path is passed on as given, and a failure is the notification's usual line
+    let out = run(&[b"import", b"/nowhere\xe9.dictionary"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.starts_with(b"Import failed: "), "{out:?}");
+}
+
 #[test]
 fn a_killed_writers_temp_files_are_cleared_by_later_runs() {
     let s = Sandbox::new();
