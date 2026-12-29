@@ -6,10 +6,14 @@ fn package_exports_the_ui_and_stock_graph_without_the_pane_or_local_searches() {
     use std::os::unix::fs::PermissionsExt;
     let t = Tmp::new();
     let repo = make_repo(&t.0, "new");
-    let readme = "# Better Dictionaries\n\nLook up words like café & résumé.\n";
-    std::fs::write(repo.join("README.md"), readme).unwrap();
     let path = repo.join(PLIST);
     std::fs::write(&path, LATEST).unwrap();
+    // the workflow's own About text: the GitHub README links files the package does not ship
+    let about = "Type `lookup` to find words like café & résumé.\n";
+    let mut wf = Value::from_file(&path).unwrap();
+    let root = wf.as_dictionary_mut().unwrap();
+    root.insert("readme".into(), Value::String(about.into()));
+    wf.to_file_xml(&path).unwrap();
     let mut graph = crate::graph::Graph::load(&path).unwrap();
     let local = graph.new_hotkey("local").unwrap();
     graph
@@ -37,7 +41,7 @@ fn package_exports_the_ui_and_stock_graph_without_the_pane_or_local_searches() {
     let wf = Value::from_file(out.join(PLIST)).unwrap();
     let root = wf.as_dictionary().unwrap();
     assert!(find_object(root, &local).is_none());
-    assert_eq!(root.get("readme").and_then(Value::as_string), Some(readme));
+    assert_eq!(root.get("readme").and_then(Value::as_string), Some(about));
     assert_eq!(edges(&wf, crate::graph::LOOKUP_INPUT, UI), 1);
     assert_graph_integrity(&wf);
 }
