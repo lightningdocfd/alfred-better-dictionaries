@@ -25,8 +25,8 @@ const VOID: [&str; 13] = [
 ];
 
 /// Elements whose content the HTML parser reads as text, not markup.
-const RAW_TEXT: [&str; 8] = [
-    "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "title",
+const RAW_TEXT: [&str; 9] = [
+    "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "title", "xmp",
 ];
 
 /// One start or end tag: where it ends, its name, and whether it closes itself (`<a/>`).
@@ -108,9 +108,16 @@ fn tag_end(b: &[u8], mut j: usize) -> Option<(usize, bool, usize)> {
     None
 }
 
+/// Whether the bytes after a tag's name hold an attribute before the tag ends.
+fn has_attribute(rest: &[u8]) -> bool {
+    rest.iter()
+        .find(|&&c| !c.is_ascii_whitespace() && c != b'/')
+        .is_some_and(|&c| c != b'>')
+}
+
 /// Whether a tag may hold more than [`MAX_ATTRIBUTES`] attributes, or `s` more than one `<html>`
-/// tag, whose attributes the parser gathers on one element. Every `<` is taken as a possible tag,
-/// so nothing the parser's context changes can hide one; one pass follows them all at once. A
+/// tag with attributes, which the parser gathers on one element. Every `<` is taken as a possible
+/// tag, so nothing the parser's context changes can hide one; one pass follows them all at once. A
 /// comment or script that looks like such a tag is refused too.
 fn too_many_attributes(s: &str) -> bool {
     let b = s.as_bytes();
@@ -150,6 +157,7 @@ fn too_many_attributes(s: &str) -> bool {
                 .is_some_and(|n| n.eq_ignore_ascii_case(b"html"))
             && b.get(i + 5)
                 .is_some_and(|&c| c.is_ascii_whitespace() || c == b'/' || c == b'>')
+            && has_attribute(&b[i + 5..])
         {
             html_tags += 1;
             if html_tags > 1 {
@@ -175,7 +183,11 @@ fn skipped(rest: &str) -> Option<usize> {
             head.ends_with("--") || (n >= 7 && head.ends_with("--!"))
         });
         Some(end.map_or(rest.len(), |n| n + 1))
-    } else if rest.starts_with("<!") || rest.starts_with("<?") {
+    } else if rest.starts_with("<!")
+        || rest.starts_with("<?")
+        // `</` before anything but a letter is a comment too
+        || (rest.starts_with("</") && !rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic))
+    {
         Some(rest.find('>').map_or(rest.len(), |n| n + 1))
     } else {
         None
@@ -405,6 +417,25 @@ mod tests {
     fn repeated_html_tags_are_unsafe() {
         assert!(!too_deep("<html a=1><p>x</p></html>"));
         assert!(too_deep("<html a=1><HTML b=2>"));
+        assert!(too_deep("<html/a><html\n\n b>"));
+    }
+
+    #[test]
+    fn html_tags_without_attributes_add_nothing_to_merge() {
+        assert!(!too_deep(
+            "<!-- <html> and <html/> --><html a=1><p>x</p></html>"
+        ));
+        assert!(!too_deep(&"<html ><html />".repeat(100)));
+    }
+
+    #[test]
+    fn xmp_content_is_text_not_tags() {
+        let bs = " a".repeat(MAX_FORMATTING_ATTRIBUTES + 1);
+        assert!(too_deep(&format!("<xmp><style></xmp><b{bs}>x</b>")));
+        assert!(!too_deep(&format!(
+            "<xmp>{}</xmp>",
+            "<div>".repeat(MAX_DEPTH + 1)
+        )));
     }
 
     #[test]
@@ -428,6 +459,9 @@ mod tests {
             format!("<textarea><a b='</textarea>{divs}"),
             "<p><b></p>".repeat(MAX_DEPTH + 1),
             format!("<svg><style>{}", "<g>".repeat(MAX_DEPTH + 1)),
+            format!("</<xmp>{divs}"),
+            format!("</ <style>{divs}"),
+            format!("</\0<textarea>{divs}"),
         ] {
             assert!(too_deep(&s), "{}", &s[..24]);
         }
