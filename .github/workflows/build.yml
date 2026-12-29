@@ -19,8 +19,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A pull request branch is also a push. Its push run skips every job, so CI runs once;
+  # a trigger filter would have to name the default branch, and would break if renamed.
   lint:
     name: Lint (ubuntu-latest)
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -50,6 +53,7 @@ jobs:
 
   test:
     name: Test (ubuntu-latest)
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -70,6 +74,7 @@ jobs:
 
   deny:
     name: Dependency audit
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -83,14 +88,15 @@ jobs:
 
   shellcheck:
     name: ShellCheck
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: shellcheck *.sh
-        run: shellcheck ./*.sh .github/smoke.sh
+      - name: shellcheck
+        run: shellcheck ./*.sh .github/smoke.sh lookup.alfredui/ui.sh
 
   # Lint and test the macOS-only code, then build and smoke-test. Intel, because hosted
   # Apple silicon runners are often never assigned; the package is cross-built for arm64.
@@ -144,24 +150,18 @@ jobs:
             *.alfredworkflow
             *.alfredworkflow.sha256
           if-no-files-found: error
-
-  # Runs the shipped arm64 package itself when a runner is free. Releases do not wait for it.
-  arm64:
-    name: Run on Apple silicon (best effort)
-    needs: build
-    runs-on: macos-latest
-    timeout-minutes: 15
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # for arm64.yml; separate, because release publishes everything in `workflow`. A failed
+      # upload must not fail this job, which release needs: arm64.yml fails on its download.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        timeout-minutes: 5
         with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: workflow
-          path: dist
-      - name: Smoke test the packaged workflow
-        run: .github/smoke.sh "$PWD"/dist/*.alfredworkflow
+          name: smoke-test
+          path: |
+            .github/smoke.sh
+            .github/fixtures
+          include-hidden-files: true
+          if-no-files-found: error
 
   release:
     name: Release
@@ -182,13 +182,9 @@ jobs:
         with:
           name: workflow
           path: dist
-      - name: Attest build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.alfredworkflow
-
-      - name: Publish release (skips, never overwrites, if the version exists)
+      # attested only after publishing: a failed publish must leave no attestation
+      - name: Check what to publish and attest
+        id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -196,26 +192,53 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$VERSION"
+          publish=false
+          attest=false
+          digest="sha256:$(shasum -a 256 dist/*.alfredworkflow | cut -d' ' -f1)"
           if gh release view "$VERSION" >/dev/null 2>&1 \
             || gh api "repos/$GH_REPO/git/ref/tags/$VERSION" >/dev/null 2>&1; then
-            echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
-            exit 0
-          fi
-          # A later push can get here first. Leave the version's tag to an earlier push run that
-          # carries it and whose Release job is still to come. A run can stay unfinished long
-          # after that job ended (arm64 waiting for a runner), so the run's status is not enough.
-          earlier=$(gh api "repos/$GH_REPO/actions/workflows/build.yml/runs?branch=$GITHUB_REF_NAME&event=push&per_page=100" \
-            --jq ".workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER and .status != \"completed\") | \"\\(.id):\\(.head_sha)\"")
-          for run in $earlier; do
-            sha=${run#*:}
-            theirs=$(gh api "repos/$GH_REPO/contents/info.plist?ref=$sha" -H 'Accept: application/vnd.github.raw+json' \
-              | python3 -c 'import plistlib,sys;print(plistlib.loads(sys.stdin.buffer.read())["version"])')
-            [ "$theirs" = "$VERSION" ] || continue
-            ended=$(gh api "repos/$GH_REPO/actions/runs/${run%:*}/jobs?per_page=100" \
-              --jq '[.jobs[] | select(.name == "Release" and .status == "completed")] | length')
-            if [ "$ended" = 0 ]; then
-              echo "::notice::Release $VERSION is left to the run for $sha, pushed earlier and yet to reach its release. If it publishes nothing, re-run it, or re-run this job, once it has ended."
-              exit 0
+            # "Re-run failed jobs" after a failed attestation (a rebuild would differ).
+            # This endpoint returns published releases only, never drafts.
+            if gh api "repos/$GH_REPO/releases/tags/$VERSION" --jq '.assets[].digest' \
+              | grep -x "$digest" >/dev/null; then
+              attest=true
+              echo "::notice::Release $VERSION already holds this build; nothing published, attesting it."
+            else
+              echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
             fi
-          done
-          gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
+          else
+            # A later push can get here first. Leave the version's tag to an earlier push run that
+            # carries it and whose Release job is still to come. A run can stay unfinished long
+            # after that job ended (arm64 waiting for a runner), so the run's status is not enough.
+            earlier=$(gh api "repos/$GH_REPO/actions/workflows/build.yml/runs?branch=$GITHUB_REF_NAME&event=push&per_page=100" \
+              --jq ".workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER and .status != \"completed\") | \"\\(.id):\\(.head_sha)\"")
+            for run in $earlier; do
+              sha=${run#*:}
+              theirs=$(gh api "repos/$GH_REPO/contents/info.plist?ref=$sha" -H 'Accept: application/vnd.github.raw+json' \
+                | python3 -c 'import plistlib,sys;print(plistlib.loads(sys.stdin.buffer.read())["version"])')
+              [ "$theirs" = "$VERSION" ] || continue
+              ended=$(gh api "repos/$GH_REPO/actions/runs/${run%:*}/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "Release" and .status == "completed")] | length')
+              if [ "$ended" = 0 ]; then
+                echo "::notice::Release $VERSION is left to the run for $sha, pushed earlier and yet to reach its release. If it publishes nothing, re-run it, or re-run this job, once it has ended."
+                exit 0
+              fi
+            done
+            publish=true
+            attest=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "attest=$attest" >> "$GITHUB_OUTPUT"
+      - name: Publish release (never overwrites)
+        if: steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
+      - name: Attest build provenance
+        if: steps.check.outputs.attest == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.alfredworkflow

@@ -3,10 +3,13 @@ use crate::{markup, text};
 use anyhow::{anyhow, Result};
 use scraper::node::Element;
 use scraper::{ElementRef, Html, Node, Selector};
+use std::ops::Range;
 
 const SUBTITLE_MAX_CHARS: usize = 300;
 /// Only the start of an entry is parsed for the result line (entries reach 450 KB).
 const DISPLAY_PARSE_MAX_BYTES: usize = 32 * 1024;
+/// Far more than any real entry's inflected forms; bounds what one entry adds to the index.
+const FORMS_MAX_BYTES: usize = 16 * 1024;
 const BLOCK_TAGS: [&str; 9] = ["div", "p", "br", "li", "tr", "h1", "h2", "h3", "d:entry"];
 
 fn text_of<'a>(it: impl Iterator<Item = &'a str>) -> String {
@@ -27,7 +30,6 @@ pub fn base16(s: &str) -> String {
 pub struct Sel {
     def: Selector,
     forms: Selector,
-    inflections: Selector,
     ipa_solitary: Selector,
     ipa: Selector,
 }
@@ -40,7 +42,6 @@ impl Sel {
         Ok(Sel {
             def: parse(r#"[d\:def="1"]"#)?,
             forms: parse(".infg")?,
-            inflections: parse(".infg .inf")?,
             ipa_solitary: parse(r#"[d\:prn="IPA solitary"]"#)?,
             ipa: parse(r#"[d\:prn="IPA"]"#)?,
         })
@@ -164,21 +165,110 @@ fn visible_text(e: ElementRef<'_>) -> String {
 }
 
 /// Every inflected form of the entry: each `.inf` inside its `.infg` groups (the dictionary puts
-/// "runs", "running" and the past "ran" in separate groups, with pronunciations beside them).
-/// An entry whose groups carry no `.inf` keeps the first group's text.
+/// "runs", "running" and the past "ran" in separate groups, with pronunciations beside them),
+/// including one inside another. An entry whose groups carry no `.inf` keeps the first group's
+/// text.
 fn inflections(sel: &Sel, doc: &Html) -> String {
-    let forms: Vec<String> = doc
-        .select(&sel.inflections)
-        .map(|e| visible_text(e).trim().to_string())
-        .filter(|f| !f.is_empty())
-        .collect();
-    if !forms.is_empty() {
-        return forms.join(", ");
+    let (text, spans) = inf_spans(doc.root_element());
+    let forms = cap_forms(spans.into_iter().map(|span| &text[span]));
+    if let Some(forms) = forms {
+        return forms;
     }
-    doc.select(&sel.forms)
+    let group = doc
+        .select(&sel.forms)
         .next()
         .map(visible_text)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cap_forms(group.split(", ")).unwrap_or_default()
+}
+
+/// Where each `.inf` inside an `.infg` has its text, trimmed, in the returned copy of the
+/// entry's text; in document order, without the blank ones. Nested ones share that copy, and one
+/// walk reads each element's classes once: matching `.infg .inf`, or copying each element's text,
+/// is quadratic in hostile markup.
+fn inf_spans(root: ElementRef<'_>) -> (String, Vec<Range<usize>>) {
+    let mut text = String::new();
+    // the trimmed range of `text` each listed element holds
+    let mut spans: Vec<(Option<usize>, usize)> = Vec::new();
+    // listed elements that have no text yet
+    let mut waiting: Vec<usize> = Vec::new();
+    // where the latest non-blank text ends
+    let mut end = 0;
+    // the nodes around this one: its id, `groups` outside it, the span it is listed as
+    let mut open: Vec<(_, usize, Option<usize>)> = Vec::new();
+    // open `.infg` elements, counted afresh inside a `<template>`, as the selector does
+    let mut groups = 0usize;
+    for n in root.descendants() {
+        let parent = n.parent().map(|p| p.id());
+        while let Some(&(id, outer, listed)) = open.last() {
+            if Some(id) == parent {
+                break;
+            }
+            open.pop();
+            groups = outer;
+            if let Some(i) = listed {
+                spans[i].1 = end;
+                // without text of its own, it must not take the next one's
+                waiting.pop_if(|w| *w == i);
+            }
+        }
+        match n.value() {
+            Node::Element(e) => {
+                let (mut inf, mut group) = (false, false);
+                for class in e.classes() {
+                    inf |= class == "inf";
+                    group |= class == "infg";
+                }
+                let listed = (inf && groups > 0).then(|| {
+                    waiting.push(spans.len());
+                    spans.push((None, 0));
+                    spans.len() - 1
+                });
+                open.push((n.id(), groups, listed));
+                groups += usize::from(group);
+            }
+            // a template's content
+            Node::Fragment => {
+                open.push((n.id(), groups, None));
+                groups = 0;
+            }
+            Node::Text(t) if !is_code(n.parent().map(|p| p.value())) => {
+                if !t.trim().is_empty() {
+                    let start = text.len() + (t.len() - t.trim_start().len());
+                    for i in waiting.drain(..) {
+                        spans[i].0 = Some(start);
+                    }
+                    end = text.len() + t.trim_end().len();
+                }
+                text.push_str(t);
+            }
+            _ => {}
+        }
+    }
+    for i in open.into_iter().filter_map(|(.., listed)| listed) {
+        spans[i].1 = end;
+    }
+    let spans = spans
+        .into_iter()
+        .filter_map(|(start, end)| start.map(|start| start..end))
+        .collect();
+    (text, spans)
+}
+
+/// `forms` joined, leaving out each that no longer fits in [`FORMS_MAX_BYTES`]: a form cut short
+/// would be indexed as a whole one. `None` when there are none.
+fn cap_forms<S: AsRef<str>>(forms: impl Iterator<Item = S>) -> Option<String> {
+    let mut out: Option<String> = None;
+    for form in forms {
+        let form = form.as_ref();
+        let joined = out.get_or_insert_default();
+        let comma = if joined.is_empty() { "" } else { ", " };
+        if joined.len() + comma.len() + form.len() <= FORMS_MAX_BYTES {
+            joined.push_str(comma);
+            joined.push_str(form);
+        }
+    }
+    out
 }
 
 /// The index record, search terms and result line of one definition.
@@ -310,6 +400,128 @@ mod tests {
     }
 
     #[test]
+    fn nested_inf_spans_do_not_multiply_the_forms() {
+        let d = format!(
+            r#"<d:entry d:title="x"><span class="infg">{}{}"#,
+            r#"<span class="inf">"#.repeat(250),
+            "a ".repeat(500)
+        );
+        let forms = prepare(&Sel::new().unwrap(), "x", "n", &d).rec.forms;
+        let whole = "a ".repeat(500);
+        assert!(forms.len() <= FORMS_MAX_BYTES);
+        assert!(forms.split(", ").all(|f| f == whole.trim_end()));
+    }
+
+    #[test]
+    fn an_inf_outside_every_group_hides_no_forms() {
+        let sel = Sel::new().unwrap();
+        let d = r#"<span class="inf">x<span class="infg"><span class="inf">runs</span></span><span class="infg"><span class="inf">ran</span></span></span>"#;
+        assert_eq!(prepare(&sel, "run", "n", d).rec.forms, "runs, ran");
+    }
+
+    #[test]
+    fn forms_deep_outside_every_group_are_read_in_linear_time() {
+        let d = format!(
+            r#"{}<span class="infg">{}</span>{}"#,
+            r#"<span class="inf">"#.repeat(250),
+            r#"<b class="inf">a</b>"#.repeat(5_000),
+            "</span>".repeat(250)
+        );
+        let sel = Sel::new().unwrap();
+        let start = std::time::Instant::now();
+        let p = prepare(&sel, "x", "n", &d);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(p.rec.forms.starts_with("a, a"));
+    }
+
+    #[test]
+    fn huge_forms_are_cut_between_forms() {
+        let sel = Sel::new().unwrap();
+        let many = r#"<span class="inf">runs on</span>"#.repeat(4_000);
+        let one = format!(r#"<span class="inf">{}</span>"#, "é".repeat(20_000));
+        for (inner, whole) in [(many, Some("runs on")), (one, None)] {
+            let d = format!(r#"<span class="infg">{inner}</span>"#);
+            let forms = prepare(&sel, "x", "n", &d).rec.forms;
+            assert!(forms.len() <= FORMS_MAX_BYTES);
+            match whole {
+                Some(whole) => assert!(!forms.is_empty() && forms.split(", ").all(|f| f == whole)),
+                None => assert_eq!(forms, ""),
+            }
+        }
+        // the group's own text, when it has no `.inf`, is bounded too
+        let d = format!(r#"<span class="infg">{}</span>"#, "exes ".repeat(10_000));
+        let forms = prepare(&sel, "x", "n", &d).rec.forms;
+        assert_eq!(forms, "");
+    }
+
+    #[test]
+    fn many_ancestor_classes_are_read_in_linear_time() {
+        let classes: String = (0..30_000).map(|i| format!("c{i} ")).collect();
+        let d = format!(
+            r#"<span class="{classes}"><span class="infg">{}</span></span>"#,
+            r#"<span class="inf">a</span>"#.repeat(30_000)
+        );
+        let sel = Sel::new().unwrap();
+        let start = std::time::Instant::now();
+        let p = prepare(&sel, "x", "n", &d);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(p.rec.forms.starts_with("a, a"));
+    }
+
+    #[test]
+    fn a_nested_inf_is_a_form_of_its_own() {
+        let d = r#"<span class="infg"><span class="inf">have <span class="inf">gone</span> </span></span>"#;
+        let p = prepare(&Sel::new().unwrap(), "go", "n", d);
+        assert_eq!(p.rec.forms, "have gone, gone");
+    }
+
+    #[test]
+    fn an_inf_without_text_is_no_form() {
+        let sel = Sel::new().unwrap();
+        for (d, forms) in [
+            (r#"<b class="infg">a <b class="inf"></b> b</b>"#, "a  b"),
+            (
+                r#"<b class="infg"><b class="inf"> </b> (<b class="inf">ran</b>)</b>"#,
+                "ran",
+            ),
+            (r#"<b class="infg"><b class="inf"></b>runs</b>"#, "runs"),
+        ] {
+            assert_eq!(prepare(&sel, "run", "n", d).rec.forms, forms, "{d}");
+        }
+    }
+
+    #[test]
+    fn a_template_does_not_end_its_group() {
+        let sel = Sel::new().unwrap();
+        for (d, forms) in [
+            (
+                r#"<b class="infg"><b class="inf">a<template>x</template>b</b></b>"#,
+                "axb",
+            ),
+            // as with the selector `.infg .inf`, a group does not reach into a template
+            (
+                r#"<b class="infg"><template><i class="inf">x</i></template><b class="inf">ran</b></b>"#,
+                "ran",
+            ),
+        ] {
+            assert_eq!(prepare(&sel, "run", "n", d).rec.forms, forms, "{d}");
+        }
+    }
+
+    #[test]
+    fn a_form_over_the_budget_is_left_out_not_cut() {
+        let sel = Sel::new().unwrap();
+        let forms = |d: &str| prepare(&sel, "run", "n", d).rec.forms;
+        // the cut would fall inside the last word
+        let long = format!("{}running", "a;".repeat(FORMS_MAX_BYTES / 2 - 2));
+        assert_eq!(forms(&format!(r#"<span class="infg">{long}</span>"#)), "");
+        let d = format!(
+            r#"<span class="infg"><span class="inf">runs</span><span class="inf">have {long}</span><span class="inf">ran</span></span>"#
+        );
+        assert_eq!(forms(&d), "runs, ran");
+    }
+
+    #[test]
     fn display_reads_only_the_start_of_huge_entries() {
         let sel = Sel::new().unwrap();
         // multi-byte text straddling the cut must not panic
@@ -420,7 +632,7 @@ mod tests {
         // this logic: changing the selectors, limits or output means `index::MAGIC` must be
         // bumped in the same change, then this golden value updated.
         // the two change together
-        assert_eq!(crate::index::MAGIC, b"BDIDX006");
+        assert_eq!(crate::index::MAGIC, b"BDIDX008");
         assert_eq!(
             hash, GOLDEN,
             "item::display output changed: bump index::MAGIC together with this golden value ({hash:#x}); {shown:?}"

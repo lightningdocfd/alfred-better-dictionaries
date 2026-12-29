@@ -9,7 +9,11 @@ use std::path::Path;
 
 use crate::pack::MAX_DEFINITION_BYTES;
 
-/// Size limits of a parse: per decompressed section, all sections together, and per definition.
+/// What holding one definition costs beyond its text: the `String` and its allocation.
+const DEFINITION_OVERHEAD: u64 = 64;
+
+/// Size limits of a parse: per decompressed section, all sections together (with what their
+/// definitions cost to hold), and per definition.
 #[derive(Debug, Clone, Copy)]
 struct Caps {
     section: u64,
@@ -49,8 +53,36 @@ fn inflate(comp: &[u8], cap: u64) -> Result<Vec<u8>> {
     Ok(dec)
 }
 
+/// Keep one definition, taking from `remaining` what it holds beyond the inflated bytes already
+/// counted. Without this, millions of tiny records would use many times the total cap.
+fn keep(bytes: &[u8], remaining: &mut u64, out: &mut Vec<String>) -> Result<()> {
+    // Replacing invalid UTF-8 never shortens the text, and can triple it, so the decoded length
+    // is charged before the text is allocated.
+    let replacement = char::REPLACEMENT_CHARACTER;
+    let len: usize = bytes
+        .utf8_chunks()
+        .map(|c| match c.invalid() {
+            [] => c.valid().len(),
+            _ => c.valid().len() + replacement.len_utf8(),
+        })
+        .sum();
+    let extra = DEFINITION_OVERHEAD + (len - bytes.len()) as u64;
+    *remaining = remaining
+        .checked_sub(extra)
+        .context("the definitions are too many or too large together")?;
+    let mut text = String::with_capacity(len);
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(replacement);
+        }
+    }
+    out.push(text);
+    Ok(())
+}
+
 /// Split a decompressed section of length-prefixed records; a record that runs past the end is an error.
-fn split_records(dec: &[u8], cap: u64, out: &mut Vec<String>) -> Result<()> {
+fn split_records(dec: &[u8], cap: u64, remaining: &mut u64, out: &mut Vec<String>) -> Result<()> {
     let mut p = 0;
     while p < dec.len() {
         let n = int_at(dec, p).context("record header clipped")?;
@@ -61,7 +93,7 @@ fn split_records(dec: &[u8], cap: u64, out: &mut Vec<String>) -> Result<()> {
             .checked_add(n)
             .filter(|&e| e <= dec.len())
             .context("record runs past the end of its section")?;
-        out.push(String::from_utf8_lossy(&dec[start..end]).into_owned());
+        keep(&dec[start..end], remaining, out)?;
         p = end;
     }
     Ok(())
@@ -121,9 +153,10 @@ fn parse(data: &[u8], caps: Caps) -> Result<Vec<String>> {
         if dec.starts_with(b"<d:entry") {
             check_definition(dec.len(), caps.definition)
                 .with_context(|| format!("section at offset {section}"))?;
-            out.push(String::from_utf8_lossy(&dec).into_owned());
+            keep(&dec, &mut remaining, &mut out)
+                .with_context(|| format!("section at offset {section}"))?;
         } else {
-            split_records(&dec, caps.definition, &mut out)
+            split_records(&dec, caps.definition, &mut remaining, &mut out)
                 .with_context(|| format!("section at offset {section}"))?;
         }
     }
@@ -373,12 +406,12 @@ mod tests {
             &[section(&a, a.len() as i32), section(&b, b.len() as i32)],
             true,
         );
-        let total = (a.len() + b.len()) as u64;
+        let total = (a.len() + b.len()) as u64 + 2 * DEFINITION_OVERHEAD;
         assert!(parse(&d, Caps { total, ..CAPS }).is_ok());
         let err = parse(
             &d,
             Caps {
-                total: total - 1,
+                total: total - DEFINITION_OVERHEAD - 1,
                 ..CAPS
             },
         )
@@ -399,6 +432,41 @@ mod tests {
             let err = format!("{:#}", parse(&d, caps).unwrap_err());
             assert!(err.contains("larger than 10"), "{err}");
         }
+    }
+
+    #[test]
+    fn many_tiny_records_count_against_the_total_cap() {
+        for record in ["", "x"] {
+            let r = records(&[record; 1000]);
+            let d = body_data(&[section(&r, r.len() as i32)], true);
+            let total = 2 * r.len() as u64;
+            let err = format!("{:#}", parse(&d, Caps { total, ..CAPS }).unwrap_err());
+            assert!(err.contains("together"), "{record:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_counts_at_its_replaced_size() {
+        let mut r = 1000i32.to_le_bytes().to_vec();
+        r.extend([0xff; 1000]);
+        let d = body_data(&[section(&r, r.len() as i32)], true);
+        let total = 2000;
+        let err = format!("{:#}", parse(&d, Caps { total, ..CAPS }).unwrap_err());
+        assert!(err.contains("together"), "{err}");
+    }
+
+    #[test]
+    fn replaced_text_is_sized_before_it_is_allocated() {
+        // lone bytes, a cut-off sequence, a surrogate and valid text around them
+        let bytes = b"a\xff\xfe b\xe2\x82 \xed\xa0\x80 \xc3\xa9 \xf0\x9f";
+        let mut out = Vec::new();
+        let mut remaining = 1000;
+        keep(bytes, &mut remaining, &mut out).unwrap();
+        assert_eq!(out[0], String::from_utf8_lossy(bytes));
+        // no spare capacity, which the budget would not count
+        assert_eq!(out[0].capacity(), out[0].len());
+        let extra = (out[0].len() - bytes.len()) as u64;
+        assert_eq!(remaining, 1000 - DEFINITION_OVERHEAD - extra);
     }
 
     #[test]

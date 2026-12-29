@@ -18,7 +18,7 @@ fn default_branch_runs_neither_wait_for_nor_replace_each_other() {
     }
 }
 
-/// Runs the release step's script with a stub `gh`, which filters made-up API answers with
+/// Runs the release check step's script with a stub `gh`, which filters made-up API answers with
 /// `jq` as `gh --jq` would. No release or tag exists yet. This is run 7; `other` is the number
 /// and status of another push run, `theirs` its version, `release` its Release job's status.
 #[cfg(unix)]
@@ -26,17 +26,17 @@ fn publishes(other: (u32, &str), theirs: &str, release: Option<&str>) -> bool {
     use std::process::Command;
 
     let workflow = include_str!("../../.github/workflows/build.yml");
-    let step = workflow.split("- name: Publish release").nth(1).unwrap();
+    let step = workflow.split("id: check\n").nth(1).unwrap();
     let script: String = step
         .split_once("run: |\n")
         .unwrap()
         .1
         .lines()
+        .take_while(|line| !line.starts_with("      - "))
         .map(|line| format!("{}\n", line.trim_start()))
         .collect();
     let stub = r#"gh() {
         case "$*" in
-            "release create"*) echo PUBLISHED ;;
             *actions/workflows*) echo "$RUNS" | jq -r "$4" ;;
             *actions/runs/11/jobs*) echo "$JOBS" | jq -r "$4" ;;
             *contents/info.plist?ref=abc123*) printf '<plist><dict><key>version</key><string>%s</string></dict></plist>' "$THEIRS" ;;
@@ -51,8 +51,13 @@ fn publishes(other: (u32, &str), theirs: &str, release: Option<&str>) -> bool {
     let job = release.map_or(String::new(), |status| {
         format!(r#",{{"name":"Release","status":"{status}"}}"#)
     });
+    let dir = std::env::temp_dir().join(format!("bd-ci-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    std::fs::write(dir.join("dist/x.alfredworkflow"), "package").unwrap();
     let out = Command::new("bash")
         .args(["-c", &format!("{stub}{script}")])
+        .current_dir(&dir)
+        .env("GITHUB_OUTPUT", dir.join("output"))
         .env("RUNS", runs)
         .env(
             "JOBS",
@@ -67,7 +72,9 @@ fn publishes(other: (u32, &str), theirs: &str, release: Option<&str>) -> bool {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    String::from_utf8_lossy(&out.stdout).contains("PUBLISHED")
+    let output = std::fs::read_to_string(dir.join("output")).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    output.contains("publish=true")
 }
 
 #[cfg(unix)]
