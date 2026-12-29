@@ -9,25 +9,25 @@ use plist::{Dictionary, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Alfred keeps each workflow's data in `<this folder>/<bundle id>`.
-const ALFRED_DATA_PARENT: &str = "Workflow Data";
-
 /// The canonical data folder if it is safe to delete: the folder named for this workflow's bundle
-/// id (from `wf_dir`'s plist) directly inside Alfred's `Workflow Data`, so never another
-/// workflow's data, that shared folder itself, `$HOME` or the filesystem root.
-fn checked_target(data: &DataDir, wf_dir: &Path) -> Result<PathBuf> {
+/// id (from `wf_dir`'s plist) directly inside `alfred`, Alfred's `Workflow Data` folder (not
+/// merely one of that name, such as in a backup), so never another workflow's data, that shared
+/// folder itself, `$HOME` or the filesystem root.
+fn checked_target(data: &DataDir, wf_dir: &Path, alfred: &Path) -> Result<PathBuf> {
     let path = data
         .path()
         .canonicalize()
         .with_context(|| format!("resolving {}", data.path().display()))?;
-    let parent_ok = path
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|n| n == ALFRED_DATA_PARENT);
+    // a relative `alfred` (an empty `HOME`) would be resolved against the working directory
+    let parent_ok = alfred.is_absolute()
+        && alfred
+            .canonicalize()
+            .is_ok_and(|a| path.parent() == Some(a.as_path()));
     if !parent_ok {
         bail!(
-            "refusing to delete {}: not a folder inside Alfred's '{ALFRED_DATA_PARENT}'",
-            path.display()
+            "refusing to delete {}: not a folder inside {}",
+            path.display(),
+            alfred.display()
         );
     }
     let id = env::bundle_id(&wf_dir.join("info.plist"))?;
@@ -129,8 +129,8 @@ pub fn save_original(wf_dir: &Path, create: bool) -> Result<()> {
 /// `.bkp-3`, … so that no earlier backup is overwritten), then empty the data folder. Refuses while
 /// a setup, upgrade or import is running; the plist is replaced first so a failure there deletes
 /// nothing, and lock files stay so their holders keep excluding each other.
-pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
-    let target = checked_target(data, wf_dir)?;
+pub fn run(data: &DataDir, wf_dir: &Path, alfred: &Path) -> Result<()> {
+    let target = checked_target(data, wf_dir, alfred)?;
     let original = wf_dir.join("info.plist.orig");
     if !original.is_file() {
         bail!("{} is missing; nothing was deleted", original.display());

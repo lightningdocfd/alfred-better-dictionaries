@@ -1,6 +1,6 @@
 //! What `save_original` writes to `info.plist.orig`, and when it replaces one.
-use super::tests::{original, workflow_with_data, CHANGED};
-use super::{run, save_original};
+use super::save_original;
+use super::tests::{original, run, workflow_with_data, CHANGED};
 use crate::graph;
 use plist::Value;
 

@@ -1,5 +1,12 @@
 use super::*;
 
+const ALFRED_DATA_PARENT: &str = "Workflow Data";
+
+/// Reset with Alfred's `Workflow Data` beside the workflow folder `wf`.
+pub(super) fn run(data: &DataDir, wf: &Path) -> Result<()> {
+    super::run(data, wf, &wf.with_file_name(ALFRED_DATA_PARENT))
+}
+
 fn tmp_root(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("bd-reset-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&d).unwrap();
@@ -114,18 +121,40 @@ fn reset_clears_nothing_while_the_cache_is_being_written_or_pruned() {
 #[test]
 fn reset_refuses_folders_outside_alfreds_workflow_data() {
     let (root, wf, _data) = workflow_with_data("outside");
-    let check = |p: &Path| checked_target(&DataDir::new(p).unwrap(), &wf);
+    let alfred = root.join(ALFRED_DATA_PARENT);
+    let check = |p: &Path| checked_target(&DataDir::new(p).unwrap(), &wf, &alfred);
     for bad in [root.clone(), root.join("something")] {
         std::fs::create_dir_all(&bad).unwrap();
         assert!(check(&bad).is_err());
     }
-    let alfred = root.join(ALFRED_DATA_PARENT);
     assert!(
         check(&alfred).is_err(),
         "the shared parent holds every workflow's data"
     );
-    let home = PathBuf::from(std::env::var("HOME").unwrap());
-    assert!(check(&home).is_err());
+    if let Some(home) = std::env::var_os("HOME") {
+        assert!(check(Path::new(&home)).is_err());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reset_refuses_a_bundle_named_folder_not_directly_inside_workflow_data() {
+    let (root, wf, _data) = workflow_with_data("copy");
+    let nested = Path::new(ALFRED_DATA_PARENT).join("backup");
+    let backup = Path::new("Documents/backup").join(ALFRED_DATA_PARENT);
+    // Named for the bundle id, so only the parent tells these from the real data folder.
+    for parent in [Path::new("Documents"), &nested, &backup] {
+        let copy = DataDir::create(root.join(parent).join("com.example.bd")).unwrap();
+        std::fs::write(copy.file("keep.txt"), "mine").unwrap();
+        let res = run(&copy, &wf);
+        assert!(copy.file("keep.txt").exists(), "emptied under {parent:?}");
+        let err = res.unwrap_err();
+        assert!(format!("{err}").contains("not a folder inside"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+            CHANGED
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

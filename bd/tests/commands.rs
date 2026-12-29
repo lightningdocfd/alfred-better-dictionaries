@@ -160,7 +160,7 @@ fn prepare_workflow_saves_the_original_unless_told_not_to() {
 #[test]
 fn the_reset_action_upgrades_an_original_left_by_an_older_workflow() {
     let s = Sandbox::new();
-    let data = s.path("Workflow Data/mr.pennyworth.betterDicts");
+    let data = s.path("Library/Application Support/Alfred/Workflow Data/mr.pennyworth.betterDicts");
     let dir = data.to_str().unwrap();
     let saved = s.path("wf/info.plist.orig");
     std::fs::write(&saved, include_str!("../testdata/info-0.11.0.plist")).unwrap();
@@ -233,7 +233,7 @@ fn a_search_reaches_the_dictionary_it_names_and_ui_the_one_in_dict_id() {
 #[test]
 fn factory_reset_deletes_the_dictionaries_only_in_alfreds_own_folder() {
     let s = Sandbox::new();
-    let data = s.path("Workflow Data/mr.pennyworth.betterDicts");
+    let data = s.path("Library/Application Support/Alfred/Workflow Data/mr.pennyworth.betterDicts");
     assert!(s.bd(&["prepare-workflow"]).status.success());
     let bundle = s.dictionary("one", "apple");
     let (bundle, dir) = (bundle.to_str().unwrap(), data.to_str().unwrap());
@@ -244,6 +244,14 @@ fn factory_reset_deletes_the_dictionaries_only_in_alfreds_own_folder() {
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stdout).starts_with("Factory reset failed: "));
     assert!(data.join("one/index.bin").exists());
+
+    // a copy of Alfred's folder elsewhere, such as in a backup, is not Alfred's
+    let copy = s.path("backup/Workflow Data/mr.pennyworth.betterDicts");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("keep.txt"), "mine").unwrap();
+    let refused = s.bd(&["factory-reset", copy.to_str().unwrap()]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(copy.join("keep.txt").exists());
 
     let out = s.bd(&["factory-reset", dir]);
     assert!(out.status.success(), "{out:?}");

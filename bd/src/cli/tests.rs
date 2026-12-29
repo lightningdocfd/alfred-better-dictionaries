@@ -194,7 +194,11 @@ fn a_failed_factory_reset_is_reported_where_the_user_sees_it() {
     let root = std::env::temp_dir().join(format!("bd-cli-reset-{}", uuid::Uuid::new_v4()));
     let data = DataDir::create(root.join("Workflow Data").join("x")).unwrap();
     // no info.plist.orig: the reset refuses
-    let r = reported(&data, "Factory reset", reset::run(&data, &root));
+    let r = reported(
+        &data,
+        "Factory reset",
+        reset::run(&data, &root, &root.join("Workflow Data")),
+    );
     assert!(r.is_err());
     let status = std::fs::read_to_string(data.file("progress.txt")).unwrap();
     assert!(status.starts_with("Factory reset failed"), "{status}");

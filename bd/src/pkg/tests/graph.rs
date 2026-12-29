@@ -460,5 +460,5 @@ fn a_factory_reset_accepts_an_upgraded_backup() {
     patch_plist(&backup, &read(LATEST)).unwrap();
     std::fs::write(t.0.join(PLIST), LATEST).unwrap();
     let data = crate::store::DataDir::create(t.0.join("Workflow Data").join(BUNDLE_ID)).unwrap();
-    crate::reset::run(&data, &t.0).unwrap();
+    crate::reset::run(&data, &t.0, &t.0.join("Workflow Data")).unwrap();
 }

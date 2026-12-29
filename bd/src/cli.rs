@@ -307,7 +307,9 @@ fn execute(command: Command) -> Result<()> {
         }
         Command::FactoryReset { data } => {
             let data = data_dir(data, &wf_dir)?;
-            let r = reset::run(&data, &wf_dir).map(|()| {
+            let reset =
+                env::alfred_data_parent().and_then(|alfred| reset::run(&data, &wf_dir, &alfred));
+            let r = reset.map(|()| {
                 "All imported dictionaries were deleted; the next lookup sets up the built-in ones"
                     .to_string()
             });
