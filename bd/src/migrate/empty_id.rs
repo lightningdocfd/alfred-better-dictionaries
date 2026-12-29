@@ -1,6 +1,7 @@
 //! `bd` before 0.10.0 gave a bundle whose identifier is empty the id `""`, so its files lie in
 //! the data folder itself and the entry is skipped like any other unsafe id.
 use crate::graph::{self, Graph};
+use crate::pack::definition_hashes;
 use crate::store::{is_safe_id, update_registry, DataDir};
 use crate::{dict, ui};
 use anyhow::{Context, Result};
@@ -8,8 +9,8 @@ use serde_json::Value;
 use std::path::Path;
 
 /// Move such a dictionary into a folder of its own and point its registry entry and its keyword
-/// there; if it has been imported again since, drop the entry and its files instead. Callers
-/// hold the migrate lock and the data folder.
+/// there; if the same definitions have been imported again since, drop the entry, pack and index
+/// instead. Callers hold the data folder and keep other migrations out.
 pub fn adopt(data: &DataDir, wf_dir: &Path) -> Result<()> {
     update_registry(data, |items| {
         let Some(at) = items
@@ -19,14 +20,17 @@ pub fn adopt(data: &DataDir, wf_dir: &Path) -> Result<()> {
             return Ok(((), false));
         };
         let title = items[at]["title"].clone();
-        // only a bundle without an identifier records its path as the source
+        let (pack, html) = (data.pack(""), data.legacy_html(""));
+        // only a bundle without an identifier records its path as the source; the same title
+        // alone could be another dictionary, so nothing goes unless the definitions match too
+        let held = definition_hashes(&pack).ok().filter(|h| !h.is_empty());
         let again = items.iter().find_map(|i| {
             let id = i["arg"].as_str().filter(|id| is_safe_id(id))?;
             let same = i["title"] == title && i["source"].as_str()?.starts_with("path:");
-            (same && data.pack(id).exists()).then(|| id.to_string())
+            let copy = || definition_hashes(&data.pack(id)).ok();
+            (same && held.is_some() && copy() == held).then(|| id.to_string())
         });
         let id = again.clone().unwrap_or_else(|| free_id(items));
-        let (pack, html) = (data.pack(""), data.legacy_html(""));
         let here = pack.exists() || html.is_dir();
         // moved already by a run that stopped before the registry was written
         let moved = data.pack(&id).exists() || data.legacy_html(&id).is_dir();
@@ -39,7 +43,12 @@ pub fn adopt(data: &DataDir, wf_dir: &Path) -> Result<()> {
         let wf = plist.exists().then(|| Graph::load(&plist)).transpose()?;
         if again.is_none() {
             std::fs::create_dir_all(data.dict_dir(&id))?;
-            for (from, to) in [(&pack, data.pack(&id)), (&html, data.legacy_html(&id))] {
+            // the old index goes along, so an older bd still finds everything if the upgrade stops
+            for (from, to) in [
+                (&pack, data.pack(&id)),
+                (&data.index(""), data.index(&id)),
+                (&html, data.legacy_html(&id)),
+            ] {
                 if from.exists() {
                     std::fs::rename(from, &to)
                         .with_context(|| format!("moving {}", from.display()))?;
@@ -51,9 +60,8 @@ pub fn adopt(data: &DataDir, wf_dir: &Path) -> Result<()> {
                 wf.save()?;
             }
         }
-        // the index is rebuilt from the pack; after a re-import the pack is not needed either
-        let _ = std::fs::remove_file(data.index(""));
         if again.is_some() {
+            let _ = std::fs::remove_file(data.index(""));
             let _ = std::fs::remove_file(&pack);
             items.remove(at);
         } else {
@@ -118,23 +126,38 @@ mod tests {
         std::fs::rename(data.pack(""), data.pack("dict")).unwrap();
         adopt(&data, data.path()).unwrap();
         assert_eq!(imported_ids(&data).unwrap(), ["dict"]);
-        assert!(!data.index("").exists());
+        assert!(!data.index("").exists() && data.index("dict").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 
-    #[test]
-    fn a_dictionary_imported_again_is_not_listed_twice() {
+    /// `old_layout`, and a later import of an entry titled alike whose definition is `text`.
+    fn imported_again(text: &str) -> DataDir {
         let data = old_layout();
         let id = "dict-Book-1";
-        let d = r#"<d:entry d:title="a">x</d:entry>"#.to_string();
+        let d = format!(r#"<d:entry d:title="a">{text}</d:entry>"#);
         pack_and_index(&data, id, vec![("a".into(), vec![d])]).unwrap();
         let entry = r#"{"title":"Book","arg":"dict-Book-1","source":"path:/b"}"#;
         let registry = format!(r#"{{"items":[{{"title":"Book","arg":""}},{entry}]}}"#);
         std::fs::write(data.file("imported.json"), registry).unwrap();
+        data
+    }
+
+    #[test]
+    fn a_dictionary_imported_again_is_not_listed_twice() {
+        let data = imported_again("x");
         adopt(&data, data.path()).unwrap();
-        assert_eq!(imported_ids(&data).unwrap(), [id]);
+        assert_eq!(imported_ids(&data).unwrap(), ["dict-Book-1"]);
         assert!(!data.pack("").exists() && !data.index("").exists());
         assert!(!data.dict_dir("dict").exists());
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn another_dictionary_of_the_same_title_loses_nothing() {
+        let data = imported_again("something else");
+        adopt(&data, data.path()).unwrap();
+        assert_eq!(imported_ids(&data).unwrap(), ["dict", "dict-Book-1"]);
+        assert!(data.pack("dict").exists() && data.index("dict").exists());
         std::fs::remove_dir_all(data.path()).unwrap();
     }
 

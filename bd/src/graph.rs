@@ -104,7 +104,6 @@ impl Graph {
         })
     }
 
-    /// Write the plist atomically, so Alfred never reads half of it. Callers hold [`lock_workflow`].
     /// Point the generated search objects of `old` (see [`legacy_search_id`], which does not
     /// take an empty one) at `new`; true if there were any.
     pub fn retarget_legacy_search(&mut self, old: &str, new: &str) -> bool {
@@ -125,6 +124,7 @@ impl Graph {
         found
     }
 
+    /// Write the plist atomically, so Alfred never reads half of it. Callers hold [`lock_workflow`].
     pub fn save(&self) -> Result<()> {
         write_plist(&self.path, &Value::Dictionary(self.root.clone()))
     }

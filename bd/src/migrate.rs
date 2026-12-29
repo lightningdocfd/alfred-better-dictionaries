@@ -139,9 +139,12 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
 /// Upgrade every dictionary, carrying on past a failed one so it cannot hold the others back;
 /// the failures are reported together at the end.
 fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
-    adopt_empty_id(data, wf_dir)?;
     let mut done_any = false;
     let mut failed = vec![];
+    if let Err(e) = adopt_empty_id(data, wf_dir) {
+        ui::log_line(data, &format!("MIGRATE ERROR [empty id]: {e:?}"));
+        failed.push(format!("empty id: {e}"));
+    }
     for id in &imported_ids(data)? {
         match migrate_one(data, id, backup) {
             Ok(outcome) => done_any |= outcome == Outcome::Upgraded,

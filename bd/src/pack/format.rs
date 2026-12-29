@@ -1,11 +1,13 @@
 //! The bytes of `defs.pack`: blocks of definitions, each one gzip member. The layout is
 //! documented in the parent module.
+use crate::text::content_hash;
 use crate::{index, item};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 
 /// Largest definition accepted when decompressing, a guard against corrupt or hostile packs.
 pub const MAX_DEFINITION_BYTES: u64 = 64 << 20;
@@ -105,6 +107,29 @@ pub(super) fn split_block(block: &[u8]) -> Result<Vec<(usize, &[u8])>> {
         bail!("a block holds no definitions");
     }
     Ok(out)
+}
+
+/// The hashes of every definition in the pack at `path`, of either layout, sorted: two packs with
+/// equal ones hold the same definitions.
+pub fn definition_hashes(path: &Path) -> Result<Vec<u64>> {
+    let buf = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let old = buf.starts_with(GZIP_MAGIC);
+    let mut pos = if old { 0 } else { PACK_HEADER_LEN };
+    if !old && !(buf.len() >= pos && buf.starts_with(PACK_MAGIC)) {
+        bail!("{} is not a pack this version reads", path.display());
+    }
+    let mut hashes = vec![];
+    while pos < buf.len() {
+        let (member, consumed) = gunzip_member(&buf[pos..])?;
+        if old {
+            hashes.push(content_hash(&member));
+        } else {
+            hashes.extend(split_block(&member)?.iter().map(|(_, d)| content_hash(d)));
+        }
+        pos += consumed;
+    }
+    hashes.sort_unstable();
+    Ok(hashes)
 }
 
 /// The definition of `size` bytes at `start` of the block stored as the `len` bytes at `off` of
