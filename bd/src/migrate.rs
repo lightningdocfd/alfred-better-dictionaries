@@ -6,6 +6,7 @@ use crate::retry::{end_migration, start_migration};
 use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Whether migration keeps the old Meilisearch-era data (HTML folders, database) afterwards.
@@ -35,6 +36,45 @@ pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
     Ok(())
 }
 
+/// Where the Meilisearch backend kept its database and Python environment.
+const OLD_DATA: [&str; 4] = ["db", "db.new", "db.premigrate", ".venv"];
+
+/// The old data folders that exist. A dictionary imported as `db` (any case: the volume may
+/// ignore it) before that id was reserved lives where the old database did, so it is not one.
+fn old_data<'a>(data: &'a DataDir, ids: &'a [String]) -> impl Iterator<Item = PathBuf> + 'a {
+    OLD_DATA
+        .iter()
+        .filter(move |d| !ids.iter().any(|id| id.eq_ignore_ascii_case(d)))
+        .map(|d| data.file(d))
+        .filter(|path| path.is_dir())
+}
+
+/// Record a `--keep-backup` given to a `bd` before 0.10.0, which wrote no marker. Its migration
+/// otherwise deleted the old data, so old data beside an index it wrote was meant to stay (or its
+/// migration never finished). Call before an index is replaced.
+pub fn remember_earlier_keep(data: &DataDir) -> Result<()> {
+    let ids = imported_ids(data)?;
+    let older_index = |id: &String| {
+        let mut magic = [0; 8];
+        std::fs::File::open(data.index(id))
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+            && matches!(&magic, b"BDIDX001" | b"BDIDX002")
+    };
+    if keep_marker(data).exists() || old_data(data, &ids).next().is_none() {
+        return Ok(());
+    }
+    if ids.iter().any(older_index) {
+        remember_backup(data, Backup::Keep)?;
+        ui::log_line(
+            data,
+            "Keeping the old database left by an earlier version. To have it deleted, remove \
+             migrate.keep-backup from this folder and run bd migrate.",
+        );
+    }
+    Ok(())
+}
+
 /// Upgrade every imported dictionary, from the old HTML-folder layout or from the
 /// Meilisearch-era pack (no re-import from Apple's files). Holds the migrate lock while it
 /// runs; a second run while one is active returns at once. A remembered `--keep-backup`
@@ -48,6 +88,7 @@ pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     }
     let _writing = share_data(data)?;
     remember_backup(data, backup)?;
+    remember_earlier_keep(data)?;
     let backup = if keep_marker(data).exists() {
         Backup::Keep
     } else {
@@ -177,15 +218,11 @@ fn drop_old_server(data: &DataDir, wf_dir: &Path, backup: Backup) {
     if backup == Backup::Keep {
         return;
     }
-    // a dictionary imported as `db` (any case: the volume may ignore it) before that id was
-    // reserved lives where the old database did
     let Ok(ids) = imported_ids(data) else {
         return;
     };
-    for d in ["db", "db.new", "db.premigrate", ".venv"] {
-        if !ids.iter().any(|id| id.eq_ignore_ascii_case(d)) {
-            let _ = std::fs::remove_dir_all(data.file(d));
-        }
+    for path in old_data(data, &ids) {
+        let _ = std::fs::remove_dir_all(path);
     }
     for f in ["db.log", "db.new.log"] {
         let _ = std::fs::remove_file(data.file(f));
@@ -376,6 +413,46 @@ mod tests {
         std::fs::create_dir_all(&db).unwrap();
         run(&data, &dir, Backup::Discard).unwrap();
         assert!(db.exists(), "the backup outlives later migrations");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A dictionary whose index is as a bd before 0.10.0 wrote it.
+    fn indexed_by_an_older_bd(data: &DataDir, id: &str) {
+        let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+        pack_and_index(data, id, vec![("a".into(), vec![d])]).unwrap();
+        crate::store::register_dict(data, id, id).unwrap();
+        let mut index = std::fs::read(data.index(id)).unwrap();
+        index[..8].copy_from_slice(b"BDIDX002");
+        std::fs::write(data.index(id), index).unwrap();
+    }
+
+    #[test]
+    fn a_database_kept_by_a_bd_that_wrote_no_marker_is_not_deleted() {
+        for old in ["db", "db.premigrate", ".venv"] {
+            let dir = std::env::temp_dir().join(format!("bd-mig11-{}", uuid::Uuid::new_v4()));
+            let data = DataDir::create(&dir).unwrap();
+            indexed_by_an_older_bd(&data, "dict");
+            std::fs::create_dir_all(data.file(old)).unwrap();
+            // the background job started by a lookup passes the default policy
+            run(&data, &dir, Backup::Discard).unwrap();
+            assert!(index_ok(&data, "dict"));
+            assert!(data.file(old).exists(), "{old}");
+            // the old index is gone by now, so the choice must have been recorded
+            run(&data, &dir, Backup::Discard).unwrap();
+            assert!(data.file(old).exists(), "{old} after a second run");
+            let log = std::fs::read_to_string(data.file("import.log")).unwrap();
+            assert_eq!(log.matches("migrate.keep-backup").count(), 1, "{log}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_older_index_with_no_old_database_records_nothing() {
+        let dir = std::env::temp_dir().join(format!("bd-mig12-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        indexed_by_an_older_bd(&data, "dict");
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(!keep_marker(&data).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
