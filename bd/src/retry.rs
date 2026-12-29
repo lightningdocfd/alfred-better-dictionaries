@@ -6,6 +6,18 @@ use std::path::PathBuf;
 /// A failed upgrade is not retried for this long.
 pub const MIGRATE_RETRY_SECS: u64 = 600;
 
+/// Leave the marker of a failed job, which makes lookup back off and say why (best effort).
+pub fn record_failure(data: &DataDir, job: Job, error: &anyhow::Error) {
+    let why = error.to_string();
+    if job == Job::Migrate {
+        let _ = record_migrate_failure(data, &why);
+        return;
+    }
+    let path = job.failed_path(data);
+    // a marker another user left cannot be written, only replaced
+    let _ = std::fs::write(&path, &why).or_else(|_| write_atomic(&path, &why));
+}
+
 /// Starts `migrate.failed`, naming the bd that wrote it: what one version could not convert says
 /// nothing about another.
 const FAILED_BY: &str = concat!("bd ", env!("CARGO_PKG_VERSION"), ": ");
@@ -16,14 +28,20 @@ const UNEXPLAINED: &str = concat!("migrate.failed.", env!("CARGO_PKG_VERSION"));
 
 /// Record why a migration failed.
 pub fn record_migrate_failure(data: &DataDir, why: &str) -> anyhow::Result<()> {
-    // not write_atomic: its temp file is never renamed into place on a full disk
-    let written = std::fs::write(Job::Migrate.failed_path(data), format!("{FAILED_BY}{why}"));
+    // not write_atomic first: its temp file is never renamed into place on a full disk. It
+    // replaces a marker another user left, which cannot be written
+    let (path, text) = (Job::Migrate.failed_path(data), format!("{FAILED_BY}{why}"));
+    let written = std::fs::write(&path, &text).or_else(|e| match e.kind() {
+        // a full disk takes no temp file either; keep the one file it may have room for
+        std::io::ErrorKind::StorageFull => Err(e.into()),
+        _ => write_atomic(&path, &text),
+    });
     if written.is_err() {
         // first free the file the failed write left: it may be the last one the disk had room for
         let _ = std::fs::remove_file(Job::Migrate.failed_path(data));
         std::fs::File::create(data.file(UNEXPLAINED))?;
     }
-    Ok(written?)
+    written
 }
 
 /// Forget an earlier failure; a migration does so as it starts.
