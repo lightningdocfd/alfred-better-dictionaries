@@ -154,6 +154,25 @@ fn prepare_workflow_saves_the_original_unless_told_not_to() {
     assert_eq!(std::fs::read(saved).unwrap(), std::fs::read(PLIST).unwrap());
 }
 
+/// The reset action runs `prepare-workflow --no-orig` and then the reset; a backup left by an
+/// older workflow must not make every reset refuse.
+#[test]
+fn the_reset_action_replaces_an_original_left_by_an_older_workflow() {
+    let s = Sandbox::new();
+    let data = s.path("Workflow Data/mr.pennyworth.betterDicts");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("imported.json"), r#"{"items":[]}"#).unwrap();
+    let saved = s.path("wf/info.plist.orig");
+    std::fs::write(&saved, include_str!("../testdata/info-0.11.0.plist")).unwrap();
+    assert!(s.bd(&["prepare-workflow", "--no-orig"]).status.success());
+    let out = s.bd(&["factory-reset", data.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!data.join("imported.json").exists());
+    let shipped = std::fs::read(PLIST).unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), shipped);
+    assert_eq!(std::fs::read(s.path("wf/info.plist")).unwrap(), shipped);
+}
+
 #[test]
 fn import_adds_a_dictionary_and_its_keyword_and_the_listing_drops_it() {
     let s = Sandbox::new();

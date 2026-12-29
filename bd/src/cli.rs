@@ -254,9 +254,7 @@ fn execute(command: Command) -> Result<()> {
             setup::run(&data_dir(data, &wf_dir)?, &wf_dir, background)
         }
         Command::PrepareWorkflow { no_orig } => {
-            if !no_orig {
-                reset::save_original(&wf_dir)?;
-            }
+            reset::save_original(&wf_dir, !no_orig)?;
             if let Ok(data) = data_dir(None, &wf_dir) {
                 migrate::stop_old_server(&data, &wf_dir);
             }

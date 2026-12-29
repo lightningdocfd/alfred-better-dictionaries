@@ -67,13 +67,16 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save the workflow plist on first run or replace an obsolete reset backup.
-pub fn save_original(wf_dir: &Path) -> Result<()> {
+/// Save the workflow plist on first run (if `create`) or replace an obsolete reset backup.
+pub fn save_original(wf_dir: &Path, create: bool) -> Result<()> {
     let _wf = graph::lock_workflow(wf_dir)?;
     let live = wf_dir.join("info.plist");
     let original = wf_dir.join("info.plist.orig");
     if !original.is_file() {
-        return copy_atomic(&live, &original);
+        if create {
+            copy_atomic(&live, &original)?;
+        }
+        return Ok(());
     }
     if let Ok(saved) = graph::Graph::load(&original) {
         if !saved.has_object(graph::LOOKUP_UI) || references_retired_runtime(&saved.root) {
@@ -272,7 +275,7 @@ mod tests {
         let setup = wf.clone();
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
-            finished.send(save_original(&setup)).unwrap();
+            finished.send(save_original(&setup, true)).unwrap();
         });
         ready.recv().unwrap();
         let early = done.recv_timeout(std::time::Duration::from_millis(150));
@@ -288,7 +291,7 @@ mod tests {
         done.recv().unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
         std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
-        save_original(&wf).unwrap();
+        save_original(&wf, true).unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -442,7 +445,7 @@ mod tests {
             .replace("mr.pennyworth.betterDicts", "com.example.bd");
         std::fs::write(&backup, old).unwrap();
         std::fs::write(&live, original()).unwrap();
-        save_original(&wf).unwrap();
+        save_original(&wf, true).unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
         run(&data, &wf).unwrap();
         assert!(graph::Graph::load(&live)
