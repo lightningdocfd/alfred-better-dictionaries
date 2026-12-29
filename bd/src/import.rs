@@ -29,6 +29,7 @@ fn import_with_paths(
     let _writing = share_data(data)?;
     let info = dict::read_info(dict_path)?;
     let name = dict::name_of(&info);
+    let written = dict::written_name_of(&info);
     if dict::is_impostor(&info, dict_path) {
         bail!("{name} claims to be one of Apple's built-in dictionaries but macOS did not install it; nothing was imported");
     }
@@ -60,7 +61,7 @@ fn import_with_paths(
     // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder keeps
     // its entry while the name is unchanged and the recorded bundle is no longer installed.
     let may_claim = |recorded: Option<&str>, title: Option<&str>| {
-        let title_matches = title.is_some_and(|t| dict::is_titled(&info, t));
+        let title_matches = title.is_some_and(|t| t == written);
         let renamed = recorded.filter(|r| title_matches && dict::is_renamed_source(&info, r));
         if renamed.is_none()
             && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
@@ -81,10 +82,10 @@ fn import_with_paths(
         // beside other bundles of this id, only the one bundle the title names may claim it
         others.is_empty()
             || title_matches
-                && title.is_some_and(|t| others.iter().all(|(_, o)| !dict::is_titled(o, t)))
+                && title.is_some_and(|t| others.iter().all(|(_, o)| dict::written_name_of(o) != t))
     };
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
-        register_import(data, &name, &id, &source, may_claim, publish)
+        register_import(data, &name, written, &id, &source, may_claim, publish)
     })?;
 
     if objects == Objects::Create {
@@ -159,6 +160,8 @@ pub fn create_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod names;
 
     fn template_in_tmp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("bd-{tag}-{}", uuid::Uuid::new_v4()));
@@ -542,54 +545,6 @@ mod tests {
             assert!(titles(&data).is_empty());
         }
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_hostile_display_name_leaves_the_workflow_well_formed() {
-        let root = template_in_tmp("hostile-name");
-        let data = DataDir::create(root.join("data")).unwrap();
-        let a = book(&root, "A.dictionary", Some("x.a"), "A");
-        // XML cannot hold these characters, so the bundle's plist has to be a binary one
-        let mut info = dict::read_info(&a).unwrap();
-        info.insert("CFBundleDisplayName".into(), "A\u{1}B\u{fffe}\nC".into());
-        plist::Value::Dictionary(info)
-            .to_file_binary(a.join("Contents/Info.plist"))
-            .unwrap();
-        let line = import(&data, &root, &a, Objects::Create).unwrap();
-        assert_eq!(line, "Imported A B  C: 1 entries");
-        let plist = std::fs::read_to_string(root.join("info.plist")).unwrap();
-        assert!(plist.contains("search A B  C"));
-        let forbidden =
-            |c: char| !matches!(c, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..);
-        assert!(!plist.contains(forbidden));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_title_recorded_before_names_were_cleaned_still_matches() {
-        // the recorded title, the display name the bundle still has, and the name it gets now
-        for (raw, cleaned) in [("A {1} ", "A (1)"), ("", "Real"), ("  ", "Real")] {
-            let root = template_in_tmp("raw-title");
-            let data = DataDir::create(root.join("data")).unwrap();
-            // one entry from before sources were recorded, one whose bundle folder is renamed
-            let registry = serde_json::json!({"items": [
-                {"title": raw, "arg": "dict"},
-                {"title": raw, "arg": "x-a", "source": "bundle:x.a/Gone.dictionary"},
-            ]});
-            std::fs::write(data.file("imported.json"), registry.to_string()).unwrap();
-            for (dir, id) in [("B", None), ("A", Some("x.a"))] {
-                let bundle = book(&root, &format!("{dir}.dictionary"), id, raw);
-                let mut info = dict::read_info(&bundle).unwrap();
-                info.insert("CFBundleName".into(), "Real".into());
-                plist::Value::Dictionary(info)
-                    .to_file_xml(bundle.join("Contents/Info.plist"))
-                    .unwrap();
-                import(&data, &root, &bundle, Objects::Skip).unwrap();
-            }
-            let expected = ["dict", "x-a"].map(|id| (id.to_string(), cleaned.to_string()));
-            assert_eq!(titles(&data), expected);
-            std::fs::remove_dir_all(root).unwrap();
-        }
     }
 
     #[test]
