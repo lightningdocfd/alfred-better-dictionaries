@@ -1,7 +1,7 @@
 use super::*;
 
 fn parsed(args: &[&str]) -> Result<Command> {
-    parse(args.iter().map(ToString::to_string).collect())
+    parse(args.iter().map(Into::into).collect())
 }
 
 #[test]
@@ -13,7 +13,7 @@ fn upgrade_takes_the_folder_after_any_flag() {
         let Ok(Command::Upgrade { dest, migrate, .. }) = parsed(&args) else {
             panic!("did not parse");
         };
-        assert_eq!(dest.as_deref(), Some("/wf"));
+        assert_eq!(dest.as_deref(), Some(Path::new("/wf")));
         assert!(!migrate);
     }
     let Ok(Command::Upgrade { dest, migrate, .. }) = parsed(&["upgrade", ".", "--no-migrate"])
