@@ -24,12 +24,13 @@ pub fn data_dir(wf_dir: &Path) -> Result<DataDir> {
         return DataDir::create(d);
     }
     let id = bundle_id(&wf_dir.join("info.plist"))?;
+    DataDir::create(alfred_data_parent()?.join(id))
+}
+
+/// Alfred keeps each workflow's data in `<this folder>/<bundle id>`.
+pub fn alfred_data_parent() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME is not set")?;
-    DataDir::create(
-        Path::new(&home)
-            .join("Library/Application Support/Alfred/Workflow Data")
-            .join(id),
-    )
+    Ok(Path::new(&home).join("Library/Application Support/Alfred/Workflow Data"))
 }
 
 /// The `bundleid` of the workflow plist at `plist`.

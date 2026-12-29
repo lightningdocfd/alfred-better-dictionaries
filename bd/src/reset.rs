@@ -8,25 +8,25 @@ use plist::{Dictionary, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Alfred keeps each workflow's data in `<this folder>/<bundle id>`.
-const ALFRED_DATA_PARENT: &str = "Workflow Data";
-
 /// The canonical data folder if it is safe to delete: the folder named for this workflow's bundle
-/// id (from `wf_dir`'s plist) directly inside Alfred's `Workflow Data`, so never another
-/// workflow's data, that shared folder itself, `$HOME` or the filesystem root.
-fn checked_target(data: &DataDir, wf_dir: &Path) -> Result<PathBuf> {
+/// id (from `wf_dir`'s plist) directly inside `alfred`, Alfred's `Workflow Data` folder (not
+/// merely one of that name, such as in a backup), so never another workflow's data, that shared
+/// folder itself, `$HOME` or the filesystem root.
+fn checked_target(data: &DataDir, wf_dir: &Path, alfred: &Path) -> Result<PathBuf> {
     let path = data
         .path()
         .canonicalize()
         .with_context(|| format!("resolving {}", data.path().display()))?;
-    let parent_ok = path
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|n| n == ALFRED_DATA_PARENT);
+    // a relative `alfred` (an empty `HOME`) would be resolved against the working directory
+    let parent_ok = alfred.is_absolute()
+        && alfred
+            .canonicalize()
+            .is_ok_and(|a| path.parent() == Some(a.as_path()));
     if !parent_ok {
         bail!(
-            "refusing to delete {}: not a folder inside Alfred's '{ALFRED_DATA_PARENT}'",
-            path.display()
+            "refusing to delete {}: not a folder inside {}",
+            path.display(),
+            alfred.display()
         );
     }
     let id = env::bundle_id(&wf_dir.join("info.plist"))?;
@@ -94,8 +94,8 @@ pub fn save_original(wf_dir: &Path) -> Result<()> {
 /// the data folder. Refuses while a setup, upgrade or import is running; the plist is replaced
 /// first so a failure there deletes nothing, and lock files stay so their holders keep excluding
 /// each other.
-pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
-    let target = checked_target(data, wf_dir)?;
+pub fn run(data: &DataDir, wf_dir: &Path, alfred: &Path) -> Result<()> {
+    let target = checked_target(data, wf_dir, alfred)?;
     let original = wf_dir.join("info.plist.orig");
     if !original.is_file() {
         bail!("{} is missing; nothing was deleted", original.display());
@@ -236,6 +236,13 @@ fn has_required_graph(root: &Dictionary) -> Option<bool> {
 mod tests {
     use super::*;
 
+    const ALFRED_DATA_PARENT: &str = "Workflow Data";
+
+    /// Reset with Alfred's `Workflow Data` beside the workflow folder `wf`.
+    fn run(data: &DataDir, wf: &Path) -> Result<()> {
+        super::run(data, wf, &wf.with_file_name(ALFRED_DATA_PARENT))
+    }
+
     fn tmp_root(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("bd-reset-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
@@ -329,12 +336,12 @@ mod tests {
     #[test]
     fn reset_refuses_folders_outside_alfreds_workflow_data() {
         let (root, wf, _data) = workflow_with_data("outside");
-        let check = |p: &Path| checked_target(&DataDir::new(p).unwrap(), &wf);
+        let alfred = root.join(ALFRED_DATA_PARENT);
+        let check = |p: &Path| checked_target(&DataDir::new(p).unwrap(), &wf, &alfred);
         for bad in [root.clone(), root.join("something")] {
             std::fs::create_dir_all(&bad).unwrap();
             assert!(check(&bad).is_err());
         }
-        let alfred = root.join(ALFRED_DATA_PARENT);
         assert!(
             check(&alfred).is_err(),
             "the shared parent holds every workflow's data"
@@ -349,8 +356,9 @@ mod tests {
     fn reset_refuses_a_bundle_named_folder_not_directly_inside_workflow_data() {
         let (root, wf, _data) = workflow_with_data("copy");
         let nested = Path::new(ALFRED_DATA_PARENT).join("backup");
+        let backup = Path::new("Documents/backup").join(ALFRED_DATA_PARENT);
         // Named for the bundle id, so only the parent tells these from the real data folder.
-        for parent in [Path::new("Documents"), &nested] {
+        for parent in [Path::new("Documents"), &nested, &backup] {
             let copy = DataDir::create(root.join(parent).join("com.example.bd")).unwrap();
             std::fs::write(copy.file("keep.txt"), "mine").unwrap();
             let res = run(&copy, &wf);
