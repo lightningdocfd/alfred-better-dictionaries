@@ -1,6 +1,6 @@
 //! First-run setup and the rebuild of indexes that do not open or turn out damaged.
 use super::*;
-use crate::lookup::repair::{DAMAGED, STATUS_FRESH_SECS};
+use crate::lookup::repair::{attach_repair_notice, Cause, Repair, DAMAGED, STATUS_FRESH_SECS};
 use crate::retry::MIGRATE_RETRY_SECS;
 
 #[test]
@@ -191,6 +191,64 @@ fn a_recent_upgrade_failure_is_shown_not_retried() {
 }
 
 #[test]
+fn a_setup_failure_whose_reason_could_not_be_saved_still_says_something() {
+    // what a full disk leaves
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "").unwrap();
+    std::fs::write(data.file("setup.tried"), "0").unwrap();
+    let spawn = |_: &DataDir, _: Job| {};
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(
+        v["items"][0]["subtitle"],
+        "The reason could not be recorded (is the disk full?)"
+    );
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_empty_setup_failure_is_shown_even_when_a_retry_is_due() {
+    // a full disk cannot write setup.tried either, so a retry is always due
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(
+        v["items"][0]["subtitle"],
+        "The reason could not be recorded (is the disk full?)"
+    );
+    assert_eq!(v["rerun"], 1, "the retry's results appear by themselves");
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_setup_failure_whose_attempt_could_not_be_recorded_is_shown() {
+    // a disk that filled after an earlier failure: replacing setup.failed frees the room for the
+    // new reason, but setup.tried stays as it was, or was never written
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "no space left\n").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(v["items"][0]["subtitle"], "no space left");
+    assert_eq!(v["rerun"], 1);
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_upgrade_failure_without_a_reason_still_says_something() {
+    let mut v = serde_json::json!({"items": []});
+    attach_repair_notice(&mut v, Repair::Failed(String::new()), Cause::Upgrade, None);
+    let subtitle = v["items"][0]["subtitle"].as_str().unwrap();
+    assert!(
+        subtitle.starts_with("The reason could not be recorded (is the disk full?). Details"),
+        "{subtitle}"
+    );
+}
+
+#[test]
 fn with_only_broken_dictionaries_the_notice_stands_alone_and_reruns() {
     let data = temp();
     add_broken_dict(&data);
@@ -229,12 +287,14 @@ fn a_failed_setup_says_why_until_it_may_be_tried_again() {
     assert!(started.borrow().is_empty());
     // two minutes on, it is retried for someone with nothing to search, not for someone who has
     let earlier = SystemTime::now() - Duration::from_secs(120);
-    File::options()
-        .write(true)
-        .open(&tried)
-        .unwrap()
-        .set_modified(earlier)
-        .unwrap();
+    for marker in [&tried, &Job::Setup.failed_path(&data)] {
+        File::options()
+            .write(true)
+            .open(marker)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+    }
     let other = DictRef {
         title: "Other".into(),
         id: "other".into(),
