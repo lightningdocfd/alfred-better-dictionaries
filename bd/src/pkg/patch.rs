@@ -185,7 +185,13 @@ pub(super) fn patched_plist(path: &Path, new: &Value) -> Result<Option<Graph>> {
     name_reset_keyword(&mut wf.root);
     update_import_notification(&mut wf.root, release);
     add_reset_notification(&mut wf.root, release);
-    for key in ["version", "createdby", "webaddress"] {
+    for key in [
+        "version",
+        "createdby",
+        "webaddress",
+        "readme",
+        "description",
+    ] {
         if let Some(value) = release.get(key) {
             wf.root.insert(key.into(), value.clone());
         }
