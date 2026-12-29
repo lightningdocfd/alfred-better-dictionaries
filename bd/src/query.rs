@@ -1,10 +1,11 @@
 //! Query engine over a memory-mapped [`Index`].
 //!
 //! Ranking, best first (ties: shorter title, then dictionary order; tiers 40-48 differ, below):
-//!   100 title is exactly the query
+//!   100 title is exactly the query; ties: the title spelled as typed, then differing only in case
 //!    90 the query is one of the entry's inflected forms (a whole form, not a word inside one)
-//!    80 title starts with the query
-//!    70 every query word is a word of the title (last one may be a prefix)
+//!    80 title starts with the query (with its first 12 words, if it is longer)
+//!    70 every query word is a word of the title (last one may be a prefix; in a query of one word
+//!       only the first 300 words with that beginning are tried)
 //!    60 every query word is a word of title or forms
 //!    52-57 the title is a contiguous part of a multi-word query (2 words: 52 ... 7 or more: 57)
 //!    50 same as 60, allowing typos (fewer edits first)
@@ -21,8 +22,9 @@ mod typos;
 use crate::index::{fold_key, Index, Terms};
 use crate::text::{ascii_words, tokens, unescape_entities};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use typos::{fuzzy_terms, typo_distance};
+use unicode_normalization::UnicodeNormalization;
 
 pub const T_EXACT: u64 = 100;
 pub const T_FORM: u64 = 90;
@@ -46,7 +48,8 @@ const STOPWORDS: &[&str] = &[
     "are", "was", "be", "do", "does", "did", "it", "this", "that", "what", "why", "how", "where",
     "when", "who", "which", "i", "you", "my", "your", "as", "not", "no",
 ];
-/// Query words beyond this are ignored (a pasted paragraph must not take seconds).
+/// Query words beyond this are ignored (a pasted paragraph must not take seconds), except in
+/// telling whether a title or form is the whole query.
 const MAX_QUERY_WORDS: usize = 12;
 
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +113,39 @@ fn words_match<W: AsRef<str>>(
     u64::from(content.peek().is_some() && content.all(|q| words.iter().any(|w| same(w, q))))
 }
 
+/// How an exact title is spelled next to the query as typed (trimmed and composed): 2 the same,
+/// 1 the same but for case, 0 alike only once folded (`C` for `C++`).
+fn spelling(title: &str, typed: &str) -> u64 {
+    let title: String = unescape_entities(title).trim().nfc().collect();
+    if title == typed {
+        2
+    } else {
+        u64::from(fold_case(&title) == fold_case(typed))
+    }
+}
+
+/// `s` with the differences of case removed, a letter at a time (Unicode's simple folding):
+/// `Σ`, `σ` and `ς` are alike, `ß` and `ss` are not.
+fn fold_case(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                // dotless i is not a case of i, though its capital is I
+                (Some(u), None) if c != 'ı' => u,
+                _ => c,
+            }
+            .to_lowercase()
+        })
+        .collect()
+}
+
+/// Exact-title key: `spelling` (bits 32-33), then lower doc id. Exact titles all fold to the query,
+/// so their folded length could not tell them apart.
+fn mk_exact_key(spelling: u64, doc: u32) -> u64 {
+    (T_EXACT << 48) | (spelling << 32) | (u32::MAX - doc) as u64
+}
+
 fn mk_key(tier: u64, title_chars: usize, doc: u32) -> u64 {
     (tier << 48) | ((0xFFFF - title_chars.min(0xFFFF)) as u64) << 32 | (u32::MAX - doc) as u64
 }
@@ -164,23 +200,23 @@ fn is_form(forms: &str, qt: &[String]) -> bool {
     forms.split(", ").any(|f| tokens(f) == qt)
 }
 
-/// Tier a document earns for the query (whatever route found it).
-fn classify(ix: &Index, doc: u32, qt: &[String], qn: &str) -> u64 {
+/// Tier a document earns for the query (whatever route found it). `whole` is every word of the
+/// query, `qt` and `qn` those searched for.
+fn classify(ix: &Index, doc: u32, whole: &[String], qt: &[String], qn: &str, typed: &str) -> u64 {
     let d = ix.doc(doc);
     let tt = tokens(d.title);
     let tn = tt.join(" ");
-    let tier = if tn == qn {
-        T_EXACT
+    if tt == whole {
+        return mk_exact_key(spelling(d.title, typed), doc);
+    }
+    let tier = if is_form(d.forms, whole) {
+        T_FORM
+    } else if tn.starts_with(qn) {
+        T_PREFIX
+    } else if all_match(qt, &tt) {
+        T_TITLE_WORDS
     } else {
-        if is_form(d.forms, qt) {
-            T_FORM
-        } else if tn.starts_with(qn) {
-            T_PREFIX
-        } else if all_match(qt, &tt) {
-            T_TITLE_WORDS
-        } else {
-            T_HEAD_WORDS
-        }
+        T_HEAD_WORDS
     };
     mk_key(tier, tn.chars().count(), doc)
 }
@@ -255,10 +291,61 @@ fn intersect_head(mut lists: Vec<Vec<(u32, bool)>>) -> Vec<(u32, bool)> {
     acc
 }
 
-fn query_tokens(q: &str) -> Vec<String> {
-    let mut qt = tokens(q);
-    qt.truncate(MAX_QUERY_WORDS);
-    qt
+/// Docs holding every query word, title matches first, for the caller to score. `lists` has one
+/// list per word, the last word's built from at most `TERM_EXPANSION_CAP` of the terms starting
+/// with it. If there are more, the postings of the rest are intersected with the earlier words'
+/// docs, and what only they find gets a cap of its own, so it pushes out nothing from `lists`.
+fn head_candidates(
+    ix: &Index,
+    head: &Terms<'_>,
+    mut lists: Vec<Vec<(u32, bool)>>,
+    last_word: &str,
+) -> Vec<u32> {
+    let (lo, hi) = head.prefix_range(last_word.as_bytes());
+    let mut recovered = vec![];
+    if lists.len() > 1 && hi - lo > TERM_EXPANSION_CAP {
+        let listed = lists.pop().unwrap_or_default();
+        let earlier = intersect_head(std::mem::take(&mut lists));
+        // per earlier doc: whether a later term has it, and whether one has it in the title
+        let mut later: Vec<Option<bool>> = vec![None; earlier.len()];
+        let past_cap = if earlier.is_empty() {
+            hi
+        } else {
+            lo + TERM_EXPANSION_CAP
+        };
+        for term in past_cap..hi {
+            for x in head.postings(term) {
+                if let Ok(k) = earlier.binary_search_by_key(&(x >> 1), |e| e.0) {
+                    *later[k].get_or_insert(false) |= x & 1 == 1;
+                }
+            }
+        }
+        recovered = earlier
+            .iter()
+            .zip(later)
+            .filter_map(|(&(doc, earlier_title), in_title)| {
+                in_title.map(|t| (doc, t && earlier_title))
+            })
+            .collect();
+        lists = vec![earlier, listed];
+    }
+    let mut cand = intersect_head(lists);
+    cand.sort_by_key(|&(_, in_title)| !in_title); // stable: title matches first
+    cand.truncate(CANDIDATE_CAP);
+    if recovered.len() > CANDIDATE_CAP {
+        // those already listed take none of its places
+        let kept: HashSet<u32> = cand.iter().map(|x| x.0).collect();
+        recovered.retain(|x| !kept.contains(&x.0));
+        // without scoring every one: title matches first, then shorter titles
+        recovered.sort_by_cached_key(|&(doc, in_title)| {
+            (!in_title, fold_key(ix.doc(doc).title).chars().count(), doc)
+        });
+        recovered.truncate(CANDIDATE_CAP);
+    }
+    cand.into_iter()
+        .chain(recovered)
+        .map(|(doc, _)| doc)
+        .collect()
 }
 
 /// Entries titled exactly `symbol`. A title without letters or digits has an empty sort key, so
@@ -283,11 +370,13 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
     if ix.n == 0 {
         return vec![];
     }
-    let qt = query_tokens(q);
+    let whole = tokens(q);
+    let qt = &whole[..whole.len().min(MAX_QUERY_WORDS)];
     if qt.is_empty() {
         return symbol_hits(ix, q.trim(), limit);
     }
     let qn = qt.join(" ");
+    let typed: String = q.trim().nfc().collect();
     let last = qt.len() - 1;
     let mut best: HashMap<u32, u64> = HashMap::new();
     let head = ix.head();
@@ -301,7 +390,12 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         if !fold_key(ix.doc(doc).title).starts_with(&qn) {
             break;
         }
-        put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
+        put(
+            ix,
+            &mut best,
+            doc,
+            classify(ix, doc, &whole, qt, &qn, &typed),
+        );
         i += 1;
         scanned += 1;
     }
@@ -312,13 +406,14 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         .enumerate()
         .map(|(j, t)| head_docs(&head, t, j == last))
         .collect();
-    if lists.iter().all(|l| !l.is_empty()) {
-        let mut cand = intersect_head(lists);
-        cand.sort_by_key(|&(_, in_title)| !in_title); // stable: title matches first
-        for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
-            if !best.contains_key(&doc) {
-                put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
-            }
+    for doc in head_candidates(ix, &head, lists, &qt[last]) {
+        if !best.contains_key(&doc) {
+            put(
+                ix,
+                &mut best,
+                doc,
+                classify(ix, doc, &whole, qt, &qn, &typed),
+            );
         }
     }
 
@@ -344,20 +439,16 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
             terms.dedup();
             lists.push(collect_head(&head, terms.into_iter()));
         }
-        if lists.iter().all(|l| !l.is_empty()) {
-            let mut cand = intersect_head(lists);
-            cand.sort_by_key(|&(_, in_title)| !in_title);
-            for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
-                if !best.contains_key(&doc) {
-                    let tn = fold_key(ix.doc(doc).title);
-                    let dist = typo_distance(ix, doc, &qt);
-                    put(
-                        ix,
-                        &mut best,
-                        doc,
-                        mk_typo_key(dist, tn.chars().count(), doc),
-                    );
-                }
+        for doc in head_candidates(ix, &head, lists, &qt[last]) {
+            if !best.contains_key(&doc) {
+                let tn = fold_key(ix.doc(doc).title);
+                let dist = typo_distance(ix, doc, qt);
+                put(
+                    ix,
+                    &mut best,
+                    doc,
+                    mk_typo_key(dist, tn.chars().count(), doc),
+                );
             }
         }
     }
@@ -438,7 +529,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                     uniq.dedup();
                     named = uniq.len().min(4) as u64;
                 }
-                let line = line_match(ix.shown(doc).subtitle, &qt);
+                let line = line_match(ix.shown(doc).subtitle, qt);
                 let common = !d.title.starts_with(char::is_uppercase);
                 let key = mk_full_key(T_FULL + named * 2, line, common, d.size, doc);
                 // `put` drops untitled entries, so they must not take a place among the kept
@@ -458,11 +549,11 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
     if best.len() < limit && qt.len() >= 2 {
         let full = ix.full();
         let mut scores: HashMap<u32, f64> = HashMap::new();
-        let mut content: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut content: HashSet<u32> = HashSet::new();
         let all_function_words = qt.iter().all(|t| STOPWORDS.contains(&t.as_str()));
         let mut total = 0.0;
-        let mut scored_terms = std::collections::HashSet::new();
-        for t in &qt {
+        let mut scored_terms = HashSet::new();
+        for t in qt {
             if !scored_terms.insert(t) {
                 continue;
             }

@@ -73,6 +73,9 @@ Type `.dict-import` and pick a dictionary installed on your Mac, such as one add
 Dictionary.app. It joins the `lookup` search and also gets its own keyword and hotkey,
 which you can assign in the workflow editor.
 
+After installing a new edition of a dictionary, remove the old one and pick the new one in
+`.dict-import`; it replaces the old import.
+
 `.dict-factory-reset` removes everything imported. It asks first, with **Cancel** as the
 safe default, and the next `lookup` sets up the built-in books again.
 
@@ -122,7 +125,8 @@ repeated. Its import time is a single run.
 
 <br>
 
-1. The exact title.
+1. The exact title. Where several differ only in punctuation, accents or capitals (*C*, *C++*),
+   the one spelled as you typed it comes first, then one differing only in capitals.
 2. Inflected forms (`ran` finds *run*).
 3. Titles that start with your words, then titles containing them.
 4. Parts of a longer query, the longer the better.
@@ -168,9 +172,11 @@ dictionaries are kept.
 <br>
 
 - Stock lookup and dictionary filters become keywords that open the lookup window.
+- The workflow's description and About text are replaced with the new release's.
 - An edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`.
 - Coming from the Meilisearch version, `bd` builds its index from your existing data, then
-  deletes the old server, database and Python files. `--keep-backup` keeps the database.
+  deletes the old server, database and Python files. `--keep-backup` keeps the database, and
+  one you kept that way on 0.9.0 or earlier stays too.
   `--no-migrate` leaves the conversion to the first `lookup`.
 - Upgrade refuses a folder that is not this workflow. If an older version is still
   converting your dictionaries, run it again later.
@@ -200,7 +206,8 @@ This makes `Better Dictionaries.arm64.alfredworkflow`. Every release is publishe
   screen, and the cache is pruned automatically.
 - A damaged index is rebuilt from its pack. A damaged pack is reported: import it again
   with `.dict-import` (the built-in books are re-imported automatically).
-- Accents on Latin and Greek letters are ignored, and ø ł æ œ ß match o l ae oe ss.
+- Accents on Latin and Greek letters are ignored, and ø ł æ œ ß match o l ae oe ss. In
+  Cyrillic, stress marks are ignored and ё matches е, but letters such as й, ќ and ӧ are kept.
   Searching inside Chinese and Japanese definitions is limited.
 - Earlier releases turned on an Alfred preference for their preview pane. To clear it:
   `defaults delete com.runningwithcrayons.Alfred experimental.presssecretary`

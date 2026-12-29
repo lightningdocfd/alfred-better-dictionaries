@@ -86,8 +86,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: shellcheck *.sh
-        run: shellcheck ./*.sh .github/smoke.sh
+      - name: shellcheck
+        run: shellcheck ./*.sh .github/smoke.sh lookup.alfredui/ui.sh
 
   # Lint and test the macOS-only code, then build and smoke-test. Intel, because hosted
   # Apple silicon runners are often never assigned; the package is cross-built for arm64.
@@ -137,24 +137,18 @@ jobs:
             *.alfredworkflow
             *.alfredworkflow.sha256
           if-no-files-found: error
-
-  # Runs the shipped arm64 package itself when a runner is free. Releases do not wait for it.
-  arm64:
-    name: Run on Apple silicon (best effort)
-    needs: build
-    runs-on: macos-latest
-    timeout-minutes: 15
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # for arm64.yml; separate, because release publishes everything in `workflow`. A failed
+      # upload must not fail this job, which release needs: arm64.yml fails on its download.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        timeout-minutes: 5
         with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: workflow
-          path: dist
-      - name: Smoke test the packaged workflow
-        run: .github/smoke.sh "$PWD"/dist/*.alfredworkflow
+          name: smoke-test
+          path: |
+            .github/smoke.sh
+            .github/fixtures
+          include-hidden-files: true
+          if-no-files-found: error
 
   release:
     name: Release

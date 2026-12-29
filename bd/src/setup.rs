@@ -1,5 +1,6 @@
 //! `bd setup`: first-run import of Apple's built-in dictionary and thesaurus.
 use crate::import::{import, Objects};
+use crate::retry::record_failure;
 use crate::store::{imported_ids, share_data, write_atomic, DataDir, Job};
 use crate::{dict, ui};
 use anyhow::{bail, Result};
@@ -12,27 +13,36 @@ pub fn run(data: &DataDir, wf_dir: &Path, background: bool) -> Result<()> {
 }
 
 fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<()>) -> Result<()> {
-    let Some(_running) = Job::Setup.acquire(data)? else {
+    let lock = || -> Result<_> {
+        let Some(running) = Job::Setup.acquire(data)? else {
+            return Ok(None);
+        };
+        let writing = share_data(data)?;
+        let ids = if background {
+            imported_ids(data)?
+        } else {
+            vec![]
+        };
+        Ok(Some((running, writing, ids)))
+    };
+    let Some((_running, _writing, ids)) =
+        lock().inspect_err(|e| record_early(data, background, e))?
+    else {
         return Ok(());
     };
-    let _writing = share_data(data)?;
     if background {
-        let ids = imported_ids(data)?;
         if done(data, ids.iter().map(String::as_str)) {
             return Ok(());
         }
         let Some(attempts) = crate::retry::setup_attempt(data, !ids.is_empty()) else {
             return Ok(());
         };
-        let attempts = crate::retry::next_attempts(attempts, Job::Setup.failed_path(data).exists());
-        if let Err(e) = write_atomic(&data.file("setup.tried"), attempts.to_string()) {
-            ui::log_line(data, &format!("Could not record the setup attempt: {e:#}"));
-        }
+        record_attempt(data, attempts);
     }
     let _ = std::fs::remove_file(Job::Setup.failed_path(data));
     let r = import();
     if let Err(e) = &r {
-        let _ = std::fs::write(Job::Setup.failed_path(data), format!("{e}"));
+        record_failure(data, Job::Setup, e);
         ui::log_line(data, &format!("SETUP ERROR: {e:?}"));
         // a user who already has dictionaries keeps the status file as it was
         if imported_ids(data).map_or(true, |ids| ids.is_empty()) {
@@ -40,6 +50,24 @@ fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<
         }
     }
     r
+}
+
+/// Count a background attempt, which starts the retry window.
+fn record_attempt(data: &DataDir, attempts: u32) {
+    let attempts = crate::retry::next_attempts(attempts, Job::Setup.failed_path(data).exists());
+    if let Err(e) = write_atomic(&data.file("setup.tried"), attempts.to_string()) {
+        ui::log_line(data, &format!("Could not record the setup attempt: {e:#}"));
+    }
+}
+
+/// Record a failure before the import starts, so lookup backs off and says why.
+fn record_early(data: &DataDir, background: bool, error: &anyhow::Error) {
+    if background {
+        if let Some(attempts) = crate::retry::setup_attempt(data, false) {
+            record_attempt(data, attempts);
+        }
+    }
+    record_failure(data, Job::Setup, error);
 }
 
 fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
@@ -135,6 +163,35 @@ mod tests {
         })
         .unwrap();
         run_locked(&data, true, || panic!("inside the retry window")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_before_the_import_starts_is_recorded_and_backs_off() {
+        for blocked in ["data.lock", "setup.lock", "imported.json"] {
+            let dir = std::env::temp_dir().join(format!("bd-early-{}", uuid::Uuid::new_v4()));
+            let data = DataDir::create(&dir).unwrap();
+            std::fs::create_dir(data.file(blocked)).unwrap();
+            run_locked(&data, true, || panic!("failed before the import")).unwrap_err();
+            assert!(Job::Setup.failed_path(&data).exists(), "{blocked}");
+            assert!(
+                crate::retry::setup_attempt(&data, false).is_none(),
+                "{blocked}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_early_failure_replaces_a_marker_that_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("bd-marker-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        std::fs::create_dir(data.file("data.lock")).unwrap();
+        let marker = Job::Setup.failed_path(&data);
+        // stands in for another user's file, which root could still write
+        std::os::unix::fs::symlink(dir.join("missing/marker"), &marker).unwrap();
+        let why = run_locked(&data, true, || panic!("failed before the import")).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), why.to_string());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

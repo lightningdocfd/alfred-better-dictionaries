@@ -6,8 +6,8 @@ if [ ! -e .dequarantined ] || xattr -p com.apple.quarantine ./bd >/dev/null 2>&1
     touch .dequarantined || true
   fi
 fi
-if [ ! -e .setup-done ] && ./setup.sh >/dev/null 2>&1; then
-  touch .setup-done || true
+if [ ! -e .setup-ok ] && ./setup.sh >/dev/null 2>&1; then
+  touch .setup-ok || true
 fi
 if action=$(./bd ui "${1:-}") && [ -n "$action" ]; then
   printf '%s\n' "$action"

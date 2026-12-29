@@ -209,7 +209,6 @@ fn long_queries_use_only_the_first_words() {
     let twelve = ["be"; MAX_QUERY_WORDS].join(" ");
     assert_eq!(titles(&ix, &twelve), vec!["be"]);
     let long = format!("{twelve} zzzzz yyyyy");
-    assert_eq!(query_tokens(&long).len(), MAX_QUERY_WORDS);
     assert_eq!(titles(&ix, &long), vec!["be"]);
 }
 
