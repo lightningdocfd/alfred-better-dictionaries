@@ -88,6 +88,8 @@ fn import_with_paths(
             }
         }
     };
+    // publishing replaces the index that may be the only sign of an older --keep-backup
+    crate::migrate::remember_earlier_keep(data)?;
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
         register_import(data, &name, &id, &source, may_claim, publish)
     })?;
@@ -174,6 +176,24 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn a_re_import_before_the_migration_keeps_an_older_backup() {
+        let root = template_in_tmp("older-backup");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let book = root.join("book.dictionary");
+        appledict::test_bundle(&book, "book", "A Book", "word");
+        import(&data, &root, &book, Objects::Skip).unwrap();
+        let mut index = std::fs::read(data.index("book")).unwrap();
+        index[..8].copy_from_slice(b"BDIDX002");
+        std::fs::write(data.index("book"), index).unwrap();
+        std::fs::create_dir_all(data.file("db")).unwrap();
+        // replaces the only index that shows an older bd kept the database
+        import(&data, &root, &book, Objects::Skip).unwrap();
+        crate::migrate::run(&data, &root, crate::migrate::Backup::Discard).unwrap();
+        assert!(data.file("db").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
