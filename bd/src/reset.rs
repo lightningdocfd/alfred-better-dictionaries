@@ -130,7 +130,8 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
 fn checked_original(path: &Path, bundle_id: &str, needs_ui: bool) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let damaged = || format!("{} is damaged; nothing was deleted", path.display());
-    let value = plist::Value::from_reader(std::io::Cursor::new(&bytes)).with_context(damaged)?;
+    let value = plist::Value::from_reader(std::io::Cursor::new(graph::without_cdata(&bytes)))
+        .with_context(damaged)?;
     let root = value.as_dictionary().with_context(damaged)?;
     if root.get("bundleid").and_then(Value::as_string) != Some(bundle_id)
         || !has_required_graph(root).unwrap_or(false)

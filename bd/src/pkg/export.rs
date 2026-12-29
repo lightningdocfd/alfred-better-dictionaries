@@ -76,7 +76,7 @@ pub fn package(repo: &Path, out: &Path) -> Result<()> {
     }
     std::fs::copy(std::env::current_exe()?, out.join("bd"))?;
     let plist_path = out.join(PLIST);
-    let mut wf = Value::from_file(&plist_path)?;
+    let mut wf = graph::read_plist(&plist_path)?;
     make_export_ready(&mut wf, &std::fs::read_to_string(repo.join("README.md"))?)?;
     let name = wf
         .as_dictionary()

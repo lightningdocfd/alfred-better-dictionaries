@@ -271,6 +271,7 @@ pub fn read_info(dict_path: &Path) -> Result<plist::Dictionary> {
     if bytes.len() as u64 > INFO_MAX_BYTES {
         bail!("Info.plist is larger than {INFO_MAX_BYTES} bytes");
     }
+    let bytes = crate::graph::without_cdata(&bytes);
     plist::from_reader::<_, Checked>(std::io::Cursor::new(&bytes))?;
     plist::Value::from_reader(std::io::Cursor::new(&bytes))?
         .into_dictionary()
@@ -519,6 +520,19 @@ mod tests {
         assert!(made.success());
         let err = read_info(&root).unwrap_err().to_string();
         assert!(err.contains("regular file"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_name_in_cdata_is_read() {
+        let root = temp("cdata");
+        std::fs::create_dir_all(root.join("Contents")).unwrap();
+        std::fs::write(
+            root.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleName</key><string><![CDATA[A & B]]></string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(name_of(&read_info(&root).unwrap()), "A & B");
         std::fs::remove_dir_all(root).unwrap();
     }
 

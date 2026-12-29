@@ -46,7 +46,7 @@ pub(super) fn find_installed() -> Option<PathBuf> {
             .flatten()
             .flatten()
         {
-            if let Ok(Value::Dictionary(d)) = Value::from_file(e.path().join(PLIST)) {
+            if let Ok(Value::Dictionary(d)) = crate::graph::read_plist(&e.path().join(PLIST)) {
                 if d.get("bundleid").and_then(|b| b.as_string()) == Some(BUNDLE_ID) {
                     return Some(e.path());
                 }
