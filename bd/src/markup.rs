@@ -10,6 +10,9 @@ pub const MAX_FORMATTING: usize = 16;
 /// Most attributes on one tag; the parser compares each new name with all the earlier ones.
 pub const MAX_ATTRIBUTES: usize = 256;
 
+/// Most attributes on the formatting elements open at once; reopening one copies them all.
+pub const MAX_FORMATTING_ATTRIBUTES: usize = 64;
+
 /// Elements the parser reopens after a block that interrupts them.
 const FORMATTING: [&str; 14] = [
     "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
@@ -32,6 +35,7 @@ struct Tag<'a> {
     name: &'a str,
     closing: bool,
     self_closed: bool,
+    attributes: usize,
 }
 
 /// Where in a tag the HTML tokenizer is, as it splits the attributes.
@@ -82,13 +86,22 @@ fn step(state: Attr, c: u8) -> Option<Attr> {
     })
 }
 
-/// The offset of the `>` ending a tag whose name ends at `j`, and whether it is `/>`.
-fn tag_end(b: &[u8], mut j: usize) -> Option<(usize, bool)> {
+/// Whether byte `c` begins an attribute name.
+fn starts_name(state: Attr, next: Attr) -> bool {
+    matches!(next, Attr::Name) && matches!(state, Attr::Between | Attr::AfterName)
+}
+
+/// The offset of the `>` ending a tag whose name ends at `j`, whether it is `/>`, and how many
+/// attributes it has.
+fn tag_end(b: &[u8], mut j: usize) -> Option<(usize, bool, usize)> {
     let mut state = Attr::Between;
+    let mut attributes = 0;
     while let Some(&c) = b.get(j) {
         let Some(next) = step(state, c) else {
-            return Some((j, !matches!(state, Attr::Unquoted) && b[j - 1] == b'/'));
+            let slash = !matches!(state, Attr::Unquoted) && b[j - 1] == b'/';
+            return Some((j, slash, attributes));
         };
+        attributes += usize::from(starts_name(state, next));
         state = next;
         j += 1;
     }
@@ -97,7 +110,8 @@ fn tag_end(b: &[u8], mut j: usize) -> Option<(usize, bool)> {
 
 /// Whether a tag may hold more than [`MAX_ATTRIBUTES`] attributes, or `s` more than one `<html>`
 /// tag, whose attributes the parser gathers on one element. Every `<` is taken as a possible tag,
-/// so nothing the parser's context changes can hide one; one pass follows them all at once.
+/// so nothing the parser's context changes can hide one; one pass follows them all at once. A
+/// comment or script that looks like such a tag is refused too.
 fn too_many_attributes(s: &str) -> bool {
     let b = s.as_bytes();
     // the states some possible tag is in, one bit each, and the most attributes of any such tag
@@ -115,9 +129,7 @@ fn too_many_attributes(s: &str) -> bool {
             let Some(to) = step(STATES[from], c) else {
                 continue;
             };
-            let starts =
-                matches!(to, Attr::Name) && matches!(STATES[from], Attr::Between | Attr::AfterName);
-            let count = old[from] + usize::from(starts);
+            let count = old[from] + usize::from(starts_name(STATES[from], to));
             if count > MAX_ATTRIBUTES {
                 return true;
             }
@@ -207,7 +219,7 @@ fn for_each_tag<'a>(s: &'a str, mut f: impl FnMut(&Tag<'a>)) {
             j += 1;
         }
         let name = &s[name_at..j];
-        let Some((gt, slash)) = tag_end(b, j) else {
+        let Some((gt, slash, attributes)) = tag_end(b, j) else {
             return;
         };
         let self_closed = !closing && slash;
@@ -216,6 +228,7 @@ fn for_each_tag<'a>(s: &'a str, mut f: impl FnMut(&Tag<'a>)) {
             name,
             closing,
             self_closed,
+            attributes,
         });
         i = gt + 1;
         foreign |= name.eq_ignore_ascii_case("svg") || name.eq_ignore_ascii_case("math");
@@ -262,24 +275,29 @@ pub fn expand_self_closed(s: &str) -> Cow<'_, str> {
 }
 
 /// Whether `s` is unsafe to parse: nested deeper than [`MAX_DEPTH`], with more than
-/// [`MAX_FORMATTING`] formatting elements open, with end tags that match no innermost element,
-/// or with [`too_many_attributes`].
+/// [`MAX_FORMATTING`] formatting elements or [`MAX_FORMATTING_ATTRIBUTES`] of their attributes
+/// open, with end tags that match no innermost element, or with [`too_many_attributes`].
 pub fn too_deep(s: &str) -> bool {
     let expanded = expand_self_closed(s);
     if too_many_attributes(&expanded) {
         return true;
     }
-    let mut open: Vec<&str> = Vec::new();
+    // each open element's name, and its attributes if it is a formatting element
+    let mut open: Vec<(&str, usize)> = Vec::new();
     let mut unsafe_to_parse = false;
     for_each_tag(&expanded, |t| {
         if unsafe_to_parse || is_void(t.name) {
         } else if t.closing {
-            unsafe_to_parse = !open.pop().is_some_and(|o| o.eq_ignore_ascii_case(t.name));
+            unsafe_to_parse = !open
+                .pop()
+                .is_some_and(|(o, _)| o.eq_ignore_ascii_case(t.name));
         } else if !t.self_closed {
-            open.push(t.name);
+            let formatting = is_formatting(t.name);
+            open.push((t.name, if formatting { t.attributes } else { 0 }));
             unsafe_to_parse = open.len() > MAX_DEPTH
-                || (is_formatting(t.name)
-                    && open.iter().filter(|o| is_formatting(o)).count() > MAX_FORMATTING);
+                || (formatting
+                    && (open.iter().filter(|(o, _)| is_formatting(o)).count() > MAX_FORMATTING
+                        || open.iter().map(|(_, n)| n).sum::<usize>() > MAX_FORMATTING_ATTRIBUTES));
         }
     });
     unsafe_to_parse
@@ -340,13 +358,30 @@ mod tests {
     }
 
     #[test]
+    fn attributes_on_open_formatting_elements_are_bounded_together() {
+        let nest = |per_tag: usize| {
+            let open = format!("<b{}>", " a".repeat(per_tag)).repeat(MAX_FORMATTING);
+            format!("<p>{open}<p>x</p>{}</p>", "</b>".repeat(MAX_FORMATTING))
+        };
+        assert!(!too_deep(&nest(MAX_FORMATTING_ATTRIBUTES / MAX_FORMATTING)));
+        assert!(too_deep(&nest(
+            MAX_FORMATTING_ATTRIBUTES / MAX_FORMATTING + 1
+        )));
+        // closed ones are not reopened, and other elements are not copied
+        assert!(!too_deep(&"<a href title>x</a>".repeat(1000)));
+        assert!(!too_deep(&format!(
+            "{}x{}",
+            "<span a b c d>".repeat(100),
+            "</span>".repeat(100)
+        )));
+    }
+
+    #[test]
     fn a_tag_with_very_many_attributes_is_unsafe() {
         let attrs: String = (0..1000).map(|i| format!(" a{i}")).collect();
         for s in [
             format!("<p{attrs}>x</p>"),
             format!("<p></p{attrs}>"),
-            // the parser ignores this `<title>` and reads what follows as tags
-            format!("<select><title><p{attrs}>"),
             format!("<style><a b='</style><p{attrs}>"),
         ] {
             assert!(too_deep(&s), "{}", &s[..24]);

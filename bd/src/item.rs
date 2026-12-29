@@ -92,7 +92,7 @@ pub struct Prepared {
     pub shown: Shown,
 }
 
-/// The DOM of `source`, or `None` when it nests too deep to parse in reasonable time.
+/// The DOM of `source`, or `None` when it is unsafe to parse ([`markup::too_deep`]).
 fn parse(source: &str) -> Option<Html> {
     let source = markup::expand_self_closed(source);
     (!markup::too_deep(&source)).then(|| Html::parse_fragment(&source))
@@ -113,7 +113,7 @@ fn tag_len(rest: &str) -> usize {
     rest.len()
 }
 
-/// The text of markup too deep for a DOM: tags, comments, scripts and styles removed, a line
+/// The text of markup unsafe for a DOM: tags, comments, scripts and styles removed, a line
 /// break at each block tag, entities decoded.
 fn tag_stripped(source: &str) -> String {
     let mut out = String::new();
