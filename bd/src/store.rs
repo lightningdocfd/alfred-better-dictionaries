@@ -524,6 +524,8 @@ fn register(
 }
 
 #[cfg(test)]
+mod lock_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 

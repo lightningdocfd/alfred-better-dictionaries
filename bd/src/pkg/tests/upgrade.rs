@@ -280,6 +280,31 @@ fn upgrade_installs_nothing_while_another_upgrade_holds_the_folder() {
 }
 
 #[test]
+fn upgrade_waits_for_another_plist_editor_before_removing_retired_files() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let dest = make_installed(&t.0);
+    let retired = dest.join("sayipa.py");
+    std::fs::write(&retired, "old").unwrap();
+    let mut editor = None;
+    let migrate = |dest: &Path, ()| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (held_dest, retired) = (dest.to_path_buf(), retired.clone());
+        editor = Some(std::thread::spawn(move || {
+            let _lock = crate::graph::lock_workflow(&held_dest).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            retired.exists()
+        }));
+        rx.recv()?;
+        Ok(())
+    };
+    upgrade(&repo, Some(&dest), |_| Ok(()), migrate).unwrap();
+    assert!(editor.unwrap().join().unwrap(), "removed under the lock");
+    assert!(!retired.exists());
+}
+
+#[test]
 fn a_deferred_migration_still_finds_the_old_server_binary() {
     let t = Tmp::new();
     let repo = make_repo(&t.0, "new");

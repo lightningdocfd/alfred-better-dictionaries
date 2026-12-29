@@ -354,6 +354,48 @@ mod tests {
         assert!(names_title(far.as_bytes(), "word"));
     }
 
+    /// How long a call that should be waiting for `cache.lock` gets to show that it does not.
+    const WOULD_HAVE_FINISHED: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn page_writes_and_reuse_wait_while_the_cache_is_being_removed() {
+        let data = tmp();
+        let ix = one_entry_index(&data);
+        let pages = PageCache::new(&data, data.path());
+        let materialize = || pages.materialize("d", "r1", &ix.doc(0), b"x").unwrap();
+        let blank = || blank_page(&data).unwrap();
+        let writers: [&(dyn Fn() -> PathBuf + Sync); 2] = [&materialize, &blank];
+        for write in writers {
+            // first with no page yet, then with one to reuse
+            for cached in [false, true] {
+                let held = lock_for_removal(&data).unwrap();
+                std::thread::scope(|s| {
+                    let writer = s.spawn(write);
+                    std::thread::sleep(WOULD_HAVE_FINISHED);
+                    let early = writer.is_finished();
+                    drop(held);
+                    assert!(!early, "cached: {cached}");
+                    assert!(writer.join().unwrap().is_file());
+                });
+            }
+        }
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn prune_leaves_the_cache_alone_while_a_page_is_being_written() {
+        let data = tmp();
+        std::fs::create_dir_all(data.cache()).unwrap();
+        let old = data.cache().join("old.html");
+        std::fs::write(&old, "x").unwrap();
+        set_age(&old, 3);
+        let writing = lock_shared(&data.file(CACHE_LOCK)).unwrap();
+        prune(&data);
+        assert!(old.exists() && !data.cache().join(".pruned").exists());
+        drop(writing);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
     #[test]
     fn prune_drops_old_pages_once_a_day_and_keeps_fresh_ones() {
         let data = tmp();
