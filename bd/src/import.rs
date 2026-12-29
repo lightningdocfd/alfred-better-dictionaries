@@ -547,6 +547,47 @@ mod tests {
     }
 
     #[test]
+    fn a_hostile_display_name_leaves_the_workflow_well_formed() {
+        let root = template_in_tmp("hostile-name");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "A");
+        // XML cannot hold these characters, so the bundle's plist has to be a binary one
+        let mut info = dict::read_info(&a).unwrap();
+        info.insert("CFBundleDisplayName".into(), "A\u{1}B\u{fffe}\nC".into());
+        plist::Value::Dictionary(info)
+            .to_file_binary(a.join("Contents/Info.plist"))
+            .unwrap();
+        let line = import(&data, &root, &a, Objects::Create).unwrap();
+        assert_eq!(line, "Imported A B  C: 1 entries");
+        let plist = std::fs::read_to_string(root.join("info.plist")).unwrap();
+        assert!(plist.contains("search A B  C"));
+        let forbidden =
+            |c: char| c < ' ' && !"\t\n\r".contains(c) || c >= '\u{fffe}' && c <= '\u{ffff}';
+        assert!(!plist.contains(forbidden));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_title_recorded_before_names_were_cleaned_still_matches() {
+        let root = template_in_tmp("raw-title");
+        let data = DataDir::create(root.join("data")).unwrap();
+        // one entry from before sources were recorded, one whose bundle folder is then renamed
+        std::fs::write(
+            data.file("imported.json"),
+            r#"{"items": [{"title": "Old\n", "arg": "dict"},
+                {"title": "A {1} ", "arg": "x-a", "source": "bundle:x.a/Gone.dictionary"}]}"#,
+        )
+        .unwrap();
+        for (dir, id, name) in [("B", None, "Old\n"), ("A", Some("x.a"), "A {1} ")] {
+            let bundle = book(&root, &format!("{dir}.dictionary"), id, name);
+            import(&data, &root, &bundle, Objects::Skip).unwrap();
+        }
+        let expected = [("dict", "Old"), ("x-a", "A (1)")];
+        assert_eq!(titles(&data), expected.map(|(i, t)| (i.into(), t.into())));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn workflow_objects_are_found_without_canvas_metadata() {
         let root = template_in_tmp("no-notes");
         let data = DataDir::create(root.join("data")).unwrap();

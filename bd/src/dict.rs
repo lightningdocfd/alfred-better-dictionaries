@@ -163,13 +163,34 @@ pub fn is_unidentified(info: &plist::Dictionary) -> bool {
     identifier(info).is_none()
 }
 
+/// Longest display name kept, in characters.
+const NAME_MAX_CHARS: usize = 100;
+
 /// Display name of a dictionary.
 pub fn name_of(info: &plist::Dictionary) -> String {
     ["CFBundleDisplayName", "CFBundleName", "CFBundleIdentifier"]
         .iter()
-        .find_map(|k| info.get(k).and_then(|v| v.as_string()))
-        .unwrap_or("Dictionary")
-        .to_string()
+        .find_map(|k| info.get(k).and_then(|v| v.as_string()).and_then(clean_name))
+        .unwrap_or_else(|| "Dictionary".to_string())
+}
+
+/// `raw` as a one-line name, or None if nothing is left of it. It goes into `info.plist`, so
+/// controls and the other characters XML cannot hold become spaces, and braces become
+/// parentheses so that it never reads as an Alfred placeholder.
+pub fn clean_name(raw: &str) -> Option<String> {
+    let name: String = raw
+        .chars()
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}' => ' ',
+            c if c.is_control() => ' ',
+            '{' => '(',
+            '}' => ')',
+            c => c,
+        })
+        .collect();
+    let name: String = name.trim().chars().take(NAME_MAX_CHARS).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Largest `Info.plist` read.
@@ -548,5 +569,22 @@ mod tests {
             plist::Value::String("Long".into()),
         );
         assert_eq!(name_of(&d), "Long");
+    }
+
+    #[test]
+    fn names_are_one_safe_line() {
+        let named = |display: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("CFBundleDisplayName".into(), display.into());
+            d.insert("CFBundleName".into(), "Short".into());
+            name_of(&d)
+        };
+        for blank in ["", "  ", "\n\t", "\u{1}"] {
+            assert_eq!(named(blank), "Short", "{blank:?}");
+        }
+        let forbidden = "a\u{1}b\u{b}c\u{1f}d\u{fffe}e\u{ffff}f\ng\th\u{2028}i";
+        assert_eq!(named(forbidden), "a b c d e f g h i");
+        assert_eq!(named(" {query} {var:x} "), "(query) (var:x)");
+        assert_eq!(named(&"é".repeat(500)), "é".repeat(100));
     }
 }

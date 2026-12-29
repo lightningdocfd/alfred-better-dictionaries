@@ -428,6 +428,11 @@ pub fn has_registry(data: &DataDir) -> bool {
     registry_path(data).is_file()
 }
 
+/// True if a recorded title, perhaps from before names were cleaned, stands for `name`.
+fn names(recorded: &Value, name: &str) -> bool {
+    recorded.as_str().and_then(dict::clean_name).as_deref() == Some(name)
+}
+
 /// The storage id for the bundle at `path`: [`dict::id_of`], except that a bundle without an
 /// identifier keeps the shared `dict` entry an earlier import of it made.
 pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
@@ -440,7 +445,7 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
             .find(|i| i["arg"] == dict::UNIDENTIFIED_ID);
         if let Some(item) = legacy {
             let same = match item["source"].as_str() {
-                None => item["title"] == dict::name_of(info),
+                None => names(&item["title"], &dict::name_of(info)),
                 Some(s) => {
                     s == dict::source_of(info, path)? || dict::is_earlier_source(info, path, s)
                 }
@@ -503,12 +508,12 @@ fn register(
         let Some(source) = source else {
             return Ok((false, false));
         };
-        let same_title = item["title"] == title;
+        let same_title = names(&item["title"], title);
         if item["arg"] == id
             && (item["source"] == source || may_claim(item["source"].as_str(), same_title))
         {
             publish()?;
-            let changed = item["source"] != source || !same_title;
+            let changed = item["source"] != source || item["title"] != title;
             item["source"] = json!(source);
             item["title"] = json!(title);
             return Ok((false, changed));
