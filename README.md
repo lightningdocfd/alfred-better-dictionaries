@@ -79,7 +79,7 @@ safe default, and the next `lookup` sets up the built-in books again.
 ## 🦀 Rebuilt in Rust
 
 This fork replaces the original Python + Meilisearch backend with `bd`, a single native
-Rust binary (v0.12.1, source in [`bd/`](bd/)).
+Rust binary (v0.12.2, source in [`bd/`](bd/)).
 
 Measured head-to-head against the original
 ([6829ce8](https://github.com/mr-pennyworth/alfred-better-dictionaries),

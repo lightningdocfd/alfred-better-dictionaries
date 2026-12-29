@@ -3,6 +3,10 @@
 Every release of this fork. Downloads are on the
 [releases page](https://github.com/lightningdocfd/alfred-better-dictionaries/releases).
 
+## 0.12.2 (2026-12-29)
+
+- Previews show each pronunciation once, in IPA, instead of two spellings run together.
+
 ## 0.12.1 (2026-12-29)
 
 ### Search
