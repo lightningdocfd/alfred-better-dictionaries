@@ -4,7 +4,8 @@
 //!   100 title is exactly the query
 //!    90 the query is one of the entry's inflected forms (a whole form, not a word inside one)
 //!    80 title starts with the query
-//!    70 every query word is a word of the title (last one may be a prefix)
+//!    70 every query word is a word of the title (last one may be a prefix; in a query of one word
+//!       only the first 300 words with that beginning are tried)
 //!    60 every query word is a word of title or forms
 //!    52-57 the title is a contiguous part of a multi-word query (2 words: 52 ... 7 or more: 57)
 //!    50 same as 60, allowing typos (fewer edits first)
@@ -237,6 +238,35 @@ fn intersect_head(mut lists: Vec<Vec<(u32, bool)>>) -> Vec<(u32, bool)> {
     acc
 }
 
+/// Docs holding every query word. `lists` has one list per word, the last word's built from at
+/// most `TERM_EXPANSION_CAP` of the terms starting with it. If there are more, a doc that holds
+/// the earlier words is also checked for the last one in its own title and forms.
+fn head_candidates(
+    ix: &Index,
+    head: &Terms<'_>,
+    mut lists: Vec<Vec<(u32, bool)>>,
+    last_word: &str,
+) -> Vec<(u32, bool)> {
+    let (lo, hi) = head.prefix_range(last_word.as_bytes());
+    if lists.len() < 2 || hi - lo <= TERM_EXPANSION_CAP {
+        return intersect_head(lists);
+    }
+    let listed = lists.pop().unwrap_or_default();
+    let begins = |s: &str| tokens(s).iter().any(|t| t.starts_with(last_word));
+    intersect_head(lists)
+        .into_iter()
+        .filter_map(|(doc, in_title)| {
+            let found = listed.binary_search_by_key(&doc, |x| x.0).ok();
+            let d = ix.doc(doc);
+            if found.is_some_and(|k| listed[k].1) || begins(d.title) {
+                Some((doc, in_title))
+            } else {
+                (found.is_some() || begins(d.forms)).then_some((doc, false))
+            }
+        })
+        .collect()
+}
+
 fn query_tokens(q: &str) -> Vec<String> {
     let mut qt = tokens(q);
     qt.truncate(MAX_QUERY_WORDS);
@@ -294,13 +324,11 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         .enumerate()
         .map(|(j, t)| head_docs(&head, t, j == last))
         .collect();
-    if lists.iter().all(|l| !l.is_empty()) {
-        let mut cand = intersect_head(lists);
-        cand.sort_by_key(|&(_, in_title)| !in_title); // stable: title matches first
-        for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
-            if !best.contains_key(&doc) {
-                put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
-            }
+    let mut cand = head_candidates(ix, &head, lists, &qt[last]);
+    cand.sort_by_key(|&(_, in_title)| !in_title); // stable: title matches first
+    for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
+        if !best.contains_key(&doc) {
+            put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
         }
     }
 
@@ -326,20 +354,18 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
             terms.dedup();
             lists.push(collect_head(&head, terms.into_iter()));
         }
-        if lists.iter().all(|l| !l.is_empty()) {
-            let mut cand = intersect_head(lists);
-            cand.sort_by_key(|&(_, in_title)| !in_title);
-            for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
-                if !best.contains_key(&doc) {
-                    let tn = fold_key(ix.doc(doc).title);
-                    let dist = typo_distance(ix, doc, &qt);
-                    put(
-                        ix,
-                        &mut best,
-                        doc,
-                        mk_typo_key(dist, tn.chars().count(), doc),
-                    );
-                }
+        let mut cand = head_candidates(ix, &head, lists, &qt[last]);
+        cand.sort_by_key(|&(_, in_title)| !in_title);
+        for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
+            if !best.contains_key(&doc) {
+                let tn = fold_key(ix.doc(doc).title);
+                let dist = typo_distance(ix, doc, &qt);
+                put(
+                    ix,
+                    &mut best,
+                    doc,
+                    mk_typo_key(dist, tn.chars().count(), doc),
+                );
             }
         }
     }

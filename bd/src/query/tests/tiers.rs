@@ -157,3 +157,29 @@ fn a_part_of_the_query_beats_a_full_list_of_typo_matches() {
         hit("atrial flutter", T_PHRASE + 2)
     );
 }
+
+#[test]
+fn an_unfinished_last_word_past_the_term_cap_still_finds_its_title() {
+    // more terms start with "ne" than a prefix is expanded to, the wanted ones last
+    let mut words: Vec<String> = (0..TERM_EXPANSION_CAP)
+        .map(|i| format!("nea{i:04}"))
+        .collect();
+    words.extend(["new york".into(), "newquay harbour".into()]);
+    let mut docs: Vec<(&str, &str, &str)> = words.iter().map(|w| (w.as_str(), "", "x")).collect();
+    docs.push(("big apple", "york, neville", "x"));
+    docs.push(("yorkshire nether", "", "x"));
+    let (_d, ix) = build(&docs);
+    for query in ["york ne", "york n"] {
+        let found = ranked(&ix, query);
+        assert_eq!(found[0], hit("new york", T_TITLE_WORDS), "{query}");
+        assert!(
+            found.contains(&hit("big apple", T_HEAD_WORDS)),
+            "{query}: {found:?}"
+        );
+    }
+    // the same when an earlier word is mistyped
+    assert_eq!(
+        ranked(&ix, "yorkshrie ne")[0],
+        hit("yorkshire nether", T_TYPO)
+    );
+}
