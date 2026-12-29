@@ -2,7 +2,7 @@
 //! while it runs or after it fails.
 use super::rows::{message, message_rerun};
 use super::Spawn;
-use crate::retry::{migrate_crashed, setup_attempt, MIGRATE_RETRY_SECS};
+use crate::retry::{migrate_crashed, recent_migrate_failure, setup_attempt};
 use crate::store::{modified_within, DataDir, DictRef, Job};
 use serde_json::{json, Value};
 
@@ -55,6 +55,11 @@ pub(super) fn first_run(data: &DataDir, dicts: &[DictRef], spawn: Spawn<'_>) -> 
     let failure = std::fs::read_to_string(Job::Setup.failed_path(data))
         .ok()
         .map(|t| t.trim().to_string());
+    // read before spawning: the new attempt removes the marker
+    let fresh = modified_within(
+        &Job::Setup.failed_path(data),
+        crate::retry::retry_window_secs(0),
+    );
     let due = setup_attempt(data, !dicts.is_empty()).is_some();
     if due {
         spawn(data, Job::Setup);
@@ -63,9 +68,27 @@ pub(super) fn first_run(data: &DataDir, dicts: &[DictRef], spawn: Spawn<'_>) -> 
         return None;
     }
     Some(match failure {
-        Some(why) if !due => message("Couldn't set up the built-in dictionaries", &why),
+        // A retry is due beside a failure this recent, or one with no reason: a full disk kept
+        // the attempt or the reason from being written. Say so all the same, and rerun to show
+        // what the retry does.
+        Some(why) if due && (fresh || why.is_empty()) => {
+            message_rerun(SETUP_FAILED, reason(&why), 1)
+        }
+        Some(why) if !due => message(SETUP_FAILED, reason(&why)),
         _ => setting_up(),
     })
+}
+
+const SETUP_FAILED: &str = "Couldn't set up the built-in dictionaries";
+const UNRECORDED: &str = "The reason could not be recorded (is the disk full?)";
+
+/// A failure marker's reason, which is empty when the disk had no room for it.
+fn reason(why: &str) -> &str {
+    if why.is_empty() {
+        UNRECORDED
+    } else {
+        why
+    }
 }
 
 /// What the user is told about the rebuild of broken indexes.
@@ -77,12 +100,8 @@ pub(super) enum Repair {
 
 /// Start the upgrade of broken indexes, unless one failed recently (then say why, and retry later).
 pub(super) fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
-    let failed = Job::Migrate.failed_path(data);
-    match std::fs::read_to_string(&failed) {
-        Ok(why) if modified_within(&failed, MIGRATE_RETRY_SECS) => {
-            return Repair::Failed(why.trim().to_string());
-        }
-        _ => {}
+    if let Some(why) = recent_migrate_failure(data) {
+        return Repair::Failed(why);
     }
     if migrate_crashed(data) {
         return Repair::Failed("The upgrade stopped before it finished".to_string());
@@ -115,8 +134,9 @@ pub(super) fn attach_repair_notice(
         (Repair::Failed(why), _) => (
             "Upgrading a dictionary failed".to_string(),
             format!(
-                "{why}. Details are in import.log in the workflow data folder; if it keeps \
-                 failing, re-import the dictionary with .dict-import"
+                "{}. Details are in import.log in the workflow data folder; if it keeps \
+                 failing, re-import the dictionary with .dict-import",
+                reason(why)
             ),
         ),
     };

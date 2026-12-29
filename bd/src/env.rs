@@ -34,8 +34,7 @@ pub fn data_dir(wf_dir: &Path) -> Result<DataDir> {
 
 /// The `bundleid` of the workflow plist at `plist`.
 pub fn bundle_id(plist: &Path) -> Result<String> {
-    let info =
-        plist::Value::from_file(plist).with_context(|| format!("reading {}", plist.display()))?;
+    let info = crate::graph::read_plist(plist)?;
     info.as_dictionary()
         .and_then(|d| d.get("bundleid"))
         .and_then(|v| v.as_string())
