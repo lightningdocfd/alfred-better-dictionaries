@@ -560,12 +560,12 @@ fn older_bd(root: &std::path::Path) -> std::process::Child {
     let fake = root.join("bd");
     std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
     // a fork by another test thread may briefly hold the new copy open for writing
-    (0..100)
+    let mut child = (0..100)
         .find_map(|_| {
             match std::process::Command::new(&fake)
                 .args(["--ignored", "--exact", "cli::tests::older_bd_stand_in"])
                 .env("BD_FAKE_OLD_BD", "1")
-                .stdout(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
             {
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -575,7 +575,11 @@ fn older_bd(root: &std::path::Path) -> std::process::Child {
                 r => Some(r.unwrap()),
             }
         })
-        .unwrap()
+        .unwrap();
+    // macOS kills a program that is moved or deleted while it is still starting
+    let output = child.stdout.as_mut().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(output), &mut String::new()).unwrap();
+    child
 }
 
 #[test]
@@ -602,6 +606,25 @@ fn an_upgrade_waits_for_an_older_bds_migration() {
     );
     drop(upgrading);
     assert_eq!(claim(), "", "no pid is left behind");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_older_bd_is_recognised_after_its_binary_is_moved_or_deleted() {
+    let root = std::env::temp_dir().join(format!("bd-cli-old-gone-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    for moved in [Some(root.join("trashed")), None] {
+        let mut old = older_bd(&root);
+        std::fs::write(Job::Migrate.lock_path(&data), old.id().to_string()).unwrap();
+        match &moved {
+            Some(to) => std::fs::rename(root.join("bd"), to).unwrap(),
+            None => std::fs::remove_file(root.join("bd")).unwrap(),
+        }
+        let held = Job::Migrate.held_by_older_bd(&data, "bd");
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(held, "moved to {moved:?}");
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }
 

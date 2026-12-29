@@ -303,8 +303,7 @@ impl Job {
             return false;
         }
         #[cfg(target_os = "macos")]
-        return crate::legacy_server::executable_path(pid)
-            .is_some_and(|p| p.file_name().is_some_and(|n| n == name));
+        return crate::legacy_server::is_program(pid, name);
 
         #[cfg(not(target_os = "macos"))]
         std::process::Command::new("ps")
