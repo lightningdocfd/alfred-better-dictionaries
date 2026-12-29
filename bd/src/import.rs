@@ -545,10 +545,12 @@ mod tests {
         let data = DataDir::create(root.join("data")).unwrap();
         let old = book(&root, "book.dictionary", Some("x.a"), "Book");
         import(&data, &root, &old, Objects::Skip).unwrap();
-        // what a volume that ignores case shows after a rename, simulated with a link
         let new = root.join("Book.dictionary");
         std::fs::rename(&old, &new).unwrap();
-        std::os::unix::fs::symlink(&new, &old).unwrap();
+        // a volume that ignores case still opens the old name; elsewhere a link stands in for that
+        if !old.exists() {
+            std::os::unix::fs::symlink(&new, &old).unwrap();
+        }
         import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
