@@ -39,7 +39,8 @@ pub fn stop(data: &DataDir, wf_dir: &Path) {
 }
 
 /// True if `pid` serves one of `databases` and its executable is `executable` now, or was started
-/// as one of `started`: a moved or deleted binary no longer has its old path.
+/// as one of `started`: a moved or deleted binary no longer has its old path. A relative start
+/// path never counts, since it does not say which folder it was in.
 fn is_ours(pid: c_int, executable: &Path, started: &[PathBuf], databases: &[PathBuf]) -> bool {
     let here = || executable_path(pid).as_deref() == Some(executable);
     let at_path = pid > 0 && here();
@@ -48,9 +49,10 @@ fn is_ours(pid: c_int, executable: &Path, started: &[PathBuf], databases: &[Path
     }
     arguments(pid).is_some_and(|(launched, args)| {
         uses_database(&args, databases)
-            && (started
-                .iter()
-                .any(|path| path.as_os_str().as_bytes() == launched)
+            && (launched.starts_with(b"/")
+                && started
+                    .iter()
+                    .any(|path| path.as_os_str().as_bytes() == launched)
                 || at_path && here())
     })
 }
@@ -229,6 +231,35 @@ mod tests {
             stop(&data, &root);
             assert!(exits(&mut child), "recorded, moved to {moved:?}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_relative_start_path_does_not_identify_a_server() {
+        let root =
+            std::env::temp_dir().join(format!("bd-relative-server-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let relative = Path::new(".").join(SERVER);
+        let database = root.join("db");
+        std::fs::copy(std::env::current_exe().unwrap(), root.join(SERVER)).unwrap();
+        let child = Child(
+            std::process::Command::new(&relative)
+                .current_dir(&root)
+                .args(["--ignored", "--exact", "legacy_server::tests::fake_server"])
+                .args(["--", "--db-path"])
+                .arg(&database)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id() as c_int;
+        let launched = arguments(pid).unwrap().0;
+        assert_eq!(launched, relative.as_os_str().as_bytes());
+        let elsewhere = root.join("elsewhere");
+        let databases = std::slice::from_ref(&database);
+        assert!(!is_ours(pid, &elsewhere, &[relative], databases));
+        drop(child);
         std::fs::remove_dir_all(root).unwrap();
     }
 
