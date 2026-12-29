@@ -82,6 +82,7 @@ case "$1 $2" in
     [ "$3 $4" = "--jq .assets[].digest" ] && [ -n "$PUBLISHED" ] || exit 1
     echo "$PUBLISHED"
     exit 0 ;;
+"api repos/owner/repo/actions/"*) exit 0 ;;
 esac
 exit 2
 "#,
@@ -99,6 +100,8 @@ exit 2
         .env("TAG_STATUS", code("tag"))
         .env("VERSION", "1.2.3")
         .env("GH_REPO", "owner/repo")
+        .env("GITHUB_REF_NAME", "main")
+        .env("GITHUB_RUN_NUMBER", "7")
         .env("GITHUB_OUTPUT", dir.join("output"))
         .output()
         .unwrap();
