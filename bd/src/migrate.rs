@@ -1,7 +1,7 @@
 //! `bd migrate`: bring every imported dictionary to the current pack-and-index layout.
 mod empty_id;
 
-pub use empty_id::adopt as adopt_empty_id;
+pub use empty_id::{adopt as adopt_empty_id, differs_from_adopted};
 
 use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,

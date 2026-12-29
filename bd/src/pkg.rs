@@ -16,7 +16,7 @@ use files::{keep_copy, remove_entry, replace_dir};
 use installed::find_installed;
 use patch::patched_plist;
 use plist::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Files that make up the workflow (besides `bd` itself).
 pub const FILES: &[&str] = &[
@@ -114,6 +114,8 @@ pub fn upgrade<T>(
     }
     check_sources(repo)?;
     let new = Value::from_file(repo.join(PLIST))?;
+    // `prepare` moves data, so a plist that cannot be patched is found before it
+    patched_plists(&dest, &new)?;
     let prepared = prepare(&dest)?;
     let ver = new
         .as_dictionary()
@@ -125,15 +127,7 @@ pub fn upgrade<T>(
     // Serialize file installation and graph edits for this workflow.
     let wf_lock = graph::lock_workflow(&dest)?;
     // Patch both plists in memory first, so one that cannot be patched changes nothing.
-    let mut plists = vec![];
-    for name in ["info.plist.orig", PLIST] {
-        let p = dest.join(name);
-        if p.exists() {
-            let patched = patched_plist(&p, &new)
-                .with_context(|| format!("patching {name}; nothing was changed"))?;
-            plists.push((name, p, patched));
-        }
-    }
+    let plists = patched_plists(&dest, &new)?;
     for f in FILES.iter().filter(|f| **f != PLIST) {
         let from = repo.join(f);
         let to = dest.join(f);
@@ -173,6 +167,23 @@ pub fn upgrade<T>(
     }
     println!("Done. Existing dictionaries, keywords and hotkeys are untouched.");
     Ok(())
+}
+
+/// The workflow's plists as the upgrade will save them: name, path and graph (none if unchanged).
+fn patched_plists(
+    dest: &Path,
+    new: &Value,
+) -> Result<Vec<(&'static str, PathBuf, Option<graph::Graph>)>> {
+    let mut plists = vec![];
+    for name in ["info.plist.orig", PLIST] {
+        let p = dest.join(name);
+        if p.exists() {
+            let patched = patched_plist(&p, new)
+                .with_context(|| format!("patching {name}; nothing was changed"))?;
+            plists.push((name, p, patched));
+        }
+    }
+    Ok(plists)
 }
 
 /// Stop a retired pane only when macOS confirms its executable is inside this workflow.

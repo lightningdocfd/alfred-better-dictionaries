@@ -312,10 +312,10 @@ fn execute(command: Command) -> Result<()> {
                 let data = env::data_dir(dest)?;
                 let upgrading = prepare_upgrade(&data, backup)?;
                 // before the graph is patched, which converts only a search that names an id
-                // a failure does not hold the upgrade back: the migration tries again and reports it
-                if let Err(e) = migrate::adopt_empty_id(&data, dest) {
-                    ui::log_line(&data, &format!("MIGRATE ERROR [empty id]: {e:?}"));
-                }
+                // so a failure stops the upgrade: its keyword would never be converted afterwards
+                migrate::adopt_empty_id(&data, dest).context(
+                    "keeping a dictionary stored under an empty id; nothing was upgraded",
+                )?;
                 Ok((data, upgrading))
             },
             |dest, (data, _upgrading)| {
