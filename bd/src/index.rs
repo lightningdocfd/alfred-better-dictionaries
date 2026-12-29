@@ -41,7 +41,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
-pub(crate) const MAGIC: &[u8; 8] = b"BDIDX006";
+pub(crate) const MAGIC: &[u8; 8] = b"BDIDX008";
 /// Bumped whenever `Index::open`'s full checks change, so older validation markers stop counting.
 const CHECKS: u32 = 3;
 /// Start of the checksum trailer.

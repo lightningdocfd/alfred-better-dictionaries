@@ -420,7 +420,7 @@ mod tests {
         // this logic: changing the selectors, limits or output means `index::MAGIC` must be
         // bumped in the same change, then this golden value updated.
         // the two change together
-        assert_eq!(crate::index::MAGIC, b"BDIDX006");
+        assert_eq!(crate::index::MAGIC, b"BDIDX008");
         assert_eq!(
             hash, GOLDEN,
             "item::display output changed: bump index::MAGIC together with this golden value ({hash:#x}); {shown:?}"
