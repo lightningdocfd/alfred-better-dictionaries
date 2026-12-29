@@ -187,9 +187,11 @@ impl Graph {
         self.connect(src, dst, 0, None)
     }
 
-    /// The canvas row of an object.
+    /// The canvas row of an object; Alfred saves positions as reals, `bd` as integers.
     pub fn ypos(&self, uid: &str) -> Option<i64> {
-        self.ui(uid)?.get("ypos")?.as_signed_integer()
+        let y = self.ui(uid)?.get("ypos")?;
+        y.as_signed_integer()
+            .or_else(|| y.as_real().map(|y| y.round() as i64))
     }
 
     fn ui(&self, uid: &str) -> Option<&Dictionary> {

@@ -456,6 +456,13 @@ mod tests {
             let map = wf.root.get_mut("connections").unwrap();
             map.as_dictionary_mut().unwrap().remove(uid);
         }
+        // Alfred saves positions as reals
+        for uid in before.iter().flatten() {
+            let map = wf.root.get_mut("uidata").unwrap().as_dictionary_mut();
+            let ui = map.unwrap().get_mut(uid).unwrap();
+            let ui = ui.as_dictionary_mut().unwrap();
+            ui.insert("ypos".into(), plist::Value::Real(4321.0));
+        }
         wf.save().unwrap();
 
         let line = import(&data, &root, &a, Objects::Create).unwrap();
@@ -464,6 +471,7 @@ mod tests {
         assert!(wf.has_search_for("x-a"));
         assert_eq!(kinds.map(|kind| of_type(&wf, kind)), before);
         let argument = of_type(&wf, graph::ARGUMENT).remove(0);
+        assert_eq!(wf.ypos(&argument), Some(4321));
         for uid in before.iter().flatten() {
             let edges = wf.root["connections"].as_dictionary().unwrap()[uid]
                 .as_array()
