@@ -40,6 +40,13 @@ pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
 /// runs; a second run while one is active returns at once. A remembered `--keep-backup`
 /// applies even when `backup` says discard.
 pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
+    // recorded even when it fails before the upgrade starts, so lookup backs off and says why
+    run_job(data, wf_dir, backup).inspect_err(|e| {
+        let _ = std::fs::write(Job::Migrate.failed_path(data), format!("{e}"));
+    })
+}
+
+fn run_job(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     let running = Job::Migrate.acquire(data)?;
     // a bd before 0.10.0 runs its migration without the lock
     if running.is_none() || Job::Migrate.held_by_older_bd(data, "bd") {
@@ -236,6 +243,18 @@ fn read_legacy_pages(
 mod tests {
     use super::*;
     use crate::pack::pack_and_index;
+
+    #[test]
+    fn a_failure_before_the_upgrade_starts_is_recorded() {
+        for blocked in ["data.lock", "migrate.lock", "migrate.keep-backup"] {
+            let dir = std::env::temp_dir().join(format!("bd-early-{}", uuid::Uuid::new_v4()));
+            let data = DataDir::create(&dir).unwrap();
+            std::fs::create_dir(data.file(blocked)).unwrap();
+            run(&data, &dir, Backup::Keep).unwrap_err();
+            assert!(Job::Migrate.failed_path(&data).exists(), "{blocked}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn a_page_body_runs_from_the_first_opening_to_the_last_closing_tag() {

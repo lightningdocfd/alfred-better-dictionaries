@@ -12,22 +12,31 @@ pub fn run(data: &DataDir, wf_dir: &Path, background: bool) -> Result<()> {
 }
 
 fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<()>) -> Result<()> {
-    let Some(_running) = Job::Setup.acquire(data)? else {
+    let lock = || -> Result<_> {
+        let Some(running) = Job::Setup.acquire(data)? else {
+            return Ok(None);
+        };
+        let writing = share_data(data)?;
+        let ids = if background {
+            imported_ids(data)?
+        } else {
+            vec![]
+        };
+        Ok(Some((running, writing, ids)))
+    };
+    let Some((_running, _writing, ids)) =
+        lock().inspect_err(|e| record_early(data, background, e))?
+    else {
         return Ok(());
     };
-    let _writing = share_data(data)?;
     if background {
-        let ids = imported_ids(data)?;
         if done(data, ids.iter().map(String::as_str)) {
             return Ok(());
         }
         let Some(attempts) = crate::retry::setup_attempt(data, !ids.is_empty()) else {
             return Ok(());
         };
-        let attempts = crate::retry::next_attempts(attempts, Job::Setup.failed_path(data).exists());
-        if let Err(e) = write_atomic(&data.file("setup.tried"), attempts.to_string()) {
-            ui::log_line(data, &format!("Could not record the setup attempt: {e:#}"));
-        }
+        record_attempt(data, attempts);
     }
     let _ = std::fs::remove_file(Job::Setup.failed_path(data));
     let r = import();
@@ -40,6 +49,24 @@ fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<
         }
     }
     r
+}
+
+/// Count a background attempt, which starts the retry window.
+fn record_attempt(data: &DataDir, attempts: u32) {
+    let attempts = crate::retry::next_attempts(attempts, Job::Setup.failed_path(data).exists());
+    if let Err(e) = write_atomic(&data.file("setup.tried"), attempts.to_string()) {
+        ui::log_line(data, &format!("Could not record the setup attempt: {e:#}"));
+    }
+}
+
+/// Record a failure before the import starts, so lookup backs off and says why.
+fn record_early(data: &DataDir, background: bool, error: &anyhow::Error) {
+    if background {
+        if let Some(attempts) = crate::retry::setup_attempt(data, false) {
+            record_attempt(data, attempts);
+        }
+    }
+    let _ = std::fs::write(Job::Setup.failed_path(data), format!("{error}"));
 }
 
 fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
@@ -136,6 +163,22 @@ mod tests {
         .unwrap();
         run_locked(&data, true, || panic!("inside the retry window")).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_before_the_import_starts_is_recorded_and_backs_off() {
+        for blocked in ["data.lock", "setup.lock", "imported.json"] {
+            let dir = std::env::temp_dir().join(format!("bd-early-{}", uuid::Uuid::new_v4()));
+            let data = DataDir::create(&dir).unwrap();
+            std::fs::create_dir(data.file(blocked)).unwrap();
+            run_locked(&data, true, || panic!("failed before the import")).unwrap_err();
+            assert!(Job::Setup.failed_path(&data).exists(), "{blocked}");
+            assert!(
+                crate::retry::setup_attempt(&data, false).is_none(),
+                "{blocked}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
