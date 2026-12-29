@@ -1,4 +1,4 @@
-//! Prepares dictionary XML for the HTML parser: self-closed tags and nesting depth.
+//! Prepares dictionary XML for the HTML parser: self-closed tags, nesting depth and attributes.
 use std::borrow::Cow;
 
 /// Deepest nesting handed to the parser, whose time grows with the square of the depth.
@@ -6,6 +6,9 @@ pub const MAX_DEPTH: usize = 256;
 
 /// Most formatting elements open at once; the parser reopens each in every later block.
 pub const MAX_FORMATTING: usize = 16;
+
+/// Most attributes on one tag; the parser compares each new name with all the earlier ones.
+pub const MAX_ATTRIBUTES: usize = 256;
 
 /// Elements the parser reopens after a block that interrupts them.
 const FORMATTING: [&str; 14] = [
@@ -31,41 +34,124 @@ struct Tag<'a> {
     self_closed: bool,
 }
 
-/// Where the attributes that start at `j` are, as the HTML tokenizer splits them.
+/// Where in a tag the HTML tokenizer is, as it splits the attributes.
+#[derive(Clone, Copy)]
 enum Attr {
+    TagName,
     Between,
     Name,
     AfterName,
     BeforeValue,
     Unquoted,
+    DoubleQuoted,
+    SingleQuoted,
+}
+
+const STATES: [Attr; 8] = [
+    Attr::TagName,
+    Attr::Between,
+    Attr::Name,
+    Attr::AfterName,
+    Attr::BeforeValue,
+    Attr::Unquoted,
+    Attr::DoubleQuoted,
+    Attr::SingleQuoted,
+];
+
+/// The state after byte `c` of a tag, or `None` when it ends the tag.
+fn step(state: Attr, c: u8) -> Option<Attr> {
+    let space = c.is_ascii_whitespace();
+    Some(match state {
+        Attr::DoubleQuoted if c == b'"' => Attr::Between,
+        Attr::SingleQuoted if c == b'\'' => Attr::Between,
+        Attr::DoubleQuoted | Attr::SingleQuoted => state,
+        _ if c == b'>' => return None,
+        Attr::TagName if space || c == b'/' => Attr::Between,
+        Attr::TagName => Attr::TagName,
+        Attr::Between if space || c == b'/' => Attr::Between,
+        Attr::Between => Attr::Name,
+        Attr::Name | Attr::AfterName if c == b'=' => Attr::BeforeValue,
+        Attr::Name | Attr::AfterName if c == b'/' => Attr::Between,
+        Attr::Name | Attr::AfterName if space => Attr::AfterName,
+        Attr::Name | Attr::AfterName => Attr::Name,
+        Attr::BeforeValue if space => Attr::BeforeValue,
+        Attr::BeforeValue if c == b'"' => Attr::DoubleQuoted,
+        Attr::BeforeValue if c == b'\'' => Attr::SingleQuoted,
+        Attr::Unquoted if space => Attr::Between,
+        Attr::BeforeValue | Attr::Unquoted => Attr::Unquoted,
+    })
 }
 
 /// The offset of the `>` ending a tag whose name ends at `j`, and whether it is `/>`.
 fn tag_end(b: &[u8], mut j: usize) -> Option<(usize, bool)> {
     let mut state = Attr::Between;
     while let Some(&c) = b.get(j) {
-        if c == b'>' {
+        let Some(next) = step(state, c) else {
             return Some((j, !matches!(state, Attr::Unquoted) && b[j - 1] == b'/'));
-        }
-        let space = c.is_ascii_whitespace();
-        state = match state {
-            Attr::Between if space || c == b'/' => Attr::Between,
-            Attr::Between => Attr::Name,
-            Attr::Name | Attr::AfterName if c == b'=' => Attr::BeforeValue,
-            Attr::Name | Attr::AfterName if c == b'/' => Attr::Between,
-            Attr::Name | Attr::AfterName if space => Attr::AfterName,
-            Attr::Name | Attr::AfterName => Attr::Name,
-            Attr::BeforeValue if space => Attr::BeforeValue,
-            Attr::BeforeValue if c == b'"' || c == b'\'' => {
-                j += 1 + b.get(j + 1..)?.iter().position(|&q| q == c)?;
-                Attr::Between
-            }
-            Attr::Unquoted if space => Attr::Between,
-            Attr::BeforeValue | Attr::Unquoted => Attr::Unquoted,
         };
+        state = next;
         j += 1;
     }
     None
+}
+
+/// Whether a tag may hold more than [`MAX_ATTRIBUTES`] attributes, or `s` more than one `<html>`
+/// tag, whose attributes the parser gathers on one element. Every `<` is taken as a possible tag,
+/// so nothing the parser's context changes can hide one; one pass follows them all at once.
+fn too_many_attributes(s: &str) -> bool {
+    let b = s.as_bytes();
+    // the states some possible tag is in, one bit each, and the most attributes of any such tag
+    let mut live = 0u32;
+    let mut counts = [0; STATES.len()];
+    let mut html_tags = 0;
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        let (was, old) = (live, counts);
+        live = 0;
+        let mut rest = was;
+        while rest != 0 {
+            let from = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let Some(to) = step(STATES[from], c) else {
+                continue;
+            };
+            let starts =
+                matches!(to, Attr::Name) && matches!(STATES[from], Attr::Between | Attr::AfterName);
+            let count = old[from] + usize::from(starts);
+            if count > MAX_ATTRIBUTES {
+                return true;
+            }
+            let to = to as usize;
+            counts[to] = if live & (1 << to) == 0 {
+                count
+            } else {
+                counts[to].max(count)
+            };
+            live |= 1 << to;
+        }
+        if c.is_ascii_alphabetic() && (b[..i].ends_with(b"<") || b[..i].ends_with(b"</")) {
+            live |= 1 << Attr::TagName as usize;
+            counts[Attr::TagName as usize] = 0;
+        }
+        if c == b'<'
+            && b.get(i + 1..i + 5)
+                .is_some_and(|n| n.eq_ignore_ascii_case(b"html"))
+            && b.get(i + 5)
+                .is_some_and(|&c| c.is_ascii_whitespace() || c == b'/' || c == b'>')
+        {
+            html_tags += 1;
+            if html_tags > 1 {
+                return true;
+            }
+        }
+        i += 1;
+        // with no possible tag open, nothing matters before the next `<`
+        if live == 0 && c != b'<' && !b[..i].ends_with(b"</") {
+            let text = &b[i..];
+            i += text.iter().position(|&c| c == b'<').unwrap_or(text.len());
+        }
+    }
+    false
 }
 
 /// The length of the comment or declaration opening `rest`, or `None` if it opens neither.
@@ -176,9 +262,13 @@ pub fn expand_self_closed(s: &str) -> Cow<'_, str> {
 }
 
 /// Whether `s` is unsafe to parse: nested deeper than [`MAX_DEPTH`], with more than
-/// [`MAX_FORMATTING`] formatting elements open, or with end tags that match no innermost element.
+/// [`MAX_FORMATTING`] formatting elements open, with end tags that match no innermost element,
+/// or with [`too_many_attributes`].
 pub fn too_deep(s: &str) -> bool {
     let expanded = expand_self_closed(s);
+    if too_many_attributes(&expanded) {
+        return true;
+    }
     let mut open: Vec<&str> = Vec::new();
     let mut unsafe_to_parse = false;
     for_each_tag(&expanded, |t| {
@@ -247,6 +337,39 @@ mod tests {
         assert!(!too_deep(&nest(MAX_FORMATTING)));
         assert!(too_deep(&nest(MAX_FORMATTING + 1)));
         assert!(!too_deep(&"<a><i></i></a>".repeat(100)));
+    }
+
+    #[test]
+    fn a_tag_with_very_many_attributes_is_unsafe() {
+        let attrs: String = (0..1000).map(|i| format!(" a{i}")).collect();
+        for s in [
+            format!("<p{attrs}>x</p>"),
+            format!("<p></p{attrs}>"),
+            // the parser ignores this `<title>` and reads what follows as tags
+            format!("<select><title><p{attrs}>"),
+            format!("<style><a b='</style><p{attrs}>"),
+        ] {
+            assert!(too_deep(&s), "{}", &s[..24]);
+        }
+    }
+
+    #[test]
+    fn attributes_are_counted_per_tag() {
+        let tag = |n: usize, attr: &str| format!("<p{}>x</p>", attr.repeat(n));
+        for attr in [" a", " a=1", r#" a="b c > d""#, " a = 'b'", "/a", r#"a="""#] {
+            let attr = format!(" {attr}");
+            assert!(!too_deep(&tag(MAX_ATTRIBUTES, &attr)), "{attr}");
+            assert!(too_deep(&tag(MAX_ATTRIBUTES + 1, &attr)), "{attr}");
+        }
+        assert!(!too_deep(&"<p a b c>x</p>".repeat(MAX_ATTRIBUTES)));
+        assert!(!too_deep(&format!("<p>{}</p>", "1 < 2 word ".repeat(1000))));
+        assert!(!too_deep(&format!(r#"<p t="{}">x</p>"#, "w ".repeat(1000))));
+    }
+
+    #[test]
+    fn repeated_html_tags_are_unsafe() {
+        assert!(!too_deep("<html a=1><p>x</p></html>"));
+        assert!(too_deep("<html a=1><HTML b=2>"));
     }
 
     #[test]
