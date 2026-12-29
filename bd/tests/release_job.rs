@@ -36,7 +36,7 @@ fn attests_only_what_it_publishes() {
         let at = position(&steps, needle);
         assert!(check < at, "{needle} runs before the check");
         assert!(
-            steps[at].contains("if: steps.check.outputs.publish == 'true'\n"),
+            steps[at].contains("\n        if: steps.check.outputs.publish == 'true'\n"),
             "{needle} is not conditional on the check"
         );
     }
@@ -63,7 +63,8 @@ fn check(exists: &[&str]) -> String {
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
-    let status = Command::new("bash")
+    // captured, or CI would read the script's ::notice:: lines as its own
+    let run = Command::new("bash")
         .args(["-c", &script])
         .env("PATH", path)
         .env("RELEASE_STATUS", code("release"))
@@ -71,9 +72,9 @@ fn check(exists: &[&str]) -> String {
         .env("VERSION", "1.2.3")
         .env("GH_REPO", "owner/repo")
         .env("GITHUB_OUTPUT", dir.join("output"))
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(run.status.success());
     let output = std::fs::read_to_string(dir.join("output")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     output
