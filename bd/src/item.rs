@@ -171,10 +171,11 @@ fn visible_text(e: ElementRef<'_>) -> String {
 /// multiply the text by the nesting depth. An entry whose groups carry no `.inf` keeps the first
 /// group's text.
 fn inflections(sel: &Sel, doc: &Html) -> String {
+    // only inside another listed form: an `.inf` outside every `.infg` holds no listed text
     let nested = |e: &ElementRef<'_>| {
         e.ancestors()
             .filter_map(ElementRef::wrap)
-            .any(|a| a.value().classes().any(|c| c == "inf"))
+            .any(|a| sel.inflections.matches(&a))
     };
     let forms: Vec<String> = doc
         .select(&sel.inflections)
@@ -343,6 +344,13 @@ mod tests {
         );
         let forms = prepare(&Sel::new().unwrap(), "x", "n", &d).rec.forms;
         assert_eq!(forms, "a ".repeat(500).trim_end());
+    }
+
+    #[test]
+    fn an_inf_outside_every_group_hides_no_forms() {
+        let sel = Sel::new().unwrap();
+        let d = r#"<span class="inf">x<span class="infg"><span class="inf">runs</span></span><span class="infg"><span class="inf">ran</span></span></span>"#;
+        assert_eq!(prepare(&sel, "run", "n", d).rec.forms, "runs, ran");
     }
 
     #[test]
