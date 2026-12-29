@@ -7,4 +7,5 @@ chmod +x ./bd
 # Clear the download quarantine before running bd.
 xattr -dr com.apple.quarantine . 2> /dev/null || true
 
-./bd prepare-workflow "$@" || echo "setup.sh: bd prepare-workflow failed; continuing" >&2
+# A failure is this script's exit status, so the lookup scripts leave .setup-done out and retry.
+./bd prepare-workflow "$@"

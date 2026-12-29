@@ -1,5 +1,6 @@
 //! The workflow's shell scripts, run under bash with stand-in programs.
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 /// Run `bash` with `args` in `dir`; retried while another test's fork still holds a freshly
 /// written program open.
@@ -77,6 +78,38 @@ fn the_ui_runs_bd_after_setup_or_marker_failure_with_an_optional_query() {
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
         assert!(!t.0.join(".setup-done").exists());
+    }
+}
+
+#[test]
+fn a_failed_backup_leaves_no_setup_marker_so_the_next_lookup_retries() {
+    for (script, lookup) in [("ui.sh", "ui"), ("lookup.sh", "lookup")] {
+        let t = Tmp::new();
+        std::fs::create_dir(t.0.join("path")).unwrap();
+        write_program(&t.0.join("path/xattr"), "exit 1");
+        std::fs::write(t.0.join("setup.sh"), include_str!("../../../../setup.sh")).unwrap();
+        std::fs::set_permissions(t.0.join("setup.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(t.0.join("lookup.sh"), include_str!("../../../../lookup.sh")).unwrap();
+        write_program(
+            &t.0.join("bd"),
+            r#"[ "$1" != prepare-workflow ] || { [ ! -e fail ]; exit; }
+echo "$1""#,
+        );
+        let run = || {
+            let out = match script {
+                "ui.sh" => run_ui(&t.0, &["word"]),
+                _ => run_bash(&t.0, &["lookup.sh", "word"]),
+            };
+            assert!(out.status.success(), "{script}: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), lookup);
+        };
+        std::fs::write(t.0.join("fail"), "").unwrap();
+        run();
+        assert!(!t.0.join(".setup-done").exists(), "{script}");
+        std::fs::remove_file(t.0.join("fail")).unwrap();
+        run();
+        assert!(t.0.join(".setup-done").exists(), "{script}");
     }
 }
 
