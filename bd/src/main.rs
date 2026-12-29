@@ -16,6 +16,9 @@ mod markup;
 mod migrate;
 mod pack;
 mod pkg;
+// Only macOS has a caller; elsewhere it is built for its tests.
+#[cfg(any(target_os = "macos", test))]
+mod procargs;
 mod query;
 mod reset;
 mod retry;
