@@ -155,22 +155,44 @@ fn prepare_workflow_saves_the_original_unless_told_not_to() {
 }
 
 /// The reset action runs `prepare-workflow --no-orig` and then the reset; a backup left by an
-/// older workflow must not make every reset refuse.
+/// older workflow must not make every reset refuse, nor take over the keyword of a dictionary
+/// imported while it was still there.
 #[test]
-fn the_reset_action_replaces_an_original_left_by_an_older_workflow() {
+fn the_reset_action_upgrades_an_original_left_by_an_older_workflow() {
     let s = Sandbox::new();
     let data = s.path("Workflow Data/mr.pennyworth.betterDicts");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("imported.json"), r#"{"items":[]}"#).unwrap();
+    let dir = data.to_str().unwrap();
     let saved = s.path("wf/info.plist.orig");
     std::fs::write(&saved, include_str!("../testdata/info-0.11.0.plist")).unwrap();
+    let bundle = s.dictionary("one", "apple");
+    let out = s.bd(&["import", bundle.to_str().unwrap(), dir]);
+    assert!(out.status.success(), "{out:?}");
     assert!(s.bd(&["prepare-workflow", "--no-orig"]).status.success());
-    let out = s.bd(&["factory-reset", data.to_str().unwrap()]);
+    let out = s.bd(&["factory-reset", dir]);
     assert!(out.status.success(), "{out:?}");
     assert!(!data.join("imported.json").exists());
-    let shipped = std::fs::read(PLIST).unwrap();
-    assert_eq!(std::fs::read(saved).unwrap(), shipped);
-    assert_eq!(std::fs::read(s.path("wf/info.plist")).unwrap(), shipped);
+    let shipped = uids(Path::new(PLIST));
+    assert_eq!(uids(&saved), shipped);
+    assert_eq!(uids(&s.path("wf/info.plist")), shipped);
+}
+
+/// The ids of a workflow plist's objects and of everything its connections name.
+fn uids(plist: &Path) -> std::collections::BTreeSet<String> {
+    let root = plist::Value::from_file(plist).unwrap();
+    let root = root.as_dictionary().unwrap();
+    let uid = |v: &plist::Value, key| v.as_dictionary().unwrap()[key].as_string().unwrap().into();
+    let mut all: std::collections::BTreeSet<String> = root["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| uid(o, "uid"))
+        .collect();
+    for (from, edges) in root["connections"].as_dictionary().unwrap() {
+        all.insert(from.clone());
+        let edges = edges.as_array().unwrap();
+        all.extend(edges.iter().map(|e| uid(e, "destinationuid")));
+    }
+    all
 }
 
 #[test]

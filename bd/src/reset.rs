@@ -1,4 +1,5 @@
 //! `bd factory-reset`: forget every import and restore the workflow's original `info.plist`.
+use crate::pkg::patched_plist;
 use crate::store::{
     copy_atomic, is_lock_file, try_own_data, write_atomic_with, DataDir, Durability, Job,
 };
@@ -67,7 +68,9 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save the workflow plist on first run (if `create`) or replace an obsolete reset backup.
+/// Save the workflow plist on first run (if `create`) or upgrade an obsolete reset backup. The
+/// live graph is only the release to upgrade from: copying it would save the keywords of
+/// dictionaries imported since, which a reset has to remove.
 pub fn save_original(wf_dir: &Path, create: bool) -> Result<()> {
     let _wf = graph::lock_workflow(wf_dir)?;
     let live = wf_dir.join("info.plist");
@@ -86,7 +89,15 @@ pub fn save_original(wf_dir: &Path, create: bool) -> Result<()> {
                 && has_required_graph(&current.root) == Some(true)
                 && !references_retired_runtime(&current.root)
             {
-                copy_atomic(&live, &original)?;
+                // one that cannot be upgraded into a usable graph is left for reset to refuse
+                let release = Value::Dictionary(current.root);
+                if let Ok(Some(upgraded)) = patched_plist(&original, &release) {
+                    if has_required_graph(&upgraded.root) == Some(true)
+                        && !references_retired_runtime(&upgraded.root)
+                    {
+                        upgraded.save()?;
+                    }
+                }
             }
         }
     }
@@ -437,20 +448,44 @@ mod tests {
     }
 
     #[test]
-    fn setup_replaces_a_stale_original_after_importing_the_new_workflow() {
-        let (root, wf, data) = workflow_with_data("stale-backup");
-        let live = wf.join("info.plist");
+    fn setup_upgrades_a_stale_original_after_importing_the_new_workflow() {
+        for old in [
+            include_str!("../testdata/info-0.11.0.plist"),
+            include_str!("../testdata/info-before-direct-bd.plist"),
+        ] {
+            let (root, wf, data) = workflow_with_data("stale-backup");
+            let live = wf.join("info.plist");
+            let backup = wf.join("info.plist.orig");
+            let old = old.replace("mr.pennyworth.betterDicts", "com.example.bd");
+            std::fs::write(&backup, old).unwrap();
+            std::fs::write(&live, original()).unwrap();
+            let mut imported = graph::Graph::load(&live).unwrap();
+            let (argument, _) = imported.add_dictionary_argument("a-book").unwrap();
+            imported.save().unwrap();
+            save_original(&wf, true).unwrap();
+            assert!(!graph::Graph::load(&backup).unwrap().has_object(&argument));
+            let upgraded = std::fs::read(&backup).unwrap();
+            checked_original(&backup, "com.example.bd", true).unwrap();
+            save_original(&wf, true).unwrap();
+            assert_eq!(std::fs::read(&backup).unwrap(), upgraded);
+            run(&data, &wf).unwrap();
+            assert_eq!(std::fs::read(&live).unwrap(), upgraded);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn setup_leaves_a_stale_original_that_cannot_be_upgraded() {
+        let (root, wf, _) = workflow_with_data("unpatchable");
         let backup = wf.join("info.plist.orig");
-        let old = include_str!("../testdata/info-0.11.0.plist")
-            .replace("mr.pennyworth.betterDicts", "com.example.bd");
-        std::fs::write(&backup, old).unwrap();
-        std::fs::write(&live, original()).unwrap();
-        save_original(&wf, true).unwrap();
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
-        run(&data, &wf).unwrap();
-        assert!(graph::Graph::load(&live)
-            .unwrap()
-            .has_object(graph::LOOKUP_UI));
+        std::fs::write(wf.join("info.plist"), original()).unwrap();
+        let no_objects = CHANGED;
+        let empty_objects = CHANGED.replace("</dict>", "<key>objects</key><array/></dict>");
+        for stale in [no_objects, &empty_objects] {
+            std::fs::write(&backup, stale).unwrap();
+            save_original(&wf, true).unwrap();
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), stale);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

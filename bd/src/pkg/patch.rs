@@ -132,7 +132,7 @@ fn add_reset_notification(root: &mut Dictionary, new_root: &Dictionary) {
 
 /// Update the installed graph and scripts while retaining local settings. The patched graph is
 /// returned for the caller to save, or `None` if nothing changes.
-pub(super) fn patched_plist(path: &Path, new: &Value) -> Result<Option<Graph>> {
+pub(crate) fn patched_plist(path: &Path, new: &Value) -> Result<Option<Graph>> {
     let mut wf = Graph::load(path)?;
     let original = wf.root.clone();
     let release = new
