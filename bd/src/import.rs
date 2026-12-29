@@ -1,6 +1,6 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{register_import, share_data, storage_id, DataDir};
+use crate::store::{imported_dicts, register_import, share_data, storage_id, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -38,7 +38,7 @@ fn import_with_paths(
 
     // found out before publishing, so a workflow that cannot take the keyword changes nothing
     if objects == Objects::Create {
-        with_workflow_objects(&wf_dir.join("info.plist"), &name, &id)?;
+        with_workflow_objects(data, &wf_dir.join("info.plist"), &name, &id)?;
     }
 
     ui::notify(data, &format!("Importing {name}"), "reading dictionary…");
@@ -93,7 +93,8 @@ fn import_with_paths(
     if objects == Objects::Create {
         // two imports at once must not both load, edit and save the same plist
         let _wf_lock = graph::lock_workflow(wf_dir)?;
-        if let Some(wf) = with_workflow_objects(&wf_dir.join("info.plist"), &name, &id)? {
+        let plist = wf_dir.join("info.plist");
+        if let Some(wf) = with_workflow_objects(data, &plist, &name, &id)? {
             wf.save()?;
             repaired = !added;
         }
@@ -120,17 +121,28 @@ fn import_with_paths(
 }
 
 /// Prepare the dictionary's graph changes if the workflow has no working search for it.
-fn with_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<Option<Graph>> {
+fn with_workflow_objects(
+    data: &DataDir,
+    plist: &Path,
+    name: &str,
+    id: &str,
+) -> Result<Option<Graph>> {
     let mut wf = Graph::load(plist)?;
     if wf.has_search_for(id) {
         return Ok(None);
     }
-    add_workflow_objects(&mut wf, name, id)?;
+    let namesakes: Vec<String> = imported_dicts(data)?
+        .into_iter()
+        .filter(|other| other.title == name && other.id != id)
+        .map(|other| other.id)
+        .collect();
+    add_workflow_objects(&mut wf, name, id, &namesakes)?;
     Ok(Some(wf))
 }
 
 /// Repair the existing argument, or add one and wire the dictionary's triggers to it.
-fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
+/// `namesakes` are the ids of other imported dictionaries called `name`.
+fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str, namesakes: &[String]) -> Result<()> {
     for (uid, what) in [
         (graph::LOOKUP_UI, "lookup interface"),
         (graph::LOOKUP_OPENER, "object that opens definitions"),
@@ -146,7 +158,14 @@ fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
     }
     // an argument deleted by hand leaves its triggers, with the user's keyword and hotkey on them
     let kinds = [graph::KEYWORD, graph::HOTKEY, graph::FALLBACK];
-    let orphans = kinds.map(|kind| wf.orphaned_triggers(kind, name));
+    let mut orphans = kinds.map(|kind| wf.orphaned_triggers(kind, name));
+    // triggers carry the name, not the id: where some may be a namesake's, take none
+    if !namesakes.is_empty()
+        && (orphans.iter().any(|found| found.len() > 1)
+            || namesakes.iter().any(|other| !wf.has_search_for(other)))
+    {
+        orphans = Default::default();
+    }
     let title = format!("search {name}");
     let (argument, mut y) = wf.add_dictionary_argument(id)?;
     if let Some(row) = orphans.iter().flatten().find_map(|uid| wf.ypos(uid)) {
@@ -176,7 +195,7 @@ fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
 #[cfg(test)]
 pub fn create_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<()> {
     let mut wf = Graph::load(plist)?;
-    add_workflow_objects(&mut wf, name, id)?;
+    add_workflow_objects(&mut wf, name, id, &[])?;
     wf.save()
 }
 

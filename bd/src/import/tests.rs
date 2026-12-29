@@ -302,6 +302,105 @@ fn repairing_a_deleted_argument_keeps_the_users_triggers() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_shared_name_does_not_hand_one_dictionarys_triggers_to_another() {
+    let root = template_in_tmp("same-name-triggers");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let a = book(&root, "A.dictionary", Some("x.a"), "Crash Book");
+    let b = book(&root, "B.dictionary", Some("x.b"), "Crash Book");
+    let plist = root.join("info.plist");
+    import(&data, &root, &a, Objects::Create).unwrap();
+    import(&data, &root, &b, Objects::Create).unwrap();
+    let arguments = ["x-a", "x-b"].map(|id| argument_of(&Graph::load(&plist).unwrap(), id));
+    let triggers = arguments
+        .each_ref()
+        .map(|argument| feeders(&plist, argument));
+    assert_eq!(triggers.each_ref().map(Vec::len), [3, 3]);
+
+    // only A's argument is gone: its own triggers are unambiguous and come back
+    delete(&plist, &arguments[0]);
+    import(&data, &root, &a, Objects::Create).unwrap();
+    let new_a = argument_of(&Graph::load(&plist).unwrap(), "x-a");
+    assert_eq!(feeders(&plist, &new_a), triggers[0]);
+    assert_eq!(feeders(&plist, &arguments[1]), triggers[1]);
+
+    // both are gone: nothing says whose triggers are whose, so neither takes them
+    delete(&plist, &new_a);
+    delete(&plist, &arguments[1]);
+    for (bundle, id) in [(&a, "x-a"), (&b, "x-b")] {
+        import(&data, &root, bundle, Objects::Create).unwrap();
+        let wf = Graph::load(&plist).unwrap();
+        let new = feeders(&plist, &argument_of(&wf, id));
+        assert_eq!(new.len(), 3);
+        assert!(new.iter().all(|uid| !triggers.concat().contains(uid)));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_first_import_leaves_the_triggers_a_namesake_lost() {
+    let root = template_in_tmp("namesake-first-import");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let a = book(&root, "A.dictionary", Some("x.a"), "Crash Book");
+    let b = book(&root, "B.dictionary", Some("x.b"), "Crash Book");
+    let plist = root.join("info.plist");
+    import(&data, &root, &b, Objects::Create).unwrap();
+    let argument = argument_of(&Graph::load(&plist).unwrap(), "x-b");
+    let lost = feeders(&plist, &argument);
+    delete(&plist, &argument);
+    import(&data, &root, &a, Objects::Create).unwrap();
+    let new = feeders(&plist, &argument_of(&Graph::load(&plist).unwrap(), "x-a"));
+    assert_eq!(new.len(), 3);
+    assert!(new.iter().all(|uid| !lost.contains(uid)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn argument_of(wf: &Graph, id: &str) -> String {
+    graph::objects(&wf.root)
+        .find(|o| {
+            let variables = o.get("config").and_then(plist::Value::as_dictionary);
+            let variables = variables.and_then(|c| c.get("variables")?.as_dictionary());
+            variables.and_then(|v| v.get("dict_id")?.as_string()) == Some(id)
+        })
+        .and_then(|o| o["uid"].as_string())
+        .unwrap()
+        .to_owned()
+}
+
+/// The objects connected to `uid`, sorted.
+fn feeders(plist: &Path, uid: &str) -> Vec<String> {
+    let wf = Graph::load(plist).unwrap();
+    let mut from: Vec<String> = wf.root["connections"]
+        .as_dictionary()
+        .unwrap()
+        .iter()
+        .filter(|(_, edges)| {
+            edges.as_array().unwrap().iter().any(|edge| {
+                edge.as_dictionary().unwrap()["destinationuid"].as_string() == Some(uid)
+            })
+        })
+        .map(|(src, _)| src.clone())
+        .collect();
+    from.sort();
+    from
+}
+
+/// Delete an object as Alfred does, with the connections to it.
+fn delete(plist: &Path, uid: &str) {
+    let mut wf = Graph::load(plist).unwrap();
+    let objects = wf.root.get_mut("objects").unwrap().as_array_mut().unwrap();
+    objects.retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(uid));
+    let connections = wf.root.get_mut("connections").unwrap();
+    let connections = connections.as_dictionary_mut().unwrap();
+    connections.remove(uid);
+    for (_, edges) in connections.iter_mut() {
+        edges.as_array_mut().unwrap().retain(|edge| {
+            edge.as_dictionary().unwrap()["destinationuid"].as_string() != Some(uid)
+        });
+    }
+    wf.save().unwrap();
+}
+
 /// Rewrite a test bundle's `Info.plist` without its identifier, or with another.
 fn set_info(bundle: &Path, id: Option<&str>, name: &str) {
     let mut info = plist::Dictionary::new();

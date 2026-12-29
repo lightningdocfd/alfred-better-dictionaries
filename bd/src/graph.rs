@@ -2,6 +2,7 @@
 use crate::store::{lock_exclusive, write_atomic_with, Durability};
 use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -143,6 +144,11 @@ impl Graph {
     }
 
     fn destinations<'a>(&'a self, uid: &str) -> impl Iterator<Item = &'a str> {
+        self.edges(uid)
+            .filter_map(|edge| edge.get("destinationuid")?.as_string())
+    }
+
+    fn edges<'a>(&'a self, uid: &str) -> impl Iterator<Item = &'a Dictionary> {
         self.root
             .get("connections")
             .and_then(Value::as_dictionary)
@@ -150,7 +156,17 @@ impl Graph {
             .into_iter()
             .flatten()
             .filter_map(Value::as_dictionary)
-            .filter_map(|edge| edge.get("destinationuid")?.as_string())
+    }
+
+    /// True if `uid` leads to an object without a modifier key held.
+    fn has_plain_route(&self, uid: &str) -> bool {
+        self.edges(uid).any(|edge| {
+            modifiers(edge) == 0
+                && edge
+                    .get("destinationuid")
+                    .and_then(Value::as_string)
+                    .is_some_and(|dst| self.has_object(dst))
+        })
     }
 
     /// Restore an existing dictionary argument's connection to the shared UI.
@@ -165,8 +181,8 @@ impl Graph {
         Ok(true)
     }
 
-    /// Generated objects of type `kind`, noted with the dictionary's `name`, that lead nowhere: the
-    /// triggers left behind when their argument was deleted.
+    /// Generated objects of type `kind`, noted with the dictionary's `name`, whose unmodified action
+    /// leads nowhere: the triggers left behind when their argument was deleted.
     pub fn orphaned_triggers(&self, kind: &str, name: &str) -> Vec<String> {
         objects(&self.root)
             .filter(|o| o.get("type").and_then(Value::as_string) == Some(kind))
@@ -175,16 +191,46 @@ impl Graph {
                 self.ui(uid).is_some_and(|ui| {
                     ui.contains_key("noexport")
                         && ui.get("note").and_then(Value::as_string) == Some(name)
-                }) && !self.destinations(uid).any(|dst| self.has_object(dst))
+                }) && !self.has_plain_route(uid)
             })
             .map(str::to_owned)
             .collect()
     }
 
-    /// Make `dst` the only destination of `src`, replacing edges to deleted objects.
+    /// Point `src`'s connections to deleted objects at `dst`, keeping their settings, and add an
+    /// unmodified one if it still has none.
     pub fn reconnect(&mut self, src: &str, dst: &str) -> Result<()> {
-        self.dict("connections")?.remove(src);
-        self.connect(src, dst, 0, None)
+        let live: HashSet<String> = objects(&self.root)
+            .filter_map(|o| Some(o.get("uid")?.as_string()?.to_owned()))
+            .collect();
+        let edges = self.dict("connections")?.get_mut(src);
+        if let Some(edges) = edges.and_then(Value::as_array_mut) {
+            // two dead connections with the same key would run the dictionary twice
+            let mut retargeted = Vec::new();
+            edges.retain_mut(|edge| {
+                let Some(edge) = edge.as_dictionary_mut() else {
+                    return true;
+                };
+                let dead = edge
+                    .get("destinationuid")
+                    .and_then(Value::as_string)
+                    .is_none_or(|old| !live.contains(old));
+                if !dead {
+                    return true;
+                }
+                let key = (modifiers(edge), edge.get("sourceoutputuid").cloned());
+                if retargeted.contains(&key) {
+                    return false;
+                }
+                retargeted.push(key);
+                edge.insert("destinationuid".into(), s(dst));
+                true
+            });
+        }
+        if !self.has_plain_route(src) {
+            self.connect(src, dst, 0, None)?;
+        }
+        Ok(())
     }
 
     /// The canvas row of an object; Alfred saves positions as reals, `bd` as integers.
@@ -373,6 +419,12 @@ pub fn keyword_config(title: &str) -> Dictionary {
     ])
 }
 
+fn modifiers(edge: &Dictionary) -> i64 {
+    edge.get("modifiers")
+        .and_then(Value::as_signed_integer)
+        .unwrap_or(0)
+}
+
 fn dictionary_id(object: &Dictionary) -> Option<&str> {
     if object.get("type")?.as_string()? != ARGUMENT {
         return None;
@@ -466,5 +518,57 @@ mod tests {
         assert_eq!(x["xpos"].as_signed_integer(), Some(7));
         assert!(g.has_object(&b));
         assert!(!g.has_object("hk"));
+    }
+
+    #[test]
+    fn a_modifier_connection_neither_hides_an_orphan_nor_is_lost_in_its_repair() {
+        let mut g = empty();
+        g.root.insert("objects".into(), Value::Array(vec![]));
+        for key in ["uidata", "connections"] {
+            g.root
+                .insert(key.into(), Value::Dictionary(Dictionary::new()));
+        }
+        let keyword = g.new_keyword("search Book", "Book").unwrap();
+        let other = g.new_junction().unwrap();
+        let argument = g.new_junction().unwrap();
+        g.connect(&keyword, "deleted", 0, Some("out")).unwrap();
+        g.connect(&keyword, "also-deleted", 0, Some("out")).unwrap();
+        g.connect(&keyword, &other, 1_048_576, None).unwrap();
+        assert_eq!(
+            g.orphaned_triggers(KEYWORD, "Book"),
+            std::slice::from_ref(&keyword)
+        );
+        let mut expected = g.root["connections"].as_dictionary().unwrap()[&keyword].clone();
+        g.reconnect(&keyword, &argument).unwrap();
+        // only the dead destination changes, and its twin goes
+        expected.as_array_mut().unwrap().remove(1);
+        expected.as_array_mut().unwrap()[0]
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("destinationuid".into(), s(&argument));
+        let edges = &g.root["connections"].as_dictionary().unwrap()[&keyword];
+        assert_eq!(edges, &expected);
+        assert!(g.orphaned_triggers(KEYWORD, "Book").is_empty());
+    }
+
+    #[test]
+    fn a_trigger_left_with_only_a_modifier_connection_gets_a_plain_one() {
+        let mut g = empty();
+        g.root.insert("objects".into(), Value::Array(vec![]));
+        for key in ["uidata", "connections"] {
+            g.root
+                .insert(key.into(), Value::Dictionary(Dictionary::new()));
+        }
+        let keyword = g.new_keyword("search Book", "Book").unwrap();
+        let other = g.new_junction().unwrap();
+        let argument = g.new_junction().unwrap();
+        g.connect(&keyword, &other, 1_048_576, None).unwrap();
+        assert_eq!(
+            g.orphaned_triggers(KEYWORD, "Book"),
+            std::slice::from_ref(&keyword)
+        );
+        g.reconnect(&keyword, &argument).unwrap();
+        let destinations: Vec<_> = g.destinations(&keyword).collect();
+        assert_eq!(destinations, [other.as_str(), argument.as_str()]);
     }
 }
