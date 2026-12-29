@@ -4,8 +4,8 @@ name: Apple silicon
 # are often never assigned: GitHub then cancels the job, which fails its whole run even with
 # continue-on-error. Releases do not wait for this.
 on:
-  # The branch filter and the job's `if` let only pushes to main through, so no fork's package
-  # is run.
+  # The branch filter and the `if` of `gate` let only pushes to main through, so no fork's
+  # package is run.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI]
     types: [completed]
@@ -14,12 +14,51 @@ on:
 permissions: {}
 
 jobs:
-  arm64:
-    name: Run on Apple silicon (best effort)
+  # Goes by the CI run's build job, not the run's conclusion: a failed release fails the run,
+  # and the package is still there to test.
+  gate:
+    name: Check the CI build
     if: >-
-      github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      built: ${{ steps.build.outputs.built }}
+    steps:
+      - name: Did the build job succeed?
+        id: build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          # the name of the `build` job in build.yml
+          JOB: Build workflow (Apple silicon)
+        run: |
+          set -euo pipefail
+          # every attempt's jobs, one "attempt conclusion" line each; the latest attempt counts
+          jobs=$(gh api --paginate "$RUN/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | select(.name == env.JOB) | "\(.run_attempt) \(.conclusion)"')
+          result=$(sort -n <<<"$jobs" | tail -n 1 | cut -d' ' -f2)
+          # a run cancelled before it started has no jobs, but a successful one must have this one
+          if [ -z "$result" ] && [ "$CONCLUSION" = success ]; then
+            echo "::error::CI has no job named '$JOB'"
+            exit 1
+          fi
+          if [ "$result" = success ]; then
+            built=true
+          else
+            built=false
+            echo "::notice::CI's build job did not succeed; nothing to test on Apple silicon."
+          fi
+          echo "built=$built" >> "$GITHUB_OUTPUT"
+
+  arm64:
+    name: Run on Apple silicon (best effort)
+    needs: gate
+    if: needs.gate.outputs.built == 'true'
     runs-on: macos-latest
     timeout-minutes: 15
     permissions:

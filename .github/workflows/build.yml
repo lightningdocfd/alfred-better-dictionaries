@@ -137,8 +137,11 @@ jobs:
             *.alfredworkflow
             *.alfredworkflow.sha256
           if-no-files-found: error
-      # for arm64.yml; separate, because release publishes everything in `workflow`
+      # for arm64.yml; separate, because release publishes everything in `workflow`. A failed
+      # upload must not fail this job, which release needs: arm64.yml fails on its download.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        timeout-minutes: 5
         with:
           name: smoke-test
           path: |
