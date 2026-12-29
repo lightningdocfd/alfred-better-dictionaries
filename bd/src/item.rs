@@ -171,11 +171,16 @@ fn visible_text(e: ElementRef<'_>) -> String {
 /// multiply the text by the nesting depth. An entry whose groups carry no `.inf` keeps the first
 /// group's text.
 fn inflections(sel: &Sel, doc: &Html) -> String {
-    // only inside another listed form: an `.inf` outside every `.infg` holds no listed text
+    // Inside another listed form: an `.inf` outside every `.infg` holds no listed text. One walk
+    // up, since matching the selector at each ancestor is quadratic in the depth.
     let nested = |e: &ElementRef<'_>| {
-        e.ancestors()
-            .filter_map(ElementRef::wrap)
-            .any(|a| sel.inflections.matches(&a))
+        let mut in_inf = false;
+        e.ancestors().filter_map(ElementRef::wrap).any(|a| {
+            let has = |class: &str| a.value().classes().any(|c| c == class);
+            let listed = in_inf && has("infg");
+            in_inf |= has("inf");
+            listed
+        })
     };
     let forms: Vec<String> = doc
         .select(&sel.inflections)
@@ -351,6 +356,21 @@ mod tests {
         let sel = Sel::new().unwrap();
         let d = r#"<span class="inf">x<span class="infg"><span class="inf">runs</span></span><span class="infg"><span class="inf">ran</span></span></span>"#;
         assert_eq!(prepare(&sel, "run", "n", d).rec.forms, "runs, ran");
+    }
+
+    #[test]
+    fn forms_deep_outside_every_group_are_read_in_linear_time() {
+        let d = format!(
+            r#"{}<span class="infg">{}</span>{}"#,
+            r#"<span class="inf">"#.repeat(250),
+            r#"<b class="inf">a</b>"#.repeat(5_000),
+            "</span>".repeat(250)
+        );
+        let sel = Sel::new().unwrap();
+        let start = std::time::Instant::now();
+        let p = prepare(&sel, "x", "n", &d);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(p.rec.forms.starts_with("a, a"));
     }
 
     #[test]
