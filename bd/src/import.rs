@@ -1,6 +1,6 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{register_import, share_data, storage_id, DataDir};
+use crate::store::{import_id, register_import, share_data, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -32,7 +32,7 @@ fn import_with_paths(
     if dict::is_impostor(&info, dict_path) {
         bail!("{name} claims to be one of Apple's built-in dictionaries but macOS did not install it; nothing was imported");
     }
-    let id = storage_id(data, &info, dict_path)?;
+    let id = import_id(data, &info, dict_path)?;
     let source = dict::source_of(&info, dict_path)?;
     let body = dict::body_path(dict_path).context("no Body.data in dictionary")?;
 
@@ -58,7 +58,8 @@ fn import_with_paths(
     }
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
     // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder keeps
-    // its entry while the name is unchanged and the recorded bundle is no longer installed.
+    // its entry while the name is unchanged and the recorded bundle is no longer installed (with
+    // no identifier `import_id` picks that entry).
     let may_claim = |recorded: Option<&str>, title_matches: bool| {
         let renamed = recorded.filter(|r| title_matches && dict::is_renamed_source(&info, r));
         if renamed.is_none()
@@ -161,6 +162,7 @@ pub fn create_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::storage_id;
 
     fn template_in_tmp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("bd-{tag}-{}", uuid::Uuid::new_v4()));
@@ -485,6 +487,71 @@ mod tests {
         std::fs::rename(&a, &moved).unwrap();
         import(&data, &root, &moved, Objects::Skip).unwrap();
         assert_eq!(titles(&data).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_folder_without_an_identifier_keeps_its_one_entry() {
+        let root = template_in_tmp("no-id-renamed");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let first = book(&root, "First.dictionary", None, "My Book");
+        import(&data, &root, &first, Objects::Create).unwrap();
+        let entry = titles(&data);
+        let plist = std::fs::read(root.join("info.plist")).unwrap();
+        let second = root.join("First v2.dictionary");
+        std::fs::rename(&first, &second).unwrap();
+        // the second time round, the entry is found by the path it now records
+        for _ in 0..2 {
+            import(&data, &root, &second, Objects::Create).unwrap();
+            assert_eq!(titles(&data), entry);
+            assert_eq!(std::fs::read(root.join("info.plist")).unwrap(), plist);
+        }
+        let info = dict::read_info(&second).unwrap();
+        assert_eq!(storage_id(&data, &info, &second).unwrap(), entry[0].0);
+
+        // renaming back and forth finds the entry again
+        for (from, to) in [(&second, &first), (&first, &second)] {
+            std::fs::rename(from, to).unwrap();
+            import(&data, &root, to, Objects::Skip).unwrap();
+            assert_eq!(titles(&data), entry);
+        }
+
+        // another book under the old folder name is not the renamed one
+        let new = book(&root, "First.dictionary", None, "Other");
+        let info = dict::read_info(&new).unwrap();
+        let id = storage_id(&data, &info, &new).unwrap();
+        assert_ne!(id, entry[0].0, "so .dict-import still offers it");
+        import(&data, &root, &new, Objects::Skip).unwrap();
+        assert_eq!(titles(&data).len(), 2);
+        assert_eq!(storage_id(&data, &info, &new).unwrap(), id);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_folder_is_not_guessed_between_two_entries_or_without_a_name() {
+        let root = template_in_tmp("no-id-ambiguous");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let skip = Objects::Skip;
+        let a = book(&root, "A.dictionary", None, "Same");
+        let b = book(&root, "B.dictionary", None, "Same");
+        import(&data, &root, &a, skip).unwrap();
+        import(&data, &root, &b, skip).unwrap();
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
+        let c = book(&root, "C.dictionary", None, "Same");
+        import(&data, &root, &c, skip).unwrap();
+        assert_eq!(titles(&data).len(), 3);
+
+        // "Dictionary" stands for any bundle that names itself nothing
+        let d = book(&root, "D.dictionary", None, "x");
+        let e = root.join("E.dictionary");
+        let unnamed = plist::Value::Dictionary(Default::default());
+        unnamed.to_file_xml(d.join("Contents/Info.plist")).unwrap();
+        import(&data, &root, &d, skip).unwrap();
+        std::fs::rename(&d, &e).unwrap();
+        import(&data, &root, &e, skip).unwrap();
+        assert_eq!(titles(&data).len(), 5);
         std::fs::remove_dir_all(root).unwrap();
     }
 
