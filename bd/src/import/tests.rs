@@ -12,6 +12,24 @@ fn template_in_tmp(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn a_re_import_before_the_migration_keeps_an_older_backup() {
+    let root = template_in_tmp("older-backup");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let book = root.join("book.dictionary");
+    appledict::test_bundle(&book, "book", "A Book", "word");
+    import(&data, &root, &book, Objects::Skip).unwrap();
+    let mut index = std::fs::read(data.index("book")).unwrap();
+    index[..8].copy_from_slice(b"BDIDX002");
+    std::fs::write(data.index("book"), index).unwrap();
+    std::fs::create_dir_all(data.file("db")).unwrap();
+    // replaces the only index that shows an older bd kept the database
+    import(&data, &root, &book, Objects::Skip).unwrap();
+    crate::migrate::run(&data, &root, crate::migrate::Backup::Discard).unwrap();
+    assert!(data.file("db").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn distinct_bundle_ids_cannot_overwrite_one_import() {
     for (original, collision) in [
         ("cache", "dict-cache"),
@@ -281,7 +299,7 @@ fn repairing_a_deleted_argument_keeps_the_users_triggers() {
     wf.save().unwrap();
 
     let line = import(&data, &root, &a, Objects::Create).unwrap();
-    assert!(line.contains("repaired its search"), "{line}");
+    assert!(line.contains("(workflow updated)"), "{line}");
     let wf = Graph::load(&plist).unwrap();
     assert!(wf.has_search_for("x-a"));
     assert_eq!(kinds.map(|kind| of_type(&wf, kind)), before);
@@ -516,6 +534,54 @@ fn a_renamed_bundle_folder_reimports_under_the_same_title_only() {
 }
 
 #[test]
+fn a_new_edition_takes_over_once_the_recorded_bundle_is_gone() {
+    let root = template_in_tmp("new-edition");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let v1 = book(&root, "1e.dictionary", Some("x.a"), "Book (1st)");
+    import(&data, &root, &v1, Objects::Skip).unwrap();
+    let v2 = book(&root, "2e.dictionary", Some("x.a"), "Book (2nd)");
+    // refused while the old one is installed, in the standard folders or beside the new one
+    let elsewhere = root.join("new/2e.dictionary");
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    book(&root, "new/2e.dictionary", Some("x.a"), "Book (2nd)");
+    let installed = || vec![v1.clone(), elsewhere.clone()];
+    import_with_paths(&data, &root, &elsewhere, Objects::Skip, installed).unwrap_err();
+    import(&data, &root, &v2, Objects::Skip).unwrap_err();
+    std::fs::remove_dir_all(&v1).unwrap();
+    import(&data, &root, &v2, Objects::Skip).unwrap();
+    assert_eq!(titles(&data), [("x-a".into(), "Book (2nd)".into())]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_old_folder_name_that_opens_the_new_bundle_is_not_a_second_one() {
+    let root = template_in_tmp("case-rename");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let old = book(&root, "book.dictionary", Some("x.a"), "Book");
+    import(&data, &root, &old, Objects::Skip).unwrap();
+    let new = root.join("Book.dictionary");
+    std::fs::rename(&old, &new).unwrap();
+    // a volume that ignores case still opens the old name; elsewhere a link stands in for that
+    if !old.exists() {
+        std::os::unix::fs::symlink(&new, &old).unwrap();
+    }
+    import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_leftover_of_the_old_bundle_without_a_body_does_not_block_the_new_one() {
+    let root = template_in_tmp("leftover");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let old = book(&root, "1e.dictionary", Some("x.a"), "Book");
+    import(&data, &root, &old, Objects::Skip).unwrap();
+    std::fs::remove_file(dict::body_path(&old).unwrap()).unwrap();
+    let new = book(&root, "2e.dictionary", Some("x.a"), "Book");
+    import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_existing_shared_dict_entry_keeps_its_id() {
     let root = template_in_tmp("legacy-dict");
     let data = DataDir::create(root.join("data")).unwrap();
@@ -554,6 +620,37 @@ fn a_workflow_that_cannot_take_the_keyword_publishes_nothing() {
         assert!(titles(&data).is_empty());
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_workflow_that_cannot_be_written_keeps_the_import_and_says_so() {
+    for blocked in [
+        ".info.plist.lock".to_string(),
+        format!("info.plist.{}.tmp", std::process::id()),
+    ] {
+        let root = template_in_tmp("unwritable-workflow");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "A");
+        let plist = root.join("info.plist");
+        let before = std::fs::read(&plist).unwrap();
+        // a folder where a file belongs stops even root, unlike a read-only mode
+        std::fs::create_dir(root.join(&blocked)).unwrap();
+        let line = import(&data, &root, &a, Objects::Create).unwrap();
+        assert!(line.contains("workflow could not be updated"), "{line}");
+        assert!(line.contains(".dict-import again"), "{line}");
+        assert_eq!(titles(&data).len(), 1);
+        assert_eq!(std::fs::read(&plist).unwrap(), before);
+        std::fs::remove_dir(root.join(&blocked)).unwrap();
+        let line = import(&data, &root, &a, Objects::Create).unwrap();
+        assert!(line.contains("(workflow updated)"), "{line}");
+        assert!(Graph::load(&plist).unwrap().has_search_for("x-a"));
+        // nothing left to add, so the workflow folder is not needed
+        let _ = std::fs::remove_file(root.join(&blocked));
+        std::fs::create_dir_all(root.join(&blocked).join("x")).unwrap();
+        let line = import(&data, &root, &a, Objects::Create).unwrap();
+        assert!(line.contains("(already in the workflow)"), "{line}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

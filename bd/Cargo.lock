@@ -30,6 +30,7 @@ dependencies = [
  "libc",
  "memmap2",
  "plist",
+ "quick-xml",
  "rayon",
  "scraper",
  "serde",

@@ -1,8 +1,9 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{imported_dicts, register_import, share_data, storage_id, DataDir};
+use crate::store::{has_namesake, import_id, imported_dicts, register_import, share_data, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
+use std::cell::LazyCell;
 use std::path::Path;
 
 /// Whether an import also gives the dictionary its own keyword and hotkey in the workflow.
@@ -19,7 +20,7 @@ pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects)
     import_with_paths(data, wf_dir, dict_path, objects, dict::all_paths)
 }
 
-fn import_with_paths(
+pub(crate) fn import_with_paths(
     data: &DataDir,
     wf_dir: &Path,
     dict_path: &Path,
@@ -32,7 +33,9 @@ fn import_with_paths(
     if dict::is_impostor(&info, dict_path) {
         bail!("{name} claims to be one of Apple's built-in dictionaries but macOS did not install it; nothing was imported");
     }
-    let id = storage_id(data, &info, dict_path)?;
+    let installed = LazyCell::new(installed);
+    let namesake = || has_namesake(&info, dict_path, &installed);
+    let id = import_id(data, &info, dict_path, namesake)?;
     let source = dict::source_of(&info, dict_path)?;
     let body = dict::body_path(dict_path).context("no Body.data in dictionary")?;
 
@@ -57,25 +60,47 @@ fn import_with_paths(
         bail!("{name} has no definitions; nothing was imported");
     }
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
-    // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder keeps
-    // its entry while the name is unchanged and the recorded bundle is no longer installed.
+    // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder, such
+    // as a new edition's, takes the entry, under any name, once the recorded bundle is gone. With
+    // no identifier only the name tells which bundle it was, so the name must be unchanged and no
+    // installed one may share it.
     let may_claim = |recorded: Option<&str>, title_matches: bool| {
-        let renamed = recorded.filter(|r| title_matches && dict::is_renamed_source(&info, r));
+        let renamed = recorded.filter(|r| dict::is_renamed_source(&info, dict_path, r));
         if renamed.is_none()
             && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
         {
             return false;
         }
-        let others: Vec<(String, String)> = installed()
-            .into_iter()
+        // moved or renamed without an identifier: only the name tells which bundle it was
+        if let Some(recorded) = recorded.filter(|_| dict::is_unidentified(&info)) {
+            if !title_matches || namesake() {
+                return false;
+            }
+            // one moved under the same folder name competes by id too, as below
+            if !dict::is_earlier_source(&info, dict_path, recorded) {
+                return true;
+            }
+        }
+        // A numbered id is no bundle's own, so rivals are those with this one's folder-derived
+        // id. The shared `dict` entry belongs to no folder, so only that very id competes for it.
+        let own = if id == dict::UNIDENTIFIED_ID {
+            id.clone()
+        } else {
+            dict::id_of(&info, dict_path)
+        };
+        // a bundle imported from outside the dictionary folders is looked for beside this one
+        let beside = renamed.and_then(|r| dict::old_bundle_beside(dict_path, r));
+        let others: Vec<(String, String)> = installed
+            .iter()
+            .chain(beside.iter())
             .filter_map(|path| {
-                let info = dict::read_info(&path).ok()?;
-                let other = dict::source_of(&info, &path).ok()?;
-                (dict::id_of(&info, &path) == id && other != source)
+                let info = dict::read_info(path).ok()?;
+                let other = dict::source_of(&info, path).ok()?;
+                (dict::id_of(&info, path) == own && other != source)
                     .then(|| (other, dict::name_of(&info)))
             })
             .collect();
-        if let Some(recorded) = renamed {
+        if let Some(recorded) = renamed.filter(|_| !dict::is_unidentified(&info)) {
             return others.iter().all(|(other, _)| other != recorded);
         }
         match others.split_first() {
@@ -85,39 +110,62 @@ fn import_with_paths(
             }
         }
     };
+    // publishing replaces the index that may be the only sign of an older --keep-backup
+    crate::migrate::remember_earlier_keep(data)?;
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
         register_import(data, &name, &id, &source, may_claim, publish)
     })?;
 
-    let mut repaired = false;
-    if objects == Objects::Create {
-        // two imports at once must not both load, edit and save the same plist
-        let _wf_lock = graph::lock_workflow(wf_dir)?;
-        let plist = wf_dir.join("info.plist");
-        if let Some(wf) = with_workflow_objects(data, &plist, &name, &id)? {
-            wf.save()?;
-            repaired = !added;
+    // the dictionary is published by now, so a failure here must not be reported as a failed import
+    let wired = match objects {
+        Objects::Create => save_workflow_objects(data, wf_dir, &name, &id),
+        Objects::Skip => Ok(false),
+    };
+    let title = if added {
+        format!("Imported {name}")
+    } else {
+        format!("Re-imported {name}")
+    };
+    let mut detail = format!("{n} entries");
+    if skipped > 0 {
+        detail += &format!(", {skipped} entries without a readable title skipped");
+    }
+    match wired {
+        Ok(true) if !added => detail += " (workflow updated)",
+        Ok(false) if !added => detail += " (already in the workflow)",
+        Ok(_) => {}
+        Err(e) => {
+            ui::log_line(data, &format!("ERROR (workflow, {name}): {e:?}"));
+            // `.dict-import` does not offer a built-in dictionary again just for its keyword
+            let retry = if dict::is_builtin(&id) {
+                ""
+            } else {
+                "; run .dict-import again"
+            };
+            let why = format!("{e:#}").replace('\n', " ");
+            detail += &format!(", but the workflow could not be updated: {why}{retry}");
         }
     }
-    let (title, detail) = if added {
-        (format!("Imported {name}"), format!("{n} entries"))
-    } else {
-        let state = if repaired {
-            "repaired its search"
-        } else {
-            "already in the workflow"
-        };
-        (
-            format!("Re-imported {name}"),
-            format!("{n} entries ({state})"),
-        )
-    };
-    let detail = match skipped {
-        0 => detail,
-        n => format!("{detail}, {n} entries without a readable title skipped"),
-    };
     ui::notify(data, &title, &detail);
     Ok(format!("{title}: {detail}"))
+}
+
+/// Add or repair the dictionary's workflow objects; false if there was nothing to change, in
+/// which case the workflow folder is not written to.
+fn save_workflow_objects(data: &DataDir, wf_dir: &Path, name: &str, id: &str) -> Result<bool> {
+    let plist = wf_dir.join("info.plist");
+    // unlocked: the plist is replaced whole, and locking writes to the folder. A factory reset
+    // can remove the objects after this returns, with or without a lock around the read.
+    if with_workflow_objects(data, &plist, name, id)?.is_none() {
+        return Ok(false);
+    }
+    // two imports at once must not both load, edit and save the same plist
+    let _wf_lock = graph::lock_workflow(wf_dir)?;
+    let Some(wf) = with_workflow_objects(data, &plist, name, id)? else {
+        return Ok(false);
+    };
+    wf.save()?;
+    Ok(true)
 }
 
 /// Prepare the dictionary's graph changes if the workflow has no working search for it.

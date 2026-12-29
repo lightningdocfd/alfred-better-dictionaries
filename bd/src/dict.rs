@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Apple's own English dictionaries and thesauri (US and UK), imported automatically.
@@ -136,6 +137,17 @@ pub fn source_of(info: &plist::Dictionary, path: &Path) -> Result<String> {
     ))
 }
 
+/// True if nothing is at `path`; an error, such as a denied permission, does not show that.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// True if both paths lead to one file or folder, however each is spelled.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    id(a).is_some_and(|found| id(b) == Some(found))
+}
+
 /// True if the recorded source of an earlier import may stand for this bundle although it differs:
 /// the identifier alone (as earlier versions recorded it), or the path a moved bundle has left.
 pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
@@ -143,19 +155,40 @@ pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) 
         Some(id) => recorded == format!("bundle:{id}"),
         None => recorded.strip_prefix("path:").is_some_and(|old| {
             let old = Path::new(old);
-            !old.exists() && bundle_name(old).ok() == bundle_name(path).ok()
+            is_gone(old) && bundle_name(old).ok() == bundle_name(path).ok()
         }),
     }
 }
 
-/// True if `recorded` is this identifier under some folder name, as before a bundle was renamed.
-pub fn is_renamed_source(info: &plist::Dictionary, recorded: &str) -> bool {
-    identifier(info).is_some_and(|id| {
-        recorded
+/// True if `recorded` may be where this bundle was before its folder was renamed: its identifier
+/// under some folder name, or without an identifier a path that has gone, or one that still opens
+/// the bundle at `path` (as after a change of case on a volume that ignores it).
+pub fn is_renamed_source(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
+    match identifier(info) {
+        Some(id) => recorded
             .strip_prefix("bundle:")
             .and_then(|r| r.strip_prefix(id))
-            .is_some_and(|folder| folder.starts_with('/'))
-    })
+            .is_some_and(|folder| folder.starts_with('/')),
+        None => recorded
+            .strip_prefix("path:")
+            .map(Path::new)
+            .is_some_and(|old| is_gone(old) || same_file(old, path)),
+    }
+}
+
+/// True if `recorded` is a path whose folder name gives another id than that of `path`.
+pub fn is_other_folder(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
+    recorded
+        .strip_prefix("path:")
+        .is_some_and(|old| id_of(info, Path::new(old)) != id_of(info, path))
+}
+
+/// The bundle under `recorded`'s folder name beside the one at `path`, if it has a body and is
+/// another folder: an old name that opens this same one (a volume ignoring case) is not.
+pub fn old_bundle_beside(path: &Path, recorded: &str) -> Option<PathBuf> {
+    let (_, folder) = recorded.rsplit_once('/')?;
+    let old = path.with_file_name(folder);
+    (body_path(&old).is_some() && !same_file(&old, path)).then_some(old)
 }
 
 /// True if the bundle has no identifier.
@@ -177,24 +210,45 @@ const INFO_MAX_BYTES: u64 = 1 << 20;
 /// Deepest nesting and most values accepted in an `Info.plist`.
 const INFO_MAX_DEPTH: usize = 64;
 const INFO_MAX_VALUES: usize = 100_000;
+/// Most bytes of strings and data, counting a shared object at every reference: a binary plist
+/// repeats one by reference, so the file's size does not bound what it expands to.
+const INFO_MAX_DECODED: usize = 4 << 20;
 
-/// Walks a plist without building it, failing once it is nested too deeply or holds too many values.
+/// What is left of an `Info.plist`'s allowances.
+struct Budget {
+    values: usize,
+    bytes: usize,
+}
+
+/// Walks a plist without building it, failing once it is nested too deeply or expands too far.
 struct Bounded<'a> {
     depth: usize,
-    values: &'a mut usize,
+    left: &'a mut Budget,
 }
 
 impl Bounded<'_> {
     fn child<E: serde::de::Error>(&mut self) -> Result<Bounded<'_>, E> {
-        *self.values += 1;
-        if self.depth >= INFO_MAX_DEPTH || *self.values > INFO_MAX_VALUES {
-            return Err(E::custom("too deeply nested or too large"));
+        let Some(values) = self.left.values.checked_sub(1) else {
+            return Err(too_large());
+        };
+        if self.depth >= INFO_MAX_DEPTH {
+            return Err(too_large());
         }
+        self.left.values = values;
         Ok(Bounded {
             depth: self.depth + 1,
-            values: self.values,
+            left: self.left,
         })
     }
+
+    fn spend<E: serde::de::Error>(self, len: usize) -> Result<(), E> {
+        self.left.bytes = self.left.bytes.checked_sub(len).ok_or_else(too_large)?;
+        Ok(())
+    }
+}
+
+fn too_large<E: serde::de::Error>() -> E {
+    E::custom("too deeply nested or too large")
 }
 
 impl<'de> DeserializeSeed<'de> for Bounded<'_> {
@@ -221,11 +275,11 @@ impl<'de> Visitor<'de> for Bounded<'_> {
     fn visit_f64<E>(self, _: f64) -> Result<(), E> {
         Ok(())
     }
-    fn visit_str<E>(self, _: &str) -> Result<(), E> {
-        Ok(())
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<(), E> {
+        self.spend(s.len())
     }
-    fn visit_bytes<E>(self, _: &[u8]) -> Result<(), E> {
-        Ok(())
+    fn visit_bytes<E: serde::de::Error>(self, b: &[u8]) -> Result<(), E> {
+        self.spend(b.len())
     }
     fn visit_newtype_struct<D: Deserializer<'de>>(mut self, d: D) -> Result<(), D::Error> {
         self.child()?.deserialize(d)
@@ -247,17 +301,20 @@ struct Checked;
 
 impl<'de> serde::Deserialize<'de> for Checked {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let mut values = 0;
+        let mut left = Budget {
+            values: INFO_MAX_VALUES,
+            bytes: INFO_MAX_DECODED,
+        };
         let root = Bounded {
             depth: 0,
-            values: &mut values,
+            left: &mut left,
         };
         root.deserialize(d).map(|()| Checked)
     }
 }
 
-/// The `Info.plist` of the `.dictionary` bundle at `dict_path`: a regular file of modest size
-/// and nesting, so a hostile bundle is an error rather than a hang or a crash.
+/// The `Info.plist` of the `.dictionary` bundle at `dict_path`: a regular file of modest size,
+/// nesting and expanded size, so a hostile bundle is an error rather than a hang or a crash.
 pub fn read_info(dict_path: &Path) -> Result<plist::Dictionary> {
     let path = dict_path.join("Contents/Info.plist");
     // checked before opening, since opening a named pipe blocks
@@ -271,6 +328,7 @@ pub fn read_info(dict_path: &Path) -> Result<plist::Dictionary> {
     if bytes.len() as u64 > INFO_MAX_BYTES {
         bail!("Info.plist is larger than {INFO_MAX_BYTES} bytes");
     }
+    let bytes = crate::graph::without_cdata(&bytes);
     plist::from_reader::<_, Checked>(std::io::Cursor::new(&bytes))?;
     plist::Value::from_reader(std::io::Cursor::new(&bytes))?
         .into_dictionary()
@@ -519,6 +577,42 @@ mod tests {
         assert!(made.success());
         let err = read_info(&root).unwrap_err().to_string();
         assert!(err.contains("regular file"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_name_in_cdata_is_read() {
+        let root = temp("cdata");
+        std::fs::create_dir_all(root.join("Contents")).unwrap();
+        std::fs::write(
+            root.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleName</key><string><![CDATA[A & B]]></string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(name_of(&read_info(&root).unwrap()), "A & B");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_binary_info_plist_cannot_expand_by_sharing_objects() {
+        let root = temp("shared");
+        std::fs::create_dir_all(root.join("Contents")).unwrap();
+        let info = root.join("Contents/Info.plist");
+        // the binary writer stores a repeated value once and references it
+        let write = |value: plist::Value, refs: usize| {
+            let mut d = named("x.shared");
+            d.insert("k".into(), plist::Value::Array(vec![value; refs]));
+            plist::Value::Dictionary(d).to_file_binary(&info).unwrap();
+            assert!(std::fs::metadata(&info).unwrap().len() < 200_000, "shared");
+        };
+        let string = plist::Value::String("A".repeat(100_000));
+        let data = plist::Value::Data(vec![0; 100_000]);
+        write(string.clone(), 10);
+        assert!(read_info(&root).is_ok(), "modest sharing is fine");
+        for value in [string, data] {
+            write(value, 100);
+            assert!(read_info(&root).is_err());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
