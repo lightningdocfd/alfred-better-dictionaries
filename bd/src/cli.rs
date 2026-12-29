@@ -444,7 +444,7 @@ fn script_filter(
 }
 
 /// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, and imported
-/// ones whose pack and index are unusable or whose per-dictionary keyword is missing.
+/// ones that need a re-import (`pack::needs_reimport`) or whose per-dictionary keyword is missing.
 fn list_unimported(
     data: &DataDir,
     wf_dir: &Path,

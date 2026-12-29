@@ -390,6 +390,8 @@ fn the_picker_flags_only_dictionaries_that_lookup_cannot_repair() {
     assert_eq!(offered(&data), 0, "missing index");
     std::fs::write(data.index(id), b"OLDMAGIC").unwrap();
     assert_eq!(offered(&data), 0, "older index format");
+    std::fs::write(data.index(id), [0xa5; 5000]).unwrap();
+    assert_eq!(offered(&data), 0, "garbage index");
     // a recently failed migration means the repair does not work
     std::fs::write(Job::Migrate.failed_path(&data), "boom").unwrap();
     assert_eq!(offered(&data), 1, "failed repair");
