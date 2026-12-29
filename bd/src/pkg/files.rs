@@ -84,9 +84,11 @@ pub(super) fn or_two_renames(
     to: &Path,
     old: &Path,
 ) -> std::io::Result<()> {
+    // ENOTSUP is what renamex_np(2) documents; EOPNOTSUPP is a separate errno on Darwin (the
+    // same one on Linux, so not an or-pattern); EINVAL covers a rejected flag.
+    const CANNOT_SWAP: [i32; 3] = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL];
     match swapped {
-        // ENOTSUP is what renamex_np(2) documents; EINVAL covers a rejected flag.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {
+        Err(e) if e.raw_os_error().is_some_and(|c| CANNOT_SWAP.contains(&c)) => {
             two_renames(new, to, old)
         }
         other => other,

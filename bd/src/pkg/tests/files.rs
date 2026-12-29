@@ -70,7 +70,7 @@ fn swap_fails_with(errno: i32) -> (Tmp, std::io::Result<()>) {
 
 #[test]
 fn a_volume_that_cannot_swap_folders_still_gets_the_new_one() {
-    for errno in [libc::ENOTSUP, libc::EINVAL] {
+    for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL] {
         let (t, result) = swap_fails_with(errno);
         result.unwrap();
         let installed = std::fs::read_to_string(t.0.join("ui/ui.sh")).unwrap();
