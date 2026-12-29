@@ -214,7 +214,8 @@ fn upgrade_leaves_the_live_graph_untouched_if_the_original_cannot_be_patched() {
     let live = dest.join(PLIST);
     std::fs::write(&live, V011).unwrap();
     std::fs::write(dest.join("info.plist.orig"), "broken plist").unwrap();
-    assert!(upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).is_err());
+    let err = upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap_err();
+    assert!(format!("{err:#}").contains("delete it"), "{err:#}");
     assert_eq!(std::fs::read(&live).unwrap(), V011);
 }
 
