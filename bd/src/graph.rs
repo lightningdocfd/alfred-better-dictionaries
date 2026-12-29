@@ -97,12 +97,17 @@ pub fn search_script(id: &str) -> String {
     format!("exec ./bd search \"{id}\" \"$1\"")
 }
 
+/// Where the script earlier versions generated for a dictionary's search begins; the id and a
+/// closing quote follow.
+const LEGACY_SEARCH: &str =
+    "open -g ./AlfredExtraPane.app\n\nquery=\"$1\"\n\n./search.sh \"$query\" \"";
+
 /// The dictionary id, if `script` is exactly what earlier versions generated for a dictionary's
 /// search object (through `search.sh`); an edited script is not recognised.
 pub fn legacy_search_id(script: &str) -> Option<&str> {
     script
         .trim_end()
-        .strip_prefix("open -g ./AlfredExtraPane.app\n\nquery=\"$1\"\n\n./search.sh \"$query\" \"")?
+        .strip_prefix(LEGACY_SEARCH)?
         .strip_suffix('"')
         .filter(|id| !id.is_empty() && !id.contains(['"', '\n']))
 }
@@ -154,6 +159,26 @@ impl Graph {
                 .into_dictionary()
                 .context("info.plist is not a dictionary")?,
         })
+    }
+
+    /// Point the generated search objects of `old` (see [`legacy_search_id`], which does not
+    /// take an empty one) at `new`; true if there were any.
+    pub fn retarget_legacy_search(&mut self, old: &str, new: &str) -> bool {
+        let script = |id: &str| format!("{LEGACY_SEARCH}{id}\"");
+        let mut found = false;
+        let objects = self.root.get_mut("objects").and_then(Value::as_array_mut);
+        for config in objects.into_iter().flatten().filter_map(|o| {
+            o.as_dictionary_mut()?
+                .get_mut("config")?
+                .as_dictionary_mut()
+        }) {
+            let current = config.get("script").and_then(Value::as_string);
+            if current.is_some_and(|c| c.trim_end() == script(old)) {
+                config.insert("script".into(), script(new).into());
+                found = true;
+            }
+        }
+        found
     }
 
     /// Write the plist atomically, so Alfred never reads half of it. Callers hold [`lock_workflow`].

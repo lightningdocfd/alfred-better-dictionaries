@@ -1,7 +1,7 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
 use crate::store::{has_namesake, import_id, imported_dicts, register_import, share_data, DataDir};
-use crate::{appledict, dict, pack, ui};
+use crate::{appledict, dict, migrate, pack, ui};
 use anyhow::{bail, Context, Result};
 use std::cell::LazyCell;
 use std::path::Path;
@@ -36,14 +36,8 @@ pub(crate) fn import_with_paths(
     }
     let installed = LazyCell::new(installed);
     let namesake = || has_namesake(&info, dict_path, &installed);
-    let id = import_id(data, &info, dict_path, namesake)?;
     let source = dict::source_of(&info, dict_path)?;
     let body = dict::body_path(dict_path).context("no Body.data in dictionary")?;
-
-    // found out before publishing, so a workflow that cannot take the keyword changes nothing
-    if objects == Objects::Create {
-        with_workflow_objects(data, &wf_dir.join("info.plist"), &name, &id)?;
-    }
 
     ui::notify(data, &format!("Importing {name}"), "reading dictionary…");
     let definitions = appledict::definitions(&body)?;
@@ -59,6 +53,19 @@ pub(crate) fn import_with_paths(
     // an import with nothing in it would replace a working dictionary with an empty one
     if words.is_empty() {
         bail!("{name} has no definitions; nothing was imported");
+    }
+    let mut id = import_id(data, &info, dict_path, namesake)?;
+    // the same title alone could be another dictionary than the one kept from an older bd
+    if migrate::differs_from_adopted(data, &id, &words)? {
+        let own = dict::id_of(&info, dict_path);
+        if own.eq_ignore_ascii_case(&id) {
+            bail!("'{name}' maps to storage id '{id}', already used by another dictionary; nothing was imported");
+        }
+        id = own;
+    }
+    // found out before publishing, so a workflow that cannot take the keyword changes nothing
+    if objects == Objects::Create {
+        with_workflow_objects(data, &wf_dir.join("info.plist"), &name, &id)?;
     }
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
     // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder, such
