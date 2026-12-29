@@ -127,6 +127,8 @@ fn import_with_paths(
 /// which case the workflow folder is not written to.
 fn save_workflow_objects(wf_dir: &Path, name: &str, id: &str) -> Result<bool> {
     let plist = wf_dir.join("info.plist");
+    // unlocked: the plist is replaced whole, and locking writes to the folder. A factory reset
+    // can remove the objects after this returns, with or without a lock around the read.
     if with_workflow_objects(&plist, name, id)?.is_none() {
         return Ok(false);
     }
