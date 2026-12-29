@@ -1,4 +1,5 @@
 //! Identify and stop Meilisearch processes left by this installed workflow.
+use crate::procargs::{self, Arguments};
 use crate::store::DataDir;
 use libc::{c_int, CTL_KERN, KERN_ARGMAX, KERN_PROCARGS2, PROC_PIDPATHINFO_MAXSIZE, SIGTERM};
 use std::ffi::OsStr;
@@ -18,7 +19,7 @@ pub fn stop(data: &DataDir, wf_dir: &Path) {
     }
     let recorded = std::fs::read_to_string(pidfile)
         .ok()
-        .and_then(|s| s.trim().parse::<c_int>().ok());
+        .and_then(|s| procargs::recorded_pid(&s));
     let databases = [db_dir.join("db"), db_dir.join("db.new")];
     for pid in recorded
         .into_iter()
@@ -55,7 +56,7 @@ fn verified(
     let Some(seen) = read() else {
         return false;
     };
-    uses_database(&seen.1, databases)
+    procargs::uses_database(&seen.1, databases)
         && (folder.is_some_and(|folder| started_in(&seen.0, folder))
             && read().as_ref() == Some(&seen)
             || here())
@@ -131,50 +132,12 @@ fn read_sysctl(mut mib: impl AsMut<[c_int]>, bytes: &mut [u8]) -> Option<usize> 
     (err == 0 && size <= bytes.len()).then_some(size)
 }
 
-/// The path a program was started from, as given then, and its arguments.
-type Arguments = (Vec<u8>, Vec<Vec<u8>>);
-
 fn arguments(pid: c_int) -> Option<Arguments> {
     let mut limit = [0; size_of::<c_int>()];
     read_sysctl([CTL_KERN, KERN_ARGMAX], &mut limit)?;
     let mut bytes = vec![0; usize::try_from(c_int::from_ne_bytes(limit)).ok()?];
     let len = read_sysctl([CTL_KERN, KERN_PROCARGS2, pid], &mut bytes)?;
-    let (argc, rest) = bytes.get(..len)?.split_at_checked(size_of::<c_int>())?;
-    let argc = usize::try_from(c_int::from_ne_bytes(argc.try_into().ok()?)).ok()?;
-    if argc == 0 || argc > rest.len() {
-        return None;
-    }
-    // The executable path and its NUL padding precede argc NUL-terminated arguments.
-    let end = rest.iter().position(|b| *b == 0)?;
-    let argv = &rest[end + 1..];
-    let start = argv.iter().position(|b| *b != 0)?;
-    let args: Vec<_> = argv[start..]
-        .split(|b| *b == 0)
-        .take(argc)
-        .map(<[u8]>::to_vec)
-        .collect();
-    (args.len() == argc).then(|| (rest[..end].to_vec(), args))
-}
-
-fn uses_database(args: &[Vec<u8>], databases: &[PathBuf]) -> bool {
-    let mut values = args
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter_map(|(at, arg)| match arg.as_slice() {
-            b"--db-path" => Some(args.get(at + 1).map(Vec::as_slice)),
-            arg => arg.strip_prefix(b"--db-path=").map(Some),
-        });
-    let Some(Some(value)) = values.next() else {
-        return false;
-    };
-    if values.next().is_some() {
-        return false;
-    }
-    let path = Path::new(OsStr::from_bytes(value));
-    path.is_absolute()
-        && (databases.iter().any(|db| db == path)
-            || path.canonicalize().is_ok_and(|p| databases.contains(&p)))
+    procargs::parse(bytes.get(..len)?)
 }
 
 #[cfg(test)]
