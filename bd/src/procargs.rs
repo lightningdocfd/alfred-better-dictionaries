@@ -107,12 +107,15 @@ mod tests {
 
     #[test]
     fn a_database_is_named_by_one_absolute_db_path() {
-        let databases = [PathBuf::from("/d/db"), PathBuf::from("/d/db.new")];
+        // `$` is a folder that is never created, so nothing below it resolves
+        let root = std::env::temp_dir().join(format!("bd-procargs-{}", uuid::Uuid::new_v4()));
+        let databases = [root.join("db"), root.join("db.new")];
+        let root = root.to_str().unwrap();
         let ours: &[&[&str]] = &[
-            &["s", "--db-path", "/d/db"],
-            &["s", "--db-path=/d/db"],
-            &["s", "-v", "--db-path", "/d/db.new", "-v"],
-            &["s", "--db-path=/d/db/"],
+            &["s", "--db-path", "$/db"],
+            &["s", "--db-path=$/db"],
+            &["s", "-v", "--db-path", "$/db.new", "-v"],
+            &["s", "--db-path=$/db/"],
         ];
         let not_ours: &[&[&str]] = &[
             &[],
@@ -121,19 +124,23 @@ mod tests {
             &["s", "--db-path="],
             &["s", "--db-path", ""],
             &["s", "--db-path", "d/db"],
-            &["s", "--db-path", "/d/db2"],
-            &["s", "--db-path", "/d"],
-            &["s", "--db-path", "/d/db/../db"], // nothing on disk to resolve
-            &["s", "--db-paths=/d/db"],
-            &["--db-path=/d/db"], // argv[0] is not a flag
-            &["s", "--db-path", "/d/db", "--db-path", "/d/db"],
-            &["s", "--db-path=/d/db", "--db-path=/e"],
-            &["s", "--db-path=/e", "--db-path=/d/db"],
-            &["s", "--db-path=/d/db", "--db-path"],
+            &["s", "--db-path", "$/db2"],
+            &["s", "--db-path", "$"],
+            &["s", "--db-path", "$/db/../db"], // nothing on disk to resolve
+            &["s", "--db-paths=$/db"],
+            &["--db-path=$/db"], // argv[0] is not a flag
+            &["s", "--db-path", "$/db", "--db-path", "$/db"],
+            &["s", "--db-path=$/db", "--db-path=$/e"],
+            &["s", "--db-path=$/e", "--db-path=$/db"],
+            &["s", "--db-path=$/db", "--db-path"],
         ];
         for (cases, expected) in [(ours, true), (not_ours, false)] {
             for args in cases {
-                let found = uses_database(&strings(args), &databases);
+                let filled: Vec<_> = args
+                    .iter()
+                    .map(|a| a.replace('$', root).into_bytes())
+                    .collect();
+                let found = uses_database(&filled, &databases);
                 assert_eq!(found, expected, "{args:?}");
             }
         }
