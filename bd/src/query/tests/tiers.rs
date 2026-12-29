@@ -198,3 +198,45 @@ fn among_exact_titles_the_one_spelled_as_typed_leads() {
     let one = search(&ix, "C++", 1);
     assert_eq!(ix.doc(one[0].doc).title, "C++");
 }
+
+#[test]
+fn the_forms_of_sigma_differ_only_in_case() {
+    let (_d, ix) = build(&[
+        ("όδοσ", "", "folded alike only"),
+        ("ΟΔΟΣ", "", "a road"),
+        ("ı", "", "dotless"),
+        ("I", "", "the letter"),
+        ("Straße", "", "folded alike only"),
+        ("STRASSE", "", "a street"),
+    ]);
+    for (query, first) in [
+        ("οδοσ", "ΟΔΟΣ"),
+        ("οδος", "ΟΔΟΣ"),
+        ("i", "I"),
+        ("strasse", "STRASSE"),
+    ] {
+        let best = ranked(&ix, query);
+        assert_eq!(best[0], hit(first, T_EXACT), "{query}: {best:?}");
+    }
+}
+
+#[test]
+fn a_long_title_is_exact_only_when_all_of_it_is_typed() {
+    let cut = "one two three four five six seven eight nine ten eleven twelve";
+    let whole = format!("{cut} thirteen fourteen");
+    let other = format!("{cut} thirteen other");
+    let form = format!("{cut} thirteen forms");
+    let (_d, ix) = build(&[
+        (cut, "", "x"),
+        (&other, "", "x"),
+        (&whole, "", "x"),
+        ("proverb", &form, "x"),
+    ]);
+    let best = ranked(&ix, &whole);
+    assert_eq!(best[0], hit(&whole, T_EXACT), "{best:?}");
+    assert!(best[1..].iter().all(|h| h.1 < T_FORM), "{best:?}");
+    let best = ranked(&ix, &form);
+    assert_eq!(best[0], hit("proverb", T_FORM), "{best:?}");
+    assert!(best[1..].iter().all(|h| h.1 < T_FORM), "{best:?}");
+    assert_eq!(ranked(&ix, cut)[0], hit(cut, T_EXACT));
+}
