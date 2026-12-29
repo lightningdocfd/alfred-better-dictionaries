@@ -272,6 +272,30 @@ fn upgrade_installs_nothing_while_another_upgrade_holds_the_folder() {
 }
 
 #[test]
+fn upgrade_waits_for_another_plist_editor_before_removing_retired_files() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let dest = make_installed(&t.0);
+    let retired = dest.join("sayipa.py");
+    std::fs::write(&retired, "old").unwrap();
+    let removed_under_lock = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut watch = None;
+    let migrate = |dest: &Path, ()| {
+        // another editor takes the lock, and lets go once the upgrade is waiting for it
+        let mut held = Some(crate::graph::lock_workflow(dest)?);
+        let (retired, seen) = (retired.clone(), std::rc::Rc::clone(&removed_under_lock));
+        watch = Some(crate::store::lock_tests::watch(move || {
+            seen.set(retired.exists());
+            held.take();
+        }));
+        Ok(())
+    };
+    upgrade(&repo, Some(&dest), |_| Ok(()), migrate).unwrap();
+    assert!(removed_under_lock.get(), "removed under the lock");
+    assert!(!retired.exists());
+}
+
+#[test]
 fn a_deferred_migration_still_finds_the_old_server_binary() {
     let t = Tmp::new();
     let repo = make_repo(&t.0, "new");

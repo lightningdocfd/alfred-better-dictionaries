@@ -238,6 +238,7 @@ fn trim(mut pages: Vec<(SystemTime, u64, PathBuf)>, limit: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::lock_tests::watch;
 
     fn tmp() -> DataDir {
         DataDir::create(std::env::temp_dir().join(format!("bd-cache-{}", uuid::Uuid::new_v4())))
@@ -352,6 +353,51 @@ mod tests {
         // wherever import accepts the title, so does a lookup
         let far = format!(r#"<d:entry a="{}" d:title="word">x"#, "y".repeat(5000));
         assert!(names_title(far.as_bytes(), "word"));
+    }
+
+    #[test]
+    fn page_writes_and_reuse_wait_while_the_cache_is_being_removed() {
+        let data = tmp();
+        let ix = one_entry_index(&data);
+        let pages = PageCache::new(&data, data.path());
+        let materialize = || pages.materialize("d", "r1", &ix.doc(0), b"x").unwrap();
+        let blank = || blank_page(&data).unwrap();
+        let writers: [&(dyn Fn() -> PathBuf + Sync); 2] = [&materialize, &blank];
+        for write in writers {
+            let _ = std::fs::remove_dir_all(data.cache());
+            // first with no page yet, then with one to reuse
+            for cached in [false, true] {
+                let held = lock_for_removal(&data).unwrap();
+                std::thread::scope(|s| {
+                    let (waiting, waits) = std::sync::mpsc::channel();
+                    let writer = s.spawn(move || {
+                        // the sender drops with the watch, so a writer that never waits ends `recv`
+                        let _watch = watch(move || waiting.send(()).unwrap());
+                        write()
+                    });
+                    let waited = waits.recv().is_ok();
+                    let written = !cached && data.cache().exists();
+                    drop(held);
+                    assert!(waited && !written, "cached: {cached}");
+                    assert!(writer.join().unwrap().is_file());
+                });
+            }
+        }
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
+    fn prune_leaves_the_cache_alone_while_a_page_is_being_written() {
+        let data = tmp();
+        std::fs::create_dir_all(data.cache()).unwrap();
+        let old = data.cache().join("old.html");
+        std::fs::write(&old, "x").unwrap();
+        set_age(&old, 3);
+        let writing = lock_shared(&data.file(CACHE_LOCK)).unwrap();
+        prune(&data);
+        assert!(old.exists() && !data.cache().join(".pruned").exists());
+        drop(writing);
+        std::fs::remove_dir_all(data.path()).unwrap();
     }
 
     #[test]
