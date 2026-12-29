@@ -645,6 +645,32 @@ fn required_arguments_are_enforced() {
     assert_eq!(parsed(&["version"]).unwrap(), Command::Version);
 }
 
+/// Each `bd ui` probes the job locks, often while another one is doing the same.
+#[test]
+fn probes_do_not_read_each_other_as_a_running_job() {
+    let root = std::env::temp_dir().join(format!("bd-cli-probe-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    for job in [Job::Setup, Job::Migrate] {
+        let probe = || (0..20_000).filter(|_| job.is_running(&data)).count();
+        let seen = std::thread::scope(|s| {
+            let other = s.spawn(probe);
+            probe() + other.join().unwrap()
+        });
+        assert_eq!(seen, 0, "{job:?}: no job holds the lock");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Over NFSv4 a shared lock on a write-only handle can be refused, so a held one would read as free.
+#[test]
+fn lock_files_are_opened_for_reading() {
+    use std::io::Read;
+    let path = std::env::temp_dir().join(format!("bd-cli-lock-{}", uuid::Uuid::new_v4()));
+    let mut held = crate::store::lock_shared(&path).unwrap();
+    assert!(held.read(&mut [0]).is_ok(), "a lock file must be readable");
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn a_renamed_bundle_without_an_identifier_is_offered_until_reimported() {
     let root = std::env::temp_dir().join(format!("bd-picker-renamed-{}", uuid::Uuid::new_v4()));

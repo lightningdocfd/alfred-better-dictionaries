@@ -190,6 +190,8 @@ fn open_lock_file(path: &Path) -> Result<File> {
     OpenOptions::new()
         .create(true)
         .truncate(false)
+        // over NFSv4 a shared flock may need read access and an exclusive one write access
+        .read(true)
         .write(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))
@@ -281,8 +283,10 @@ impl Job {
 
     /// True while some process holds the job's lock.
     pub fn is_running(self, data: &DataDir) -> bool {
-        // an unopenable lock file is reported by `check_writable`, not mistaken for a running job
-        try_lock_exclusive(&self.lock_path(data)).is_ok_and(|held| held.is_none())
+        // an unopenable lock file is reported by `check_writable`, not mistaken for a running job;
+        // the try is shared, so two probes never read each other as one
+        open_lock_file(&self.lock_path(data))
+            .is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
     }
 
     /// True while a `bd` before 0.10.0 runs the job: it wrote its pid into the lock file (and
