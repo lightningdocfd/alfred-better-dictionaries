@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 /// folder, so processes using different data folders still exclude each other.
 pub fn lock_workflow(wf_dir: &Path) -> Result<File> {
     let lock = lock_exclusive(&wf_dir.join(".info.plist.lock"))?;
-    // a killed editor's half-written plist or binary; this folder may be synced
-    crate::sweep::dead_temps(wf_dir);
+    // a killed editor's or upgrade's half-written files; this folder may be synced
+    crate::sweep::workflow_folder(wf_dir);
     Ok(lock)
 }
 

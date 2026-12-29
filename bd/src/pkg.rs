@@ -31,11 +31,11 @@ pub const FILES: &[&str] = &[
     "setup.sh",
 ];
 /// The workflow file whose settings belong to the installed copy; `upgrade` patches it instead of replacing it.
-const PLIST: &str = "info.plist";
+pub(crate) const PLIST: &str = "info.plist";
 /// The shared UI is installed as a directory.
-const UI_DIR: &str = "lookup.alfredui";
+pub(crate) const UI_DIR: &str = "lookup.alfredui";
 /// Workflow files users are invited to edit (`.dict-css`); upgrade keeps their copy as a backup.
-const USER_EDITABLE: &[&str] = &["dict-entry.css"];
+pub(crate) const USER_EDITABLE: &[&str] = &["dict-entry.css"];
 /// The workflow's bundle id; `upgrade` refuses a folder holding any other workflow.
 const BUNDLE_ID: &str = "mr.pennyworth.betterDicts";
 /// Retired workflow files are removed after migration finishes.
