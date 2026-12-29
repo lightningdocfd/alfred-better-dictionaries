@@ -138,24 +138,6 @@ jobs:
             *.alfredworkflow.sha256
           if-no-files-found: error
 
-  # Runs the shipped arm64 package itself when a runner is free. Releases do not wait for it.
-  arm64:
-    name: Run on Apple silicon (best effort)
-    needs: build
-    runs-on: macos-latest
-    timeout-minutes: 15
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: workflow
-          path: dist
-      - name: Smoke test the packaged workflow
-        run: .github/smoke.sh "$PWD"/dist/*.alfredworkflow
-
   release:
     name: Release
     needs: build

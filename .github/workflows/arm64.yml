@@ -1,0 +1,40 @@
+name: Apple silicon
+
+# Runs the shipped arm64 package itself. Kept out of CI because hosted Apple silicon runners
+# are often never assigned: GitHub then cancels the job, which fails its whole run even with
+# continue-on-error. Releases do not wait for this.
+on:
+  # Only pushes to the default branch get past the job's `if`, so no fork's package is run.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  arm64:
+    name: Run on Apple silicon (best effort)
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # the commit CI built, so the smoke test matches the package
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workflow
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Smoke test the packaged workflow
+        run: .github/smoke.sh "$PWD"/dist/*.alfredworkflow
