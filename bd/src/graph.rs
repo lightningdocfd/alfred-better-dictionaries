@@ -31,7 +31,9 @@ pub fn read_plist(path: &Path) -> Result<Value> {
 pub fn without_cdata(bytes: &[u8]) -> Cow<'_, [u8]> {
     const CDATA: &[u8] = b"<![CDATA[";
     let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
-    if bytes.starts_with(b"bplist00") || find(bytes, CDATA).is_none() {
+    // binary and OpenStep plists are left alone: the latter's quoted strings take CDATA literally
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if !text.trim_ascii_start().starts_with(b"<") || find(bytes, CDATA).is_none() {
         return Cow::Borrowed(bytes);
     }
     let mut out = Vec::with_capacity(bytes.len());
@@ -512,12 +514,17 @@ mod tests {
             "<!-- <![CDATA[ --><string>a</string><!-- ]]> -->",
             "<string><![CDATA[never closed</string>",
             "bplist00<![CDATA[a]]>",
+            "{ k = \"<![CDATA[a&b]]>\"; }",
         ] {
             assert_eq!(&*without_cdata(same.as_bytes()), same.as_bytes());
         }
         assert_eq!(
             &*without_cdata(b"<!--x--><![CDATA[<!--]]><?p <![CDATA[ ?>"),
             b"<!--x-->&lt;!--<?p <![CDATA[ ?>"
+        );
+        assert_eq!(
+            &*without_cdata(b"\xef\xbb\xbf\r\n <![CDATA[&]]>"),
+            b"\xef\xbb\xbf\r\n &amp;"
         );
     }
 }
