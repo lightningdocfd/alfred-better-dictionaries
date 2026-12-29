@@ -25,6 +25,12 @@ const MAX_PATH_ATTRS: usize = 2 * MAX_ATTRS;
 /// What the element budget allows beyond twice the source, so small entries are not refused.
 const SPARE: usize = 64 * 1024;
 
+/// Most bytes that can part attributes (white space, `/`, a quote) fed while the tree
+/// stays as it is. A tag reaches the sink only when it ends, and by then the tokenizer has
+/// compared each of its names with all the earlier ones. Those bytes inside one long value,
+/// comment or table text count too: an inline `data:` image passes up to about 1 MB of base64.
+const MAX_QUIET: usize = 16 * 1024;
+
 /// How much is fed to the parser between looks at the limits, which bounds the overshoot.
 const CHUNK: usize = 1024;
 
@@ -35,6 +41,8 @@ struct Bounded {
     /// what the elements still to be created may hold (one each, plus their attributes and
     /// values): reopening formatting elements copies them over and over
     spare: Cell<usize>,
+    /// whether the tree was added to since the last look
+    grew: Cell<bool>,
 }
 
 impl Bounded {
@@ -87,6 +95,7 @@ impl TreeSink for Bounded {
     }
 
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
+        self.grew.set(true);
         let cost = 1 + attrs.iter().map(|a| 1 + a.value.len()).sum::<usize>();
         match self.spare.get().checked_sub(cost) {
             Some(n) if attrs.len() <= MAX_ATTRS => self.spare.set(n),
@@ -98,6 +107,7 @@ impl TreeSink for Bounded {
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {
+        self.grew.set(true);
         self.inner.create_comment(text)
     }
 
@@ -106,6 +116,7 @@ impl TreeSink for Bounded {
     }
 
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
+        self.grew.set(true);
         let node = match child {
             NodeOrText::AppendNode(id) => Some(id),
             NodeOrText::AppendText(_) => None,
@@ -122,6 +133,7 @@ impl TreeSink for Bounded {
         prev_element: &NodeId,
         child: NodeOrText<NodeId>,
     ) {
+        self.grew.set(true);
         let node = match child {
             NodeOrText::AppendNode(id) => Some(id),
             NodeOrText::AppendText(_) => None,
@@ -134,6 +146,7 @@ impl TreeSink for Bounded {
     }
 
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
+        self.grew.set(true);
         let node = match new_node {
             NodeOrText::AppendNode(id) => Some(id),
             NodeOrText::AppendText(_) => None,
@@ -163,11 +176,17 @@ impl TreeSink for Bounded {
     }
 
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
+        self.grew.set(true);
         // repeated `<html>` and `<body>` tags pile their attributes onto one element
-        let has = self.inner.0.borrow().tree.get(*target).map_or(0, |n| {
-            n.value().as_element().map_or(0, |e| e.attrs().count())
-        });
-        if has + attrs.len() > MAX_ATTRS {
+        let new = {
+            let html = self.inner.0.borrow();
+            let node = html.tree.get(*target);
+            node.and_then(|n| n.value().as_element()).map(|e| {
+                let has = |a: &Attribute| e.attrs().any(|(name, _)| name == &*a.name.local);
+                e.attrs().count() + attrs.iter().filter(|a| !has(a)).count()
+            })
+        };
+        if new.is_some_and(|n| n > MAX_ATTRS) {
             self.over.set(true);
         } else {
             self.inner.add_attrs_if_missing(target, attrs);
@@ -190,6 +209,7 @@ fn within_limits(s: &str) -> Option<Html> {
         over: Cell::new(false),
         // source that is not reopened costs less than its own length
         spare: Cell::new(2 * s.len() + SPARE),
+        grew: Cell::new(false),
     };
     // the parser would drop a U+FEFF at the start of any chunk, not only of the whole source
     let opts = ParseOpts {
@@ -207,6 +227,7 @@ fn within_limits(s: &str) -> Option<Html> {
         false,
     );
     let mut rest = s.strip_prefix('\u{feff}').unwrap_or(s);
+    let mut quiet = 0;
     while !rest.is_empty() && !parser.tokenizer.sink.sink.over.get() {
         let mut end = rest.len().min(CHUNK);
         while !rest.is_char_boundary(end) {
@@ -215,6 +236,14 @@ fn within_limits(s: &str) -> Option<Html> {
         let (chunk, after) = rest.split_at(end);
         parser.process(StrTendril::from_slice(chunk));
         rest = after;
+        let sink = &parser.tokenizer.sink.sink;
+        if sink.grew.replace(false) {
+            quiet = 0;
+        } else {
+            let parts = |c: &u8| c.is_ascii_whitespace() || matches!(c, b'/' | b'"' | b'\'');
+            quiet += chunk.bytes().filter(parts).count();
+            sink.over.set(sink.over.get() || quiet > MAX_QUIET);
+        }
     }
     parser.finish()
 }
@@ -288,6 +317,31 @@ mod tests {
             "<div class=x>w</div>".repeat(200)
         ))
         .is_some());
+    }
+
+    #[test]
+    fn a_tag_that_does_not_end_is_cut_off() {
+        // the parser compares each name of one tag with all the earlier ones, before it emits it
+        let names: String = (0..100_000).map(|i| format!("a{i} ")).collect();
+        for s in [format!("<p {names}>"), format!("<p></p {names}>")] {
+            let start = std::time::Instant::now();
+            assert!(parse(&s).is_none(), "{}", &s[..12]);
+            assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        }
+        // long values and long text are not many attributes; base64 is about one `/` in 64
+        let base64 = format!("{}/", "A".repeat(63)).repeat(8_000);
+        let image = format!("<img src=\"data:image/png;base64,{base64}\">");
+        assert!(parse(&image).is_some());
+        assert!(parse(&"<p>a b / c</p>".repeat(20_000)).is_some());
+        assert!(parse(&"a b / c ".repeat(20_000)).is_some());
+    }
+
+    #[test]
+    fn repeated_html_tags_count_each_attribute_name_once() {
+        let names: String = (0..200).map(|i| format!("a{i} ")).collect();
+        assert!(within_limits(&format!("<html {names}><html {names}>")).is_some());
+        let more: String = (200..=MAX_ATTRS).map(|i| format!("a{i} ")).collect();
+        assert!(within_limits(&format!("<html {names}><html {more}>")).is_none());
     }
 
     #[test]
