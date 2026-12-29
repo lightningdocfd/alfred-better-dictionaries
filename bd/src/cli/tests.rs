@@ -500,3 +500,19 @@ fn required_arguments_are_enforced() {
     assert!(parsed(&["package", "repo"]).is_err());
     assert_eq!(parsed(&["version"]).unwrap(), Command::Version);
 }
+
+/// Each `bd ui` probes the job locks, often while another one is doing the same.
+#[test]
+fn probes_do_not_read_each_other_as_a_running_job() {
+    let root = std::env::temp_dir().join(format!("bd-cli-probe-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    for job in [Job::Setup, Job::Migrate] {
+        let probe = || (0..20_000).filter(|_| job.is_running(&data)).count();
+        let seen = std::thread::scope(|s| {
+            let other = s.spawn(probe);
+            probe() + other.join().unwrap()
+        });
+        assert_eq!(seen, 0, "{job:?}: no job holds the lock");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
