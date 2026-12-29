@@ -362,3 +362,13 @@ fn rows_built_side_by_side_keep_the_ranked_order() {
     }
     std::fs::remove_dir_all(data.path()).unwrap();
 }
+
+#[test]
+fn a_title_spelled_as_typed_beats_dictionary_order() {
+    let data = temp();
+    import(&data, "one", "One", &[("C", "the third letter")]);
+    import(&data, "two", "Two", &[("C++", "a programming language")]);
+    let spawn = |_: &DataDir, _: Job| {};
+    let v = lookup_with(&data, &data.file("wf"), "C++", &spawn, &query::search).unwrap();
+    assert_eq!(v["items"][0]["title"], "C++", "{v}");
+}

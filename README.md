@@ -125,7 +125,8 @@ repeated. Its import time is a single run.
 
 <br>
 
-1. The exact title.
+1. The exact title. Where several differ only in punctuation, accents or capitals (*C*, *C++*),
+   the one spelled as you typed it comes first, then one differing only in capitals.
 2. Inflected forms (`ran` finds *run*).
 3. Titles that start with your words, then titles containing them.
 4. Parts of a longer query, the longer the better.
