@@ -93,10 +93,10 @@ pub struct Prepared {
     pub shown: Shown,
 }
 
-/// The DOM of `source`, or `None` when it is unsafe to parse ([`markup::too_deep`]).
+/// The DOM of `source`, or `None` when it is unsafe to parse or cannot be parsed in reasonable time.
 fn parse(source: &str) -> Option<Html> {
     let source = markup::expand_self_closed(source);
-    (!markup::too_deep(&source)).then(|| Html::parse_fragment(&source))
+    markup::parse(&source)
 }
 
 /// Length of the tag at the start of `rest`, up to its first unquoted `>`.
@@ -456,7 +456,8 @@ mod tests {
 
     #[test]
     fn many_ancestor_classes_are_read_in_linear_time() {
-        let classes: String = (0..30_000).map(|i| format!("c{i} ")).collect();
+        // under the parse's limit on white space in one tag ([`markup::parse`])
+        let classes: String = (0..15_000).map(|i| format!("c{i} ")).collect();
         let d = format!(
             r#"<span class="{classes}"><span class="infg">{}</span></span>"#,
             r#"<span class="inf">a</span>"#.repeat(30_000)

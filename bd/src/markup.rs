@@ -1,6 +1,9 @@
 //! Prepares dictionary XML for the HTML parser: self-closed tags, nesting depth and attributes.
 use std::borrow::Cow;
 
+mod bounded;
+pub use bounded::parse;
+
 /// Deepest nesting handed to the parser, whose time grows with the square of the depth.
 pub const MAX_DEPTH: usize = 256;
 
@@ -289,7 +292,8 @@ pub fn expand_self_closed(s: &str) -> Cow<'_, str> {
 /// Whether `s` is unsafe to parse: nested deeper than [`MAX_DEPTH`], with more than
 /// [`MAX_FORMATTING`] formatting elements or [`MAX_FORMATTING_ATTRIBUTES`] of their attributes
 /// open, with end tags that match no innermost element, or with [`too_many_attributes`].
-pub fn too_deep(s: &str) -> bool {
+/// A cheap first look, which some markup deceives; [`parse`] also limits the parse itself.
+fn too_deep(s: &str) -> bool {
     let expanded = expand_self_closed(s);
     if too_many_attributes(&expanded) {
         return true;
