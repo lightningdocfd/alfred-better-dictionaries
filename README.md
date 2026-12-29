@@ -170,7 +170,8 @@ dictionaries are kept.
 - Stock lookup and dictionary filters become keywords that open the lookup window.
 - An edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`.
 - Coming from the Meilisearch version, `bd` builds its index from your existing data, then
-  deletes the old server, database and Python files. `--keep-backup` keeps the database.
+  deletes the old server, database and Python files. `--keep-backup` keeps the database, and
+  one you kept that way on 0.9.0 or earlier stays too.
   `--no-migrate` leaves the conversion to the first `lookup`.
 - Upgrade refuses a folder that is not this workflow. If an older version is still
   converting your dictionaries, run it again later.
