@@ -247,6 +247,178 @@ fn the_new_search_is_found_afterwards_so_a_reimport_does_not_add_it_twice() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn repairing_a_deleted_argument_keeps_the_users_triggers() {
+    let root = template_in_tmp("orphaned-triggers");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let a = book(&root, "A.dictionary", Some("x.a"), "Crash Book");
+    let plist = root.join("info.plist");
+    import(&data, &root, &a, Objects::Create).unwrap();
+    // delete the argument as Alfred does, and set a keyword on the generated input
+    let mut wf = Graph::load(&plist).unwrap();
+    let of_type = |wf: &Graph, kind: &str| -> Vec<String> {
+        graph::objects(&wf.root)
+            .filter(|o| o["type"].as_string() == Some(kind))
+            .filter_map(|o| Some(o["uid"].as_string()?.to_owned()))
+            .filter(|uid| {
+                let ui = wf.root["uidata"].as_dictionary().unwrap().get(uid);
+                ui.and_then(plist::Value::as_dictionary)
+                    .is_some_and(|ui| ui.contains_key("noexport"))
+            })
+            .collect()
+    };
+    let kinds = [graph::KEYWORD, graph::HOTKEY, graph::FALLBACK];
+    let before = kinds.map(|kind| of_type(&wf, kind));
+    let argument = of_type(&wf, graph::ARGUMENT).remove(0);
+    for object in wf.root.get_mut("objects").unwrap().as_array_mut().unwrap() {
+        let object = object.as_dictionary_mut().unwrap();
+        if object["uid"].as_string() == Some(before[0][0].as_str()) {
+            let config = object.get_mut("config").unwrap();
+            let config = config.as_dictionary_mut().unwrap();
+            config.insert("keyword".into(), "cb".into());
+        }
+    }
+    let objects = wf.root.get_mut("objects").unwrap().as_array_mut().unwrap();
+    objects.retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(argument.as_str()));
+    for key in ["uidata", "connections"] {
+        let map = wf.root.get_mut(key).unwrap().as_dictionary_mut().unwrap();
+        map.remove(&argument);
+    }
+    // one trigger keeps a dangling edge, the others none, as a re-install could leave them
+    for uid in [&before[0][0], &before[1][0]] {
+        let map = wf.root.get_mut("connections").unwrap();
+        map.as_dictionary_mut().unwrap().remove(uid);
+    }
+    // Alfred saves positions as reals
+    for uid in before.iter().flatten() {
+        let map = wf.root.get_mut("uidata").unwrap().as_dictionary_mut();
+        let ui = map.unwrap().get_mut(uid).unwrap();
+        let ui = ui.as_dictionary_mut().unwrap();
+        ui.insert("ypos".into(), plist::Value::Real(4321.0));
+    }
+    wf.save().unwrap();
+
+    let line = import(&data, &root, &a, Objects::Create).unwrap();
+    assert!(line.contains("(workflow updated)"), "{line}");
+    let wf = Graph::load(&plist).unwrap();
+    assert!(wf.has_search_for("x-a"));
+    assert_eq!(kinds.map(|kind| of_type(&wf, kind)), before);
+    let argument = of_type(&wf, graph::ARGUMENT).remove(0);
+    assert_eq!(wf.ypos(&argument), Some(4321));
+    for uid in before.iter().flatten() {
+        let edges = wf.root["connections"].as_dictionary().unwrap()[uid]
+            .as_array()
+            .unwrap();
+        assert_eq!(edges.len(), 1);
+        let edge = edges[0].as_dictionary().unwrap();
+        assert_eq!(edge["destinationuid"].as_string(), Some(argument.as_str()));
+    }
+    let saved = std::fs::read(&plist).unwrap();
+    let line = import(&data, &root, &a, Objects::Create).unwrap();
+    assert!(line.contains("already in the workflow"), "{line}");
+    assert_eq!(std::fs::read(&plist).unwrap(), saved);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_shared_name_does_not_hand_one_dictionarys_triggers_to_another() {
+    let root = template_in_tmp("same-name-triggers");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let a = book(&root, "A.dictionary", Some("x.a"), "Crash Book");
+    let b = book(&root, "B.dictionary", Some("x.b"), "Crash Book");
+    let plist = root.join("info.plist");
+    import(&data, &root, &a, Objects::Create).unwrap();
+    import(&data, &root, &b, Objects::Create).unwrap();
+    let arguments = ["x-a", "x-b"].map(|id| argument_of(&Graph::load(&plist).unwrap(), id));
+    let triggers = arguments
+        .each_ref()
+        .map(|argument| feeders(&plist, argument));
+    assert_eq!(triggers.each_ref().map(Vec::len), [3, 3]);
+
+    // only A's argument is gone: its own triggers are unambiguous and come back
+    delete(&plist, &arguments[0]);
+    import(&data, &root, &a, Objects::Create).unwrap();
+    let new_a = argument_of(&Graph::load(&plist).unwrap(), "x-a");
+    assert_eq!(feeders(&plist, &new_a), triggers[0]);
+    assert_eq!(feeders(&plist, &arguments[1]), triggers[1]);
+
+    // both are gone: nothing says whose triggers are whose, so neither takes them
+    delete(&plist, &new_a);
+    delete(&plist, &arguments[1]);
+    for (bundle, id) in [(&a, "x-a"), (&b, "x-b")] {
+        import(&data, &root, bundle, Objects::Create).unwrap();
+        let wf = Graph::load(&plist).unwrap();
+        let new = feeders(&plist, &argument_of(&wf, id));
+        assert_eq!(new.len(), 3);
+        assert!(new.iter().all(|uid| !triggers.concat().contains(uid)));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_first_import_leaves_the_triggers_a_namesake_lost() {
+    let root = template_in_tmp("namesake-first-import");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let a = book(&root, "A.dictionary", Some("x.a"), "Crash Book");
+    let b = book(&root, "B.dictionary", Some("x.b"), "Crash Book");
+    let plist = root.join("info.plist");
+    import(&data, &root, &b, Objects::Create).unwrap();
+    let argument = argument_of(&Graph::load(&plist).unwrap(), "x-b");
+    let lost = feeders(&plist, &argument);
+    delete(&plist, &argument);
+    import(&data, &root, &a, Objects::Create).unwrap();
+    let new = feeders(&plist, &argument_of(&Graph::load(&plist).unwrap(), "x-a"));
+    assert_eq!(new.len(), 3);
+    assert!(new.iter().all(|uid| !lost.contains(uid)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn argument_of(wf: &Graph, id: &str) -> String {
+    graph::objects(&wf.root)
+        .find(|o| {
+            let variables = o.get("config").and_then(plist::Value::as_dictionary);
+            let variables = variables.and_then(|c| c.get("variables")?.as_dictionary());
+            variables.and_then(|v| v.get("dict_id")?.as_string()) == Some(id)
+        })
+        .and_then(|o| o["uid"].as_string())
+        .unwrap()
+        .to_owned()
+}
+
+/// The objects connected to `uid`, sorted.
+fn feeders(plist: &Path, uid: &str) -> Vec<String> {
+    let wf = Graph::load(plist).unwrap();
+    let mut from: Vec<String> = wf.root["connections"]
+        .as_dictionary()
+        .unwrap()
+        .iter()
+        .filter(|(_, edges)| {
+            edges.as_array().unwrap().iter().any(|edge| {
+                edge.as_dictionary().unwrap()["destinationuid"].as_string() == Some(uid)
+            })
+        })
+        .map(|(src, _)| src.clone())
+        .collect();
+    from.sort();
+    from
+}
+
+/// Delete an object as Alfred does, with the connections to it.
+fn delete(plist: &Path, uid: &str) {
+    let mut wf = Graph::load(plist).unwrap();
+    let objects = wf.root.get_mut("objects").unwrap().as_array_mut().unwrap();
+    objects.retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(uid));
+    let connections = wf.root.get_mut("connections").unwrap();
+    let connections = connections.as_dictionary_mut().unwrap();
+    connections.remove(uid);
+    for (_, edges) in connections.iter_mut() {
+        edges.as_array_mut().unwrap().retain(|edge| {
+            edge.as_dictionary().unwrap()["destinationuid"].as_string() != Some(uid)
+        });
+    }
+    wf.save().unwrap();
+}
+
 /// Rewrite a test bundle's `Info.plist` without its identifier, or with another.
 fn set_info(bundle: &Path, id: Option<&str>, name: &str) {
     let mut info = plist::Dictionary::new();
