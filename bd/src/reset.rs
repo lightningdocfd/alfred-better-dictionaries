@@ -339,8 +339,26 @@ mod tests {
             check(&alfred).is_err(),
             "the shared parent holds every workflow's data"
         );
-        let home = PathBuf::from(std::env::var("HOME").unwrap());
-        assert!(check(&home).is_err());
+        if let Some(home) = std::env::var_os("HOME") {
+            assert!(check(Path::new(&home)).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_refuses_a_copy_of_the_data_folder_kept_elsewhere() {
+        let (root, wf, _data) = workflow_with_data("copy");
+        // Named for the bundle id, so only its parent tells it from the real data folder.
+        let copy = DataDir::create(root.join("Documents").join("com.example.bd")).unwrap();
+        std::fs::write(copy.file("keep.txt"), "mine").unwrap();
+        let res = run(&copy, &wf);
+        assert!(copy.file("keep.txt").exists(), "the copy was emptied");
+        let err = res.unwrap_err();
+        assert!(format!("{err}").contains("not a folder inside"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+            CHANGED
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
