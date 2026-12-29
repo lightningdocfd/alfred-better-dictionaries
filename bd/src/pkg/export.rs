@@ -1,7 +1,7 @@
 //! `bd package`: the release-ready workflow folder.
 use super::files::copy_recursive;
 use super::objects::{dict, remove_objects};
-use super::{check_sources, FILES, PLIST};
+use super::{check_sources, set_readme, FILES, PLIST};
 use crate::graph;
 use anyhow::{bail, Context, Result};
 use plist::Value;
@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 pub const PACKAGE_MARKER: &str = ".bd-package";
 
 /// Strip local objects, clear the variable export exclusions, and embed the README.
-fn make_export_ready(wf: &mut Value, readme: &str) -> Result<()> {
+fn make_export_ready(wf: &mut Value, repo: &Path) -> Result<()> {
     let root = dict(wf)?;
     root.insert("variablesdontexport".into(), Value::Array(vec![]));
     let local: Vec<String> = root
@@ -27,8 +27,7 @@ fn make_export_ready(wf: &mut Value, readme: &str) -> Result<()> {
         .map(|(k, _)| k.clone())
         .collect();
     remove_objects(root, &local.iter().map(String::as_str).collect::<Vec<_>>());
-    root.insert("readme".into(), Value::String(readme.into()));
-    Ok(())
+    set_readme(root, repo)
 }
 
 /// Whether `out` goes back up (`..`) from a folder that does not exist. It cannot be resolved until
@@ -120,7 +119,7 @@ pub fn package(repo: &Path, out: &Path) -> Result<()> {
     std::fs::copy(std::env::current_exe()?, out.join("bd"))?;
     let plist_path = out.join(PLIST);
     let mut wf = graph::read_plist(&plist_path)?;
-    make_export_ready(&mut wf, &std::fs::read_to_string(repo.join("README.md"))?)?;
+    make_export_ready(&mut wf, repo)?;
     let name = wf
         .as_dictionary()
         .and_then(|d| d.get("name"))

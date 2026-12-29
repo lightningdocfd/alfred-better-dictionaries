@@ -381,3 +381,30 @@ fn upgrade_changes_nothing_if_a_plist_cannot_be_patched() {
     assert_eq!(std::fs::read(dest.join("sayipa.sh")).ok(), script);
     assert!(!dest.join("bd").exists());
 }
+
+#[test]
+fn upgrade_takes_the_about_text_a_fresh_install_gets() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let mut release = read(LATEST);
+    let root = release.as_dictionary_mut().unwrap();
+    root.insert(
+        "readme".into(),
+        Value::String("the plist's own text".into()),
+    );
+    release.to_file_xml(repo.join(PLIST)).unwrap();
+    let dest = make_installed(&t.0);
+    std::fs::write(dest.join(PLIST), V011).unwrap();
+    std::fs::write(dest.join("info.plist.orig"), V011).unwrap();
+    let out = t.0.join("output");
+    package(&repo, &out).unwrap();
+    upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+    let readme = |p: PathBuf| {
+        let wf = Value::from_file(p).unwrap();
+        wf.as_dictionary().unwrap()["readme"].clone()
+    };
+    let fresh = readme(out.join(PLIST));
+    for name in [PLIST, "info.plist.orig"] {
+        assert_eq!(readme(dest.join(name)), fresh, "{name}");
+    }
+}
