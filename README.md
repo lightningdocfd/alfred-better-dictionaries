@@ -73,6 +73,9 @@ Type `.dict-import` and pick a dictionary installed on your Mac, such as one add
 Dictionary.app. It joins the `lookup` search and also gets its own keyword and hotkey,
 which you can assign in the workflow editor.
 
+After installing a new edition of a dictionary, remove the old one and pick the new one in
+`.dict-import`; it replaces the old import.
+
 `.dict-factory-reset` removes everything imported. It asks first, with **Cancel** as the
 safe default, and the next `lookup` sets up the built-in books again.
 
@@ -168,9 +171,11 @@ dictionaries are kept.
 <br>
 
 - Stock lookup and dictionary filters become keywords that open the lookup window.
+- The workflow's description and About text are replaced with the new release's.
 - An edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`.
 - Coming from the Meilisearch version, `bd` builds its index from your existing data, then
-  deletes the old server, database and Python files. `--keep-backup` keeps the database.
+  deletes the old server, database and Python files. `--keep-backup` keeps the database, and
+  one you kept that way on 0.9.0 or earlier stays too.
   `--no-migrate` leaves the conversion to the first `lookup`.
 - Upgrade refuses a folder that is not this workflow. If an older version is still
   converting your dictionaries, run it again later.
