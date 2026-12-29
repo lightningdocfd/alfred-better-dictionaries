@@ -67,14 +67,25 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save the workflow plist on first run, or replace a reset backup that is obsolete or does not
-/// parse (the latter is first kept as `info.plist.orig.damaged`).
+/// Write the live plist to `original` without the objects of imported dictionaries: a reset
+/// deletes their data, so it must not restore their shortcuts.
+fn save_baseline(live: &Path, original: &Path) -> Result<()> {
+    if let Ok(mut graph) = graph::Graph::load(live) {
+        if graph.remove_dictionaries() {
+            return graph::write_plist(original, &Value::Dictionary(graph.root));
+        }
+    }
+    copy_atomic(live, original)
+}
+
+/// Save the workflow plist on first run, or replace a reset backup that is obsolete or that a
+/// reset would refuse as damaged (the latter is first kept as `info.plist.orig.damaged`).
 pub fn save_original(wf_dir: &Path) -> Result<()> {
     let _wf = graph::lock_workflow(wf_dir)?;
     let live = wf_dir.join("info.plist");
     let original = wf_dir.join("info.plist.orig");
     if !original.is_file() {
-        return copy_atomic(&live, &original);
+        return save_baseline(&live, &original);
     }
     // a failed read may pass, so only a backup that was read is ever replaced
     let Ok(bytes) = std::fs::read(&original) else {
@@ -83,24 +94,28 @@ pub fn save_original(wf_dir: &Path) -> Result<()> {
     let saved = Value::from_reader(std::io::Cursor::new(bytes))
         .ok()
         .and_then(Value::into_dictionary);
-    if saved
+    let owner = saved
         .as_ref()
-        .is_some_and(|saved| has_lookup_ui(saved) && !references_retired_runtime(saved))
-    {
+        .and_then(|saved| saved.get("bundleid")?.as_string());
+    let usable = owner.is_some()
+        && saved
+            .as_ref()
+            .is_some_and(|saved| has_required_graph(saved) == Some(true));
+    let old = |saved| !has_lookup_ui(saved) || references_retired_runtime(saved);
+    if usable && !saved.as_ref().is_some_and(old) {
         return Ok(());
     }
     let current = graph::Graph::load(&live)?;
     if current.has_object(graph::LOOKUP_UI)
-        && saved
-            .as_ref()
-            .is_none_or(|saved| saved.get("bundleid") == current.root.get("bundleid"))
+        && owner
+            .is_none_or(|id| current.root.get("bundleid").and_then(Value::as_string) == Some(id))
         && has_required_graph(&current.root) == Some(true)
         && !references_retired_runtime(&current.root)
     {
-        if saved.is_none() {
+        if !usable {
             copy_atomic(&original, &wf_dir.join("info.plist.orig.damaged"))?;
         }
-        copy_atomic(&live, &original)?;
+        save_baseline(&live, &original)?;
     }
     Ok(())
 }
@@ -254,6 +269,9 @@ fn has_required_graph(root: &Dictionary) -> Option<bool> {
 }
 
 #[cfg(test)]
+mod backup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -264,13 +282,13 @@ mod tests {
     }
 
     /// The edited workflow plist the tests start from.
-    const CHANGED: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string></dict></plist>";
+    pub(super) const CHANGED: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string></dict></plist>";
 
-    fn original() -> String {
+    pub(super) fn original() -> String {
         include_str!("../../info.plist").replace("mr.pennyworth.betterDicts", "com.example.bd")
     }
 
-    fn workflow_with_data(tag: &str) -> (PathBuf, PathBuf, DataDir) {
+    pub(super) fn workflow_with_data(tag: &str) -> (PathBuf, PathBuf, DataDir) {
         let root = tmp_root(tag);
         let wf = root.join("wf");
         let data_path = root.join(ALFRED_DATA_PARENT).join("com.example.bd");
@@ -470,26 +488,6 @@ mod tests {
         assert!(graph::Graph::load(&live)
             .unwrap()
             .has_object(graph::LOOKUP_UI));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn setup_replaces_a_backup_that_does_not_parse_and_keeps_a_copy() {
-        let (root, wf, _) = workflow_with_data("torn-backup");
-        let backup = wf.join("info.plist.orig");
-        let kept = wf.join("info.plist.orig.damaged");
-        let torn = &original()[..original().len() / 2];
-        for bad in ["", torn] {
-            // a live graph that could not be reset to never becomes the backup
-            std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
-            std::fs::write(&backup, bad).unwrap();
-            save_original(&wf).unwrap();
-            assert_eq!(std::fs::read_to_string(&backup).unwrap(), bad);
-            std::fs::write(wf.join("info.plist"), original()).unwrap();
-            save_original(&wf).unwrap();
-            assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
-            assert_eq!(std::fs::read_to_string(&kept).unwrap(), bad);
-        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

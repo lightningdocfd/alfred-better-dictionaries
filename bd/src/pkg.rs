@@ -14,6 +14,7 @@ use crate::store::{copy_atomic, sibling};
 use anyhow::{bail, Context, Result};
 use files::{keep_copy, remove_entry, replace_dir};
 use installed::find_installed;
+pub(crate) use objects::{connects_to, remove_objects};
 use patch::patched_plist;
 use plist::Value;
 use std::path::Path;
