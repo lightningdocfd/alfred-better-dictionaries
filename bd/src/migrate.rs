@@ -350,7 +350,8 @@ mod tests {
             index_ok(&data, "good"),
             "the second dictionary was still rebuilt"
         );
-        assert!(Job::Migrate.failed_path(&data).exists());
+        let why = crate::retry::recent_migrate_failure(&data);
+        assert!(why.is_some_and(|w| w.starts_with("bad: ")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

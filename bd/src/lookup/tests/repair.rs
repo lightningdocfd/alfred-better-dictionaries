@@ -499,6 +499,21 @@ fn defn_of(word: &str) -> String {
 }
 
 #[test]
+fn an_empty_upgrade_failure_marker_still_delays_the_retry() {
+    // what a full disk leaves
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    std::fs::write(Job::Migrate.failed_path(&data), "").unwrap();
+    assert!(crate::pack::needs_reimport(&data, "bad"));
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    assert!(titles(&v).iter().any(|t| t.ends_with("failed")));
+    assert!(started.borrow().is_empty());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
 fn an_upgrade_failure_another_bd_recorded_does_not_delay_the_rebuild() {
     let data = data_with_good_dict();
     add_broken_dict(&data);

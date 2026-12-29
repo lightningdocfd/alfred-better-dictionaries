@@ -12,14 +12,19 @@ const FAILED_BY: &str = concat!("bd ", env!("CARGO_PKG_VERSION"), ": ");
 
 /// Record why a migration failed.
 pub fn record_migrate_failure(data: &DataDir, why: &str) -> anyhow::Result<()> {
-    write_atomic(&Job::Migrate.failed_path(data), format!("{FAILED_BY}{why}"))
+    // not write_atomic: on a full disk this still leaves an empty marker, so lookups back off
+    std::fs::write(Job::Migrate.failed_path(data), format!("{FAILED_BY}{why}"))?;
+    Ok(())
 }
 
 /// Why a migration by this version failed, if it did so too recently to try again.
 pub fn recent_migrate_failure(data: &DataDir) -> Option<String> {
     let failed = Job::Migrate.failed_path(data);
     let text = std::fs::read_to_string(&failed).ok()?;
-    let why = text.strip_prefix(FAILED_BY)?;
+    let why = match text.as_str() {
+        "" => "The reason could not be recorded (is the disk full?)",
+        _ => text.strip_prefix(FAILED_BY)?,
+    };
     modified_within(&failed, MIGRATE_RETRY_SECS).then(|| why.trim().to_string())
 }
 
