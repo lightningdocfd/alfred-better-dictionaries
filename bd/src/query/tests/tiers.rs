@@ -157,3 +157,24 @@ fn a_part_of_the_query_beats_a_full_list_of_typo_matches() {
         hit("atrial flutter", T_PHRASE + 2)
     );
 }
+
+#[test]
+fn the_shortest_titles_past_the_prefix_scan_cap_are_ranked() {
+    // the scan's cap is filled by titles that sort before the short ones
+    let mut words: Vec<String> = (0..PREFIX_SCAN_CAP).map(|i| format!("sa{i:04}x")).collect();
+    // lengths are those of the folded title: 2, 3, 3 and 4 characters, then past the prefix
+    words.extend(["sz &amp; b", "s-é", "szz", "sz", "t"].map(String::from));
+    let docs: Vec<(&str, &str, &str)> = words.iter().map(|w| (w.as_str(), "", "x")).collect();
+    let (_d, ix) = build(&docs);
+    let r = ranked(&ix, "s");
+    assert_eq!(
+        r[..4],
+        [
+            hit("sz", T_PREFIX),
+            hit("s-é", T_PREFIX),
+            hit("szz", T_PREFIX),
+            hit("sz &amp; b", T_PREFIX)
+        ]
+    );
+    assert_eq!(r[4], hit("sa0000x", T_PREFIX));
+}

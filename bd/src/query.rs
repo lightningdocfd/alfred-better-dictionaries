@@ -167,6 +167,14 @@ fn classify(ix: &Index, doc: u32, qt: &[String], qn: &str) -> u64 {
     mk_key(tier, tn.chars().count(), doc)
 }
 
+/// Characters in `fold_key(title)`, counted without building it for a plain title.
+fn key_chars(title: &str) -> usize {
+    match ascii_words(title) {
+        Some(words) => words.map(|w| w.len() + 1).sum::<usize>().saturating_sub(1),
+        None => fold_key(title).chars().count(),
+    }
+}
+
 /// Sorted, de-duplicated docs for one query word as `(doc, in_title)`.
 fn head_docs(t: &Terms<'_>, tok: &str, prefix: bool) -> Vec<(u32, bool)> {
     let (lo, hi) = if prefix {
@@ -286,6 +294,19 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
         i += 1;
         scanned += 1;
+    }
+    // Past the cap only the length of a title can still earn it a row (exact titles sort first,
+    // inflected forms are found in B), so the shortest of the rest are picked without classifying
+    // every one.
+    if scanned == PREFIX_SCAN_CAP {
+        let mut rest: Vec<(usize, u32)> = (i..ix.title_prefix_end(&qn))
+            .map(|i| ix.sorted_doc(i))
+            .map(|doc| (key_chars(ix.doc(doc).title), doc))
+            .collect();
+        rest.sort_unstable();
+        for (_, doc) in rest.into_iter().take(limit) {
+            put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
+        }
     }
 
     // B. every query word is a word of the title/forms.

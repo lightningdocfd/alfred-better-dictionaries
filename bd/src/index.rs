@@ -306,10 +306,20 @@ impl Index {
 
     /// First position in title order whose folded title is >= `key`.
     pub fn title_lower_bound(&self, key: &str) -> usize {
+        self.title_partition(|title| title < key)
+    }
+
+    /// Position in title order just past the folded titles that start with `prefix`.
+    pub fn title_prefix_end(&self, prefix: &str) -> usize {
+        self.title_partition(|title| title < prefix || title.starts_with(prefix))
+    }
+
+    /// First position in title order whose folded title is not `before`.
+    fn title_partition(&self, before: impl Fn(&str) -> bool) -> usize {
         let (mut lo, mut hi) = (0, self.n);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if fold_key(self.doc(self.sorted_doc(mid)).title).as_str() < key {
+            if before(&fold_key(self.doc(self.sorted_doc(mid)).title)) {
                 lo = mid + 1;
             } else {
                 hi = mid;
