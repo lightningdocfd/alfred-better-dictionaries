@@ -1,6 +1,6 @@
 //! First-run setup and the rebuild of indexes that do not open or turn out damaged.
 use super::*;
-use crate::lookup::repair::{DAMAGED, STATUS_FRESH_SECS};
+use crate::lookup::repair::{attach_repair_notice, Cause, Repair, DAMAGED, STATUS_FRESH_SECS};
 use crate::retry::MIGRATE_RETRY_SECS;
 
 #[test]
@@ -30,6 +30,144 @@ fn an_index_found_damaged_while_searching_is_rebuilt_at_once() {
     let v = search_dict_with(&data, &data.file("wf"), "good", "word", &spawn, &panics).unwrap();
     assert_eq!(titles(&v), [DAMAGED.0]);
     assert_eq!(*started.borrow(), [Job::Migrate, Job::Migrate]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_discarded_index_is_rebuilt_despite_another_dictionarys_failure_or_crash() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    let failed = |data: &DataDir| {
+        crate::retry::record_migrate_failure(data, "other-book: boom").unwrap();
+    };
+    let crashed = |data: &DataDir| crate::retry::start_migration(data).unwrap();
+    // the other dictionary may itself still be waiting for that upgrade
+    let still_broken = |data: &DataDir| {
+        add_broken_dict(data);
+        failed(data);
+    };
+    let held_back: [&dyn Fn(&DataDir); 3] = [&failed, &crashed, &still_broken];
+    for hold_back in held_back {
+        for keyword in [false, true] {
+            let data = data_with_good_dict();
+            hold_back(&data);
+            let started = RefCell::new(vec![]);
+            let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+            let wf = data.file("wf");
+            let v = if keyword {
+                search_dict_with(&data, &wf, "good", "word", &spawn, &panics)
+            } else {
+                lookup_with(&data, &wf, "word", &spawn, &panics)
+            }
+            .unwrap();
+            assert!(titles(&v).contains(&DAMAGED.0.to_string()), "{v}");
+            assert!(!v.to_string().contains("failed"), "{v}");
+            assert!(!data.index("good").exists());
+            assert_eq!(*started.borrow(), [Job::Migrate]);
+            std::fs::remove_dir_all(data.path()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_rebuild_of_a_discarded_index_that_fails_backs_off() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    let data = data_with_good_dict();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    lookup_with(&data, &data.file("wf"), "word", &spawn, &panics).unwrap();
+    crate::retry::record_migrate_failure(&data, "good: disk full").unwrap();
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &panics).unwrap();
+    assert!(v.to_string().contains("good: disk full"), "{v}");
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_dictionary_the_failure_does_not_name_is_not_held_back_by_it() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    for keyword in [false, true] {
+        let data = data_with_good_dict();
+        add_broken_dict(&data);
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+        let wf = data.file("wf");
+        let look = |search: Search<'_>| {
+            if keyword {
+                search_dict_with(&data, &wf, "good", "word", &spawn, search).unwrap()
+            } else {
+                lookup_with(&data, &wf, "word", &spawn, search).unwrap()
+            }
+        };
+        // the migration started for the other one passes `good` before its index is discarded
+        lookup_with(&data, &wf, "word", &spawn, &panics).unwrap();
+        assert!(!data.index("good").exists());
+        crate::retry::record_migrate_failure(&data, "bad: boom").unwrap();
+        started.borrow_mut().clear();
+        let v = look(&query::search);
+        assert_eq!(*started.borrow(), [Job::Migrate], "{v}");
+        // once the failure covers it too, it waits
+        crate::retry::record_migrate_failure(&data, "bad: boom; good: full").unwrap();
+        started.borrow_mut().clear();
+        let v = look(&query::search);
+        assert!(started.borrow().is_empty(), "{v}");
+        assert!(v.to_string().contains("good: full"), "{v}");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+}
+
+#[test]
+fn a_crash_after_the_migration_passed_a_discarded_index_allows_one_more_run() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    let data = data_with_good_dict();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let wf = data.file("wf");
+    let again = || {
+        started.borrow_mut().clear();
+        lookup_with(&data, &wf, "word", &spawn, &query::search).unwrap()
+    };
+    lookup_with(&data, &wf, "word", &spawn, &panics).unwrap();
+    // the running migration had passed it, then crashed on another
+    crate::retry::start_migration(&data).unwrap();
+    let v = again();
+    assert_eq!(*started.borrow(), [Job::Migrate], "{v}");
+    let v = again();
+    assert_eq!(
+        *started.borrow(),
+        [Job::Migrate],
+        "a lost spawn is retried: {v}"
+    );
+    // a worker that starts clears the mark
+    crate::retry::clear_rebuild(&data, "good");
+    let v = again();
+    assert!(started.borrow().is_empty(), "{v}");
+    // a migration that reaches the dictionary leaves nothing to allow
+    crate::retry::end_migration(&data);
+    lookup_with(&data, &wf, "word", &spawn, &query::search).unwrap();
+    crate::migrate::run(&data, &wf, crate::migrate::Backup::Keep).unwrap();
+    pack_and_index(&data, "good", vec![("word".into(), vec![defn_of("word")])]).unwrap();
+    lookup_with(&data, &wf, "word", &spawn, &panics).unwrap();
+    crate::migrate::run(&data, &wf, crate::migrate::Backup::Keep).unwrap();
+    std::fs::remove_file(data.index("good")).unwrap();
+    crate::retry::start_migration(&data).unwrap();
+    let v = again();
+    assert!(started.borrow().is_empty(), "{v}");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn another_dictionarys_failure_does_not_call_for_a_reimport() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    pack_and_index(&data, "bad", vec![("word".into(), vec![defn_of("word")])]).unwrap();
+    std::fs::remove_file(data.index("good")).unwrap();
+    let needs = |why: &str| {
+        crate::retry::record_migrate_failure(&data, why).unwrap();
+        crate::pack::needs_reimport(&data, "good")
+    };
+    assert!(!needs("bad: boom"));
+    assert!(needs("bad: boom; good: full"));
+    assert!(needs("disk full"), "it names no dictionary");
     std::fs::remove_dir_all(data.path()).unwrap();
 }
 
@@ -162,7 +300,7 @@ fn a_new_index_published_since_the_damaged_one_was_opened_is_kept() {
 fn a_recent_upgrade_failure_is_shown_not_retried() {
     let data = data_with_good_dict();
     add_broken_dict(&data);
-    std::fs::write(Job::Migrate.failed_path(&data), "disk full").unwrap();
+    crate::retry::record_migrate_failure(&data, "disk full").unwrap();
     let started = RefCell::new(vec![]);
     let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
     let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
@@ -188,6 +326,64 @@ fn a_recent_upgrade_failure_is_shown_not_retried() {
         .unwrap()
         .contains(".dict-import"));
     std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_setup_failure_whose_reason_could_not_be_saved_still_says_something() {
+    // what a full disk leaves
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "").unwrap();
+    std::fs::write(data.file("setup.tried"), "0").unwrap();
+    let spawn = |_: &DataDir, _: Job| {};
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(
+        v["items"][0]["subtitle"],
+        "The reason could not be recorded (is the disk full?)"
+    );
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_empty_setup_failure_is_shown_even_when_a_retry_is_due() {
+    // a full disk cannot write setup.tried either, so a retry is always due
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(
+        v["items"][0]["subtitle"],
+        "The reason could not be recorded (is the disk full?)"
+    );
+    assert_eq!(v["rerun"], 1, "the retry's results appear by themselves");
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_setup_failure_whose_attempt_could_not_be_recorded_is_shown() {
+    // a disk that filled after an earlier failure: replacing setup.failed frees the room for the
+    // new reason, but setup.tried stays as it was, or was never written
+    let data = temp();
+    std::fs::write(Job::Setup.failed_path(&data), "no space left\n").unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = first_run(&data, &[], &spawn).unwrap();
+    assert_eq!(v["items"][0]["subtitle"], "no space left");
+    assert_eq!(v["rerun"], 1);
+    assert_eq!(*started.borrow(), [Job::Setup]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn an_upgrade_failure_without_a_reason_still_says_something() {
+    let mut v = serde_json::json!({"items": []});
+    attach_repair_notice(&mut v, Repair::Failed(String::new()), Cause::Upgrade, None);
+    let subtitle = v["items"][0]["subtitle"].as_str().unwrap();
+    assert!(
+        subtitle.starts_with("The reason could not be recorded (is the disk full?). Details"),
+        "{subtitle}"
+    );
 }
 
 #[test]
@@ -229,12 +425,14 @@ fn a_failed_setup_says_why_until_it_may_be_tried_again() {
     assert!(started.borrow().is_empty());
     // two minutes on, it is retried for someone with nothing to search, not for someone who has
     let earlier = SystemTime::now() - Duration::from_secs(120);
-    File::options()
-        .write(true)
-        .open(&tried)
-        .unwrap()
-        .set_modified(earlier)
-        .unwrap();
+    for marker in [&tried, &Job::Setup.failed_path(&data)] {
+        File::options()
+            .write(true)
+            .open(marker)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+    }
     let other = DictRef {
         title: "Other".into(),
         id: "other".into(),
@@ -472,9 +670,13 @@ fn an_index_pointing_at_the_wrong_definition_is_rebuilt_from_a_sound_pack() {
     b.finish(data.index("good")).unwrap();
     let started = RefCell::new(vec![]);
     let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    // another dictionary's recent failure does not hold this rebuild back
+    crate::retry::record_migrate_failure(&data, "other-book: boom").unwrap();
     lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
     assert!(!data.index("good").exists());
     assert_eq!(*started.borrow(), [Job::Migrate]);
+    // the migration just started clears the old marker, which `needs_reimport` also reads
+    std::fs::remove_file(Job::Migrate.failed_path(&data)).unwrap();
     assert!(!crate::pack::needs_reimport(&data, "good"));
     std::fs::remove_dir_all(data.path()).unwrap();
 }
