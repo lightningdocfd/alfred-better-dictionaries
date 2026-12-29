@@ -602,13 +602,13 @@ EOF</string>
 		</dict>
 	</array>
 	<key>readme</key>
-	<string>Better Dictionaries requires Alfred 6 with Powerpack.
+	<string>Better Dictionaries requires Alfred 6 with Powerpack, on an Apple silicon Mac.
 
 Type `lookup` in Alfred and press Return to open the search window. You can type your query after the keyword or in the window. Use ↑ and ↓ to select a result and read its definition in the preview. Press ↩ to open it in your browser or ⌘↩ to hear its pronunciation when available. Use ⌘1 through ⌘9 to select a result by number.
 
-The first lookup imports the built-in dictionary and thesaurus in the background. Use `.dict-import` to add other macOS dictionaries. Each dictionary added this way gets its own keyword, hotkey and fallback objects in the workflow editor. Set a keyword or hotkey there to search that dictionary on its own.
+The first lookup imports the built-in dictionary and thesaurus in the background. Both must first be downloaded in Dictionary.app (Settings). If one is missing, the other is imported and setup tries again later. Use `.dict-import` to add other macOS dictionaries. Each dictionary added this way gets its own keyword, hotkey and fallback objects in the workflow editor. Set a keyword or hotkey there to search that dictionary on its own.
 
-Prefix a combined query with `d:` for dictionaries or `t:` for thesauri. Use `.dict-css` to edit the definition stylesheet.
+Prefix a combined query with `d:` for dictionaries or `t:` for Apple's thesauri. Third-party books, thesauri included, count as dictionaries. Use `.dict-css` to edit the definition stylesheet.
 
 Icon credits: icon8 and flaticon.</string>
 	<key>uidata</key>
