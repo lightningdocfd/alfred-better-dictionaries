@@ -1,4 +1,5 @@
 //! Alfred workflow graph editing (port of WorkflowGraph.py), and the one way `bd` writes a plist.
+use crate::pkg::{connects_to, remove_objects};
 use crate::store::{lock_exclusive, write_atomic_with, Durability};
 use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
@@ -210,6 +211,48 @@ impl Graph {
             self.connect(&uid, LOOKUP_UI, 0, None)?;
         }
         Ok(true)
+    }
+
+    /// Remove every dictionary's argument, with the triggers and junctions that only led to one.
+    /// Returns whether there was anything to remove.
+    pub fn remove_dictionaries(&mut self) -> bool {
+        let mut removed: Vec<String> = objects(&self.root)
+            // an empty id is the combined lookup, and a `{var:…}` one names no import
+            .filter(|o| dictionary_id(o).is_some_and(|id| !id.is_empty() && !id.contains('{')))
+            .filter_map(|o| Some(o.get("uid")?.as_string()?.to_owned()))
+            .collect();
+        if removed.is_empty() {
+            return false;
+        }
+        let gone =
+            |edge: &Value, removed: &[String]| removed.iter().any(|uid| connects_to(edge, uid));
+        loop {
+            let conns = self.root.get("connections").and_then(Value::as_dictionary);
+            let more: Vec<String> = objects(&self.root)
+                .filter(|o| {
+                    o.get("type").and_then(Value::as_string).is_some_and(|t| {
+                        t == KEYWORD
+                            || t.starts_with("alfred.workflow.trigger.")
+                            || t == "alfred.workflow.utility.junction"
+                    })
+                })
+                .filter_map(|o| o.get("uid")?.as_string())
+                .filter(|uid| !removed.iter().any(|r| r == uid))
+                .filter(|uid| {
+                    conns
+                        .and_then(|c| c.get(uid)?.as_array())
+                        .is_some_and(|e| !e.is_empty() && e.iter().all(|e| gone(e, &removed)))
+                })
+                .map(str::to_owned)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            removed.extend(more);
+        }
+        let removed: Vec<&str> = removed.iter().map(String::as_str).collect();
+        remove_objects(&mut self.root, &removed);
+        true
     }
 
     fn arr(&mut self, key: &str) -> Result<&mut Vec<Value>> {
