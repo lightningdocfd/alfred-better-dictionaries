@@ -197,7 +197,14 @@ fn all_match(qt: &[String], toks: &[String]) -> bool {
 
 /// True if the query is one whole inflected form (`sons-in-law`), not just a word inside one.
 fn is_form(forms: &str, qt: &[String]) -> bool {
-    forms.split(", ").any(|f| tokens(f) == qt)
+    forms.split(", ").any(|f| match ascii_words(f) {
+        Some(mut words) => {
+            qt.iter()
+                .all(|q| words.next().is_some_and(|w| w.eq_ignore_ascii_case(q)))
+                && words.next().is_none()
+        }
+        None => tokens(f) == qt,
+    })
 }
 
 /// Tier a document earns for the query (whatever route found it). `whole` is every word of the
@@ -219,6 +226,45 @@ fn classify(ix: &Index, doc: u32, whole: &[String], qt: &[String], qn: &str, typ
         T_HEAD_WORDS
     };
     mk_key(tier, tn.chars().count(), doc)
+}
+
+/// Characters in `fold_key(title)`, counted without building it for a plain title.
+fn key_chars(title: &str) -> usize {
+    match ascii_words(title) {
+        Some(words) => words.map(|w| w.len() + 1).sum::<usize>().saturating_sub(1),
+        None => fold_key(title).chars().count(),
+    }
+}
+
+/// The best `limit` of `docs`, all of whose titles start with `qn`, as `(doc, key)`: the key
+/// `classify` would give, tokenizing only titles as long as the query.
+fn top_past_cap(
+    ix: &Index,
+    docs: impl Iterator<Item = u32>,
+    whole: &[String],
+    qt: &[String],
+    qn: &str,
+    typed: &str,
+    limit: usize,
+) -> impl Iterator<Item = (u32, u64)> {
+    let exact_chars = qn.chars().count();
+    let mut top: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
+    for doc in docs {
+        let d = ix.doc(doc);
+        let chars = key_chars(d.title);
+        let key = if chars == exact_chars {
+            classify(ix, doc, whole, qt, qn, typed)
+        } else if is_form(d.forms, whole) {
+            mk_key(T_FORM, chars, doc)
+        } else {
+            mk_key(T_PREFIX, chars, doc)
+        };
+        top.push(Reverse((key, doc)));
+        if top.len() > limit {
+            top.pop();
+        }
+    }
+    top.into_iter().map(|Reverse((key, doc))| (doc, key))
 }
 
 /// Sorted, de-duplicated docs for one query word as `(doc, in_title)`.
@@ -398,6 +444,16 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         );
         i += 1;
         scanned += 1;
+    }
+    // Past the cap, only exact titles and recorded forms can outrank shorter titles; enough
+    // ones spelled as typed from the scan (equal ones by doc id) leave nothing to find.
+    let top_spelled = mk_exact_key(2, 0) >> 32;
+    let exact = best.values().filter(|&&k| k >> 32 == top_spelled).count();
+    if scanned == PREFIX_SCAN_CAP && exact < limit {
+        let rest = (i..ix.title_prefix_end(&qn)).map(|i| ix.sorted_doc(i));
+        for (doc, key) in top_past_cap(ix, rest, &whole, qt, &qn, &typed, limit) {
+            put(ix, &mut best, doc, key);
+        }
     }
 
     // B. every query word is a word of the title/forms.
