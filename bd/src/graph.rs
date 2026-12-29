@@ -55,6 +55,8 @@ pub fn legacy_search_id(script: &str) -> Option<&str> {
 pub const KEYWORD: &str = "alfred.workflow.input.keyword";
 pub const SCRIPT_FILTER: &str = "alfred.workflow.input.scriptfilter";
 pub const ARGUMENT: &str = "alfred.workflow.utility.argument";
+pub const HOTKEY: &str = "alfred.workflow.trigger.hotkey";
+pub const FALLBACK: &str = "alfred.workflow.trigger.fallback";
 
 #[derive(Debug)]
 pub struct Graph {
@@ -137,6 +139,10 @@ impl Graph {
     }
 
     fn connects_to_ui(&self, uid: &str) -> bool {
+        self.destinations(uid).any(|dst| dst == LOOKUP_UI)
+    }
+
+    fn destinations<'a>(&'a self, uid: &str) -> impl Iterator<Item = &'a str> {
         self.root
             .get("connections")
             .and_then(Value::as_dictionary)
@@ -144,7 +150,7 @@ impl Graph {
             .into_iter()
             .flatten()
             .filter_map(Value::as_dictionary)
-            .any(|edge| edge.get("destinationuid").and_then(Value::as_string) == Some(LOOKUP_UI))
+            .filter_map(|edge| edge.get("destinationuid")?.as_string())
     }
 
     /// Restore an existing dictionary argument's connection to the shared UI.
@@ -157,6 +163,41 @@ impl Graph {
             self.connect(&uid, LOOKUP_UI, 0, None)?;
         }
         Ok(true)
+    }
+
+    /// Generated objects of type `kind`, noted with the dictionary's `name`, that lead nowhere: the
+    /// triggers left behind when their argument was deleted.
+    pub fn orphaned_triggers(&self, kind: &str, name: &str) -> Vec<String> {
+        objects(&self.root)
+            .filter(|o| o.get("type").and_then(Value::as_string) == Some(kind))
+            .filter_map(|o| o.get("uid")?.as_string())
+            .filter(|uid| {
+                self.ui(uid).is_some_and(|ui| {
+                    ui.contains_key("noexport")
+                        && ui.get("note").and_then(Value::as_string) == Some(name)
+                }) && !self.destinations(uid).any(|dst| self.has_object(dst))
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Make `dst` the only destination of `src`, replacing edges to deleted objects.
+    pub fn reconnect(&mut self, src: &str, dst: &str) -> Result<()> {
+        self.dict("connections")?.remove(src);
+        self.connect(src, dst, 0, None)
+    }
+
+    /// The canvas row of an object.
+    pub fn ypos(&self, uid: &str) -> Option<i64> {
+        self.ui(uid)?.get("ypos")?.as_signed_integer()
+    }
+
+    fn ui(&self, uid: &str) -> Option<&Dictionary> {
+        self.root
+            .get("uidata")?
+            .as_dictionary()?
+            .get(uid)?
+            .as_dictionary()
     }
 
     fn arr(&mut self, key: &str) -> Result<&mut Vec<Value>> {
@@ -243,16 +284,11 @@ impl Graph {
             ("modsmode", i(0)),
             ("relatedAppsMode", i(0)),
         ]);
-        self.add_object("alfred.workflow.trigger.hotkey", 2, Some(c), Some(note))
+        self.add_object(HOTKEY, 2, Some(c), Some(note))
     }
 
     pub fn new_fallback(&mut self, note: &str, title: &str) -> Result<String> {
-        self.add_object(
-            "alfred.workflow.trigger.fallback",
-            1,
-            Some(d(vec![("text", s(title))])),
-            Some(note),
-        )
+        self.add_object(FALLBACK, 1, Some(d(vec![("text", s(title))])), Some(note))
     }
 
     #[cfg(test)]

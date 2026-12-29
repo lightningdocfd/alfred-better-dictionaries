@@ -89,19 +89,26 @@ fn import_with_paths(
         register_import(data, &name, &id, &source, may_claim, publish)
     })?;
 
+    let mut repaired = false;
     if objects == Objects::Create {
         // two imports at once must not both load, edit and save the same plist
         let _wf_lock = graph::lock_workflow(wf_dir)?;
         if let Some(wf) = with_workflow_objects(&wf_dir.join("info.plist"), &name, &id)? {
             wf.save()?;
+            repaired = !added;
         }
     }
     let (title, detail) = if added {
         (format!("Imported {name}"), format!("{n} entries"))
     } else {
+        let state = if repaired {
+            "repaired its search"
+        } else {
+            "already in the workflow"
+        };
         (
             format!("Re-imported {name}"),
-            format!("{n} entries (already in the workflow)"),
+            format!("{n} entries ({state})"),
         )
     };
     let detail = match skipped {
@@ -122,7 +129,7 @@ fn with_workflow_objects(plist: &Path, name: &str, id: &str) -> Result<Option<Gr
     Ok(Some(wf))
 }
 
-/// Repair the existing argument or add the triggers and wiring for one dictionary.
+/// Repair the existing argument, or add one and wire the dictionary's triggers to it.
 fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
     for (uid, what) in [
         (graph::LOOKUP_UI, "lookup interface"),
@@ -137,12 +144,27 @@ fn add_workflow_objects(wf: &mut Graph, name: &str, id: &str) -> Result<()> {
     if wf.repair_dictionary_argument(id)? {
         return Ok(());
     }
+    // an argument deleted by hand leaves its triggers, with the user's keyword and hotkey on them
+    let kinds = [graph::KEYWORD, graph::HOTKEY, graph::FALLBACK];
+    let orphans = kinds.map(|kind| wf.orphaned_triggers(kind, name));
     let title = format!("search {name}");
-    let (argument, y) = wf.add_dictionary_argument(id)?;
-    let keyword = wf.new_keyword(&title, name)?;
-    let hotkey = wf.new_hotkey(name)?;
-    let fallback = wf.new_fallback(name, &title)?;
-    for (uid, x) in [(hotkey, 30), (fallback, 200), (keyword, 370)] {
+    let (argument, mut y) = wf.add_dictionary_argument(id)?;
+    if let Some(row) = orphans.iter().flatten().find_map(|uid| wf.ypos(uid)) {
+        y = row;
+        wf.set_pos(&argument, "ypos", y)?;
+    }
+    for (kind, old) in kinds.into_iter().zip(orphans) {
+        if !old.is_empty() {
+            for uid in old {
+                wf.reconnect(&uid, &argument)?;
+            }
+            continue;
+        }
+        let (uid, x) = match kind {
+            graph::KEYWORD => (wf.new_keyword(&title, name)?, 370),
+            graph::HOTKEY => (wf.new_hotkey(name)?, 30),
+            _ => (wf.new_fallback(name, &title)?, 200),
+        };
         wf.set_pos(&uid, "xpos", x)?;
         wf.set_pos(&uid, "ypos", y)?;
         wf.connect(&uid, &argument, 0, None)?;
@@ -389,6 +411,72 @@ mod tests {
             "ids match whole, not by suffix"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn repairing_a_deleted_argument_keeps_the_users_triggers() {
+        let root = template_in_tmp("orphaned-triggers");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let a = book(&root, "A.dictionary", Some("x.a"), "Crash Book");
+        let plist = root.join("info.plist");
+        import(&data, &root, &a, Objects::Create).unwrap();
+        // delete the argument as Alfred does, and set a keyword on the generated input
+        let mut wf = Graph::load(&plist).unwrap();
+        let of_type = |wf: &Graph, kind: &str| -> Vec<String> {
+            graph::objects(&wf.root)
+                .filter(|o| o["type"].as_string() == Some(kind))
+                .filter_map(|o| Some(o["uid"].as_string()?.to_owned()))
+                .filter(|uid| {
+                    let ui = wf.root["uidata"].as_dictionary().unwrap().get(uid);
+                    ui.and_then(plist::Value::as_dictionary)
+                        .is_some_and(|ui| ui.contains_key("noexport"))
+                })
+                .collect()
+        };
+        let kinds = [graph::KEYWORD, graph::HOTKEY, graph::FALLBACK];
+        let before = kinds.map(|kind| of_type(&wf, kind));
+        let argument = of_type(&wf, graph::ARGUMENT).remove(0);
+        for object in wf.root.get_mut("objects").unwrap().as_array_mut().unwrap() {
+            let object = object.as_dictionary_mut().unwrap();
+            if object["uid"].as_string() == Some(before[0][0].as_str()) {
+                let config = object.get_mut("config").unwrap();
+                let config = config.as_dictionary_mut().unwrap();
+                config.insert("keyword".into(), "cb".into());
+            }
+        }
+        let objects = wf.root.get_mut("objects").unwrap().as_array_mut().unwrap();
+        objects
+            .retain(|o| o.as_dictionary().unwrap()["uid"].as_string() != Some(argument.as_str()));
+        for key in ["uidata", "connections"] {
+            let map = wf.root.get_mut(key).unwrap().as_dictionary_mut().unwrap();
+            map.remove(&argument);
+        }
+        // one trigger keeps a dangling edge, the others none, as a re-install could leave them
+        for uid in [&before[0][0], &before[1][0]] {
+            let map = wf.root.get_mut("connections").unwrap();
+            map.as_dictionary_mut().unwrap().remove(uid);
+        }
+        wf.save().unwrap();
+
+        let line = import(&data, &root, &a, Objects::Create).unwrap();
+        assert!(line.contains("repaired its search"), "{line}");
+        let wf = Graph::load(&plist).unwrap();
+        assert!(wf.has_search_for("x-a"));
+        assert_eq!(kinds.map(|kind| of_type(&wf, kind)), before);
+        let argument = of_type(&wf, graph::ARGUMENT).remove(0);
+        for uid in before.iter().flatten() {
+            let edges = wf.root["connections"].as_dictionary().unwrap()[uid]
+                .as_array()
+                .unwrap();
+            assert_eq!(edges.len(), 1);
+            let edge = edges[0].as_dictionary().unwrap();
+            assert_eq!(edge["destinationuid"].as_string(), Some(argument.as_str()));
+        }
+        let saved = std::fs::read(&plist).unwrap();
+        let line = import(&data, &root, &a, Objects::Create).unwrap();
+        assert!(line.contains("already in the workflow"), "{line}");
+        assert_eq!(std::fs::read(&plist).unwrap(), saved);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Rewrite a test bundle's `Info.plist` without its identifier, or with another.
