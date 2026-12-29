@@ -3,10 +3,10 @@ use super::*;
 use crate::graph::{self, Graph};
 
 #[test]
-fn patching_an_installed_plist_takes_the_release_version_and_author() {
+fn patching_an_installed_plist_takes_the_release_metadata() {
     let fields = |v: &str| {
         plist(&format!(
-                "<dict><key>objects</key><array/><key>uidata</key><dict/><key>connections</key><dict/><key>version</key><string>{v}</string><key>createdby</key><string>{v}-author</string><key>webaddress</key><string>{v}-site</string></dict>"
+                "<dict><key>objects</key><array/><key>uidata</key><dict/><key>connections</key><dict/><key>version</key><string>{v}</string><key>createdby</key><string>{v}-author</string><key>webaddress</key><string>{v}-site</string><key>readme</key><string>{v}-readme</string><key>description</key><string>{v}-description</string></dict>"
             ))
     };
     let path = std::env::temp_dir().join(format!("bd-patch-{}.plist", uuid::Uuid::new_v4()));
@@ -18,6 +18,8 @@ fn patching_an_installed_plist_takes_the_release_version_and_author() {
     assert_eq!(got["version"].as_string(), Some("new"));
     assert_eq!(got["createdby"].as_string(), Some("new-author"));
     assert_eq!(got["webaddress"].as_string(), Some("new-site"));
+    assert_eq!(got["readme"].as_string(), Some("new-readme"));
+    assert_eq!(got["description"].as_string(), Some("new-description"));
 }
 
 #[test]
