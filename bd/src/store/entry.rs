@@ -1,11 +1,8 @@
 //! What a registry entry records about the bundle last imported into it, and which entry a
 //! bundle is.
 
-use super::{read_registry, DataDir};
 use crate::dict;
-use anyhow::Result;
 use serde_json::{json, Value};
-use std::path::Path;
 
 /// The title to show for an entry. The registry holds the name as the bundle writes it, which
 /// is what `bd`, old or new, matches on, so it is cleaned on the way out; `display` stands in for
@@ -29,32 +26,4 @@ pub(super) fn record(item: &mut Value, written: &str, name: &str, source: &str) 
         fields.remove("display");
     }
     *item != before
-}
-
-/// The storage id for the bundle at `path`: [`dict::id_of`], except that a bundle without an
-/// identifier keeps the shared `dict` entry an earlier import of it made.
-pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
-    if dict::is_unidentified(info) {
-        let registry = read_registry(data)?;
-        let legacy = registry["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["arg"] == dict::UNIDENTIFIED_ID);
-        if let Some(item) = legacy {
-            let same = match item["source"].as_str() {
-                // with no source the name is all there is, and a blank one names nothing
-                None => item["title"].as_str().is_some_and(|t| {
-                    dict::clean_name(t).is_some() && t == dict::written_name_of(info)
-                }),
-                Some(s) => {
-                    s == dict::source_of(info, path)? || dict::is_earlier_source(info, path, s)
-                }
-            };
-            if same {
-                return Ok(dict::UNIDENTIFIED_ID.to_string());
-            }
-        }
-    }
-    Ok(dict::id_of(info, path))
 }

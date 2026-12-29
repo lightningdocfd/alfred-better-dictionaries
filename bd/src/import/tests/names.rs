@@ -83,18 +83,20 @@ fn names_that_only_look_alike_do_not_take_over_an_entry() {
     ] {
         let root = template_in_tmp("alike");
         let data = DataDir::create(root.join("data")).unwrap();
-        let a = displayed(&root, "A.dictionary", Some("x.a"), first);
+        let a = displayed(&root, "A.dictionary", None, first);
         import(&data, &root, &a, Objects::Skip).unwrap();
         std::fs::remove_dir_all(&a).unwrap();
         let before = titles(&data);
-        let b = displayed(&root, "B.dictionary", Some("x.a"), second);
-        let err = import(&data, &root, &b, Objects::Skip).unwrap_err();
-        assert!(err.to_string().contains("already used"), "{err:#}");
-        assert_eq!(titles(&data), before);
+        let b = displayed(&root, "B.dictionary", None, second);
+        // a new edition with an identifier may change its name; without one only the name tells
+        import(&data, &root, &b, Objects::Skip).unwrap();
+        let after = titles(&data);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], before[0]);
         // the same name as written is still the same dictionary in a renamed folder
-        let c = displayed(&root, "C.dictionary", Some("x.a"), first);
+        let c = displayed(&root, "C.dictionary", None, first);
         import(&data, &root, &c, Objects::Skip).unwrap();
-        assert_eq!(titles(&data), before);
+        assert_eq!(titles(&data), after);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
