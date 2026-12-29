@@ -3,5 +3,7 @@
 # that still runs the script (one `upgrade` did not patch).
 set -euo pipefail
 cd "$(dirname "$0")"
-[ -e .setup-ok ] || { ./setup.sh >/dev/null 2>&1 && touch .setup-ok; } || true
-exec ./bd lookup "$1"
+if [ ! -e .setup-ok ] && ./setup.sh >/dev/null 2>&1; then
+  touch .setup-ok || true
+fi
+exec ./bd lookup "${1:-}"

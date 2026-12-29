@@ -164,6 +164,37 @@ esac"#,
     assert!(!t.0.join("quarantine").exists());
 }
 
+#[test]
+fn the_legacy_scripts_still_run_bd_without_a_marker_or_arguments() {
+    let lookup = include_str!("../../../../lookup.sh");
+    let search = include_str!("../../../../search.sh");
+    for (script, setup, args, expected) in [
+        (lookup, "exit 0", vec!["a b"], "<lookup><a b>"),
+        (lookup, "exit 1", vec!["retry"], "<lookup><retry>"),
+        (lookup, "exit 0", vec![], "<lookup><>"),
+        (search, "exit 0", vec!["a b", "id"], "<search><id><a b>"),
+        (search, "exit 0", vec!["a b"], "<search><><a b>"),
+        (search, "exit 0", vec![], "<search><><>"),
+    ] {
+        let t = Tmp::new();
+        let bin = t.0.join("path");
+        std::fs::create_dir(&bin).unwrap();
+        write_program(&bin.join("xattr"), "exit 1");
+        write_program(&bin.join("touch"), "exit 1");
+        write_program(&t.0.join("setup.sh"), setup);
+        write_program(&t.0.join("bd"), r#"printf '<%s>' "$@""#);
+        std::fs::write(t.0.join("legacy.sh"), script).unwrap();
+        let out = run_bash(&t.0, &[&["legacy.sh"], args.as_slice()].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        assert!(!t.0.join(".setup-ok").exists());
+    }
+}
+
 /// Run the script of object `uid` of the shipped plist `times` times, as Alfred would, in a
 /// folder whose `bd` is `bd`. Returns what the last run printed and the calls made: `setup`,
 /// or `bd` with its argument count and each argument.

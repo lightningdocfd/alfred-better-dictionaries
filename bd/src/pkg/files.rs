@@ -59,21 +59,44 @@ pub(super) fn replace_dir(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn swap_dir(new: &Path, to: &Path, _old: &Path) -> std::io::Result<()> {
+fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let new = std::ffi::CString::new(new.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let from = std::ffi::CString::new(new.as_os_str().as_bytes())?;
+    let dest = std::ffi::CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: Both paths are valid NUL-terminated strings.
-    let status = unsafe { libc::renamex_np(new.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
-    if status == 0 {
+    let status = unsafe { libc::renamex_np(from.as_ptr(), dest.as_ptr(), libc::RENAME_SWAP) };
+    let swapped = if status == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
-    }
+    };
+    or_two_renames(swapped, new, to, old)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
+use two_renames as swap_dir;
+
+/// Fall back to two renames when the volume cannot swap (exFAT, SMB and the like).
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn or_two_renames(
+    swapped: std::io::Result<()>,
+    new: &Path,
+    to: &Path,
+    old: &Path,
+) -> std::io::Result<()> {
+    // ENOTSUP is what renamex_np(2) documents; EOPNOTSUPP is a separate errno on Darwin (the
+    // same one on Linux, so not an or-pattern); EINVAL covers a rejected flag.
+    const CANNOT_SWAP: [i32; 3] = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL];
+    match swapped {
+        Err(e) if e.raw_os_error().is_some_and(|c| CANNOT_SWAP.contains(&c)) => {
+            two_renames(new, to, old)
+        }
+        other => other,
+    }
+}
+
+/// Replace `to` with `new` by way of `old`, from which `replace_dir` recovers after a crash.
+fn two_renames(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
     std::fs::rename(to, old)?;
     if let Err(e) = std::fs::rename(new, to) {
         let _ = std::fs::rename(old, to);
@@ -82,10 +105,11 @@ fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
     remove_entry(old)
 }
 
-/// Copy `file` to `<file>.<tag>`, or to `<file>.<tag>-2`, `-3`, … when an earlier backup with
-/// other contents holds that name; a backup with the same contents is reused. Returns its path.
-pub(super) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
-    let current = std::fs::read(file)?;
+/// Copy `file` to `<file>.<tag>`, or to `<file>.<tag>-2`, `-3`, … when that name is occupied;
+/// a readable regular file with the same contents is reused. A symlink (even a dangling one),
+/// a folder or an unreadable file only occupies its name. Returns the backup's path.
+pub(crate) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
+    let current = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     for n in 1..=1000u32 {
         let name = if n == 1 {
             tag.to_string()
@@ -93,12 +117,17 @@ pub(super) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
             format!("{tag}-{n}")
         };
         let bak = sibling(file, &name);
-        if !bak.exists() {
-            copy_atomic(file, &bak)?;
-            return Ok(bak);
-        }
-        if std::fs::read(&bak)? == current {
-            return Ok(bak);
+        match std::fs::symlink_metadata(&bak) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                copy_atomic(file, &bak)?;
+                return Ok(bak);
+            }
+            Err(e) => return Err(e).with_context(|| format!("checking {}", bak.display())),
+            // not followed: a link to `file` itself would be no copy of it
+            Ok(meta) if meta.is_file() && std::fs::read(&bak).is_ok_and(|b| b == current) => {
+                return Ok(bak);
+            }
+            Ok(_) => {}
         }
     }
     bail!("no free backup name for {}", file.display())
