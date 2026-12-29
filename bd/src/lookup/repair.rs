@@ -2,6 +2,7 @@
 //! while it runs or after it fails.
 use super::rows::{message, message_rerun};
 use super::Spawn;
+use crate::migrate::failed_on;
 use crate::retry::{migrate_crashed, setup_attempt, MIGRATE_RETRY_SECS};
 use crate::store::{modified_within, DataDir, DictRef, Job};
 use serde_json::{json, Value};
@@ -75,11 +76,28 @@ pub(super) enum Repair {
     Failed(String),
 }
 
-/// Start the upgrade of broken indexes, unless one failed recently (then say why, and retry later).
-pub(super) fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
+/// Whether the failure `why` is about all of `broken`. One it does not name among others it does,
+/// such as an index discarded after the migration had passed it, is a new fault. A failure that
+/// names no dictionary of `dicts` is about all of them.
+fn covers(why: &str, dicts: &[DictRef], broken: &[DictRef]) -> bool {
+    let named = |d: &DictRef| failed_on(why, &d.id);
+    !dicts.iter().any(named) || broken.iter().all(named)
+}
+
+/// Start the upgrade of the `broken` indexes among `dicts`, unless it failed recently for them
+/// (then say why, and retry later).
+pub(super) fn start_repair(
+    data: &DataDir,
+    spawn: Spawn<'_>,
+    dicts: &[DictRef],
+    broken: &[DictRef],
+) -> Repair {
     let failed = Job::Migrate.failed_path(data);
     match std::fs::read_to_string(&failed) {
-        Ok(why) if modified_within(&failed, MIGRATE_RETRY_SECS) => {
+        Ok(why)
+            if modified_within(&failed, MIGRATE_RETRY_SECS)
+                && covers(why.trim(), dicts, broken) =>
+        {
             return Repair::Failed(why.trim().to_string());
         }
         _ => {}
@@ -93,7 +111,7 @@ pub(super) fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
 
 /// Start the rebuild of an index just discarded as damaged, without the backoff: an earlier
 /// failure or crash, maybe another dictionary's, says nothing about this new fault. A missing
-/// index cannot be discarded again, so if this rebuild fails, the next one waits as usual.
+/// index cannot be discarded again, so this cannot repeat until something rebuilds it.
 pub(super) fn rebuild_discarded(data: &DataDir, spawn: Spawn<'_>) -> Repair {
     spawn(data, Job::Migrate);
     Repair::Running

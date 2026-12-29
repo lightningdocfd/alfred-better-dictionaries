@@ -83,6 +83,39 @@ fn a_rebuild_of_a_discarded_index_that_fails_backs_off() {
 }
 
 #[test]
+fn a_dictionary_the_failure_does_not_name_is_not_held_back_by_it() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    for keyword in [false, true] {
+        let data = data_with_good_dict();
+        add_broken_dict(&data);
+        let started = RefCell::new(vec![]);
+        let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+        let wf = data.file("wf");
+        let look = |search: Search<'_>| {
+            if keyword {
+                search_dict_with(&data, &wf, "good", "word", &spawn, search).unwrap()
+            } else {
+                lookup_with(&data, &wf, "word", &spawn, search).unwrap()
+            }
+        };
+        // the migration started for the other one passes `good` before its index is discarded
+        lookup_with(&data, &wf, "word", &spawn, &panics).unwrap();
+        assert!(!data.index("good").exists());
+        std::fs::write(Job::Migrate.failed_path(&data), "bad: boom").unwrap();
+        started.borrow_mut().clear();
+        let v = look(&query::search);
+        assert_eq!(*started.borrow(), [Job::Migrate], "{v}");
+        // once the failure covers it too, it waits
+        std::fs::write(Job::Migrate.failed_path(&data), "bad: boom; good: full").unwrap();
+        started.borrow_mut().clear();
+        let v = look(&query::search);
+        assert!(started.borrow().is_empty(), "{v}");
+        assert!(v.to_string().contains("good: full"), "{v}");
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+}
+
+#[test]
 fn one_broken_index_does_not_block_the_healthy_dictionaries() {
     let data = data_with_good_dict();
     add_broken_dict(&data);

@@ -132,6 +132,12 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
     Ok(Outcome::Upgraded)
 }
 
+/// Whether the recorded failure `why` names dictionary `id`, as [`migrate_all`] writes it.
+pub fn failed_on(why: &str, id: &str) -> bool {
+    let prefix = format!("{id}: ");
+    why.starts_with(&prefix) || why.contains(&format!("; {prefix}"))
+}
+
 /// Upgrade every dictionary, carrying on past a failed one so it cannot hold the others back;
 /// the failures are reported together at the end.
 fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {

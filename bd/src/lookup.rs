@@ -14,8 +14,7 @@ use crate::pack::{check_damaged, is_damaged, open_paired, Paired};
 use crate::query::{self, Hit};
 use crate::scope::{parse_scope, search_order};
 use crate::store::{
-    check_writable, imported_dicts, imported_ids, is_safe_id, try_lock_exclusive, DataDir, DictRef,
-    Job,
+    check_writable, imported_dicts, is_safe_id, try_lock_exclusive, DataDir, DictRef, Job,
 };
 use anyhow::{bail, Result};
 use rayon::prelude::*;
@@ -81,7 +80,8 @@ fn search_dict_with(
     if let Err(e) = check_writable(data) {
         return Ok(unwritable(&e));
     }
-    if !imported_ids(data)?.iter().any(|imported| imported == id) {
+    let dicts = imported_dicts(data)?;
+    if !dicts.iter().any(|d| d.id == id) {
         return Ok(message(
             "This dictionary is not imported",
             "Import it with .dict-import",
@@ -95,7 +95,7 @@ fn search_dict_with(
     if !broken.is_empty() {
         let mut result = json!({ "items": [] });
         let status = upgrade_status(data);
-        let repair = start_repair(data, spawn);
+        let repair = start_repair(data, spawn, &dicts, &broken);
         attach_repair_notice(&mut result, repair, Cause::Upgrade, status);
         return Ok(result);
     }
@@ -116,7 +116,8 @@ fn search_dict_with(
 }
 
 /// The repair to tell the user about after searching, given the one already asked for because an
-/// index would not open. A discarded index is rebuilt now even if that one was held back.
+/// index would not open. A discarded index is rebuilt now if that one was held back; if that one
+/// is running and has already passed this dictionary, the next lookup finds it broken.
 fn repair_damage(
     data: &DataDir,
     spawn: Spawn<'_>,
@@ -127,7 +128,7 @@ fn repair_damage(
         (Some(Repair::Running), _) => Some((Repair::Running, Cause::Upgrade)),
         (_, Damage::Discarded) => Some((rebuild_discarded(data, spawn), Cause::Damage)),
         (Some(failed), _) => Some((failed, Cause::Upgrade)),
-        (None, Damage::Left) => Some((start_repair(data, spawn), Cause::Damage)),
+        (None, Damage::Left) => Some((start_repair(data, spawn, &[], &[]), Cause::Damage)),
         (None, Damage::None) => None,
     }
 }
@@ -290,7 +291,7 @@ fn lookup_with(
     let (mut indexes, broken) = open_indexes(data, &dicts);
     // read before a repair is started, so the lock probe cannot turn the new job away
     let status = (!broken.is_empty()).then(|| upgrade_status(data)).flatten();
-    let repair = (!broken.is_empty()).then(|| start_repair(data, spawn));
+    let repair = (!broken.is_empty()).then(|| start_repair(data, spawn, &dicts, &broken));
 
     let (scope, word) = parse_scope(query);
     let chosen = search_order(&dicts, scope);
