@@ -57,12 +57,19 @@ pub fn indexable(term: &str) -> bool {
     term.chars().count() <= MAX_TERM_CHARS
 }
 
-/// Whether the mark `c` on the letter `base` is an accent to drop. The Cyrillic breve and
-/// diaeresis of й, ў and ї make different letters, and other scripts' marks are spelling.
+/// Whether the mark `c` on the letter `base` is an accent to drop. Cyrillic letters such as й,
+/// ќ and ӧ decompose too but are letters of their own; stress marks and ё's diaeresis are not.
 fn is_accent(c: char, base: char) -> bool {
-    ('\u{0300}'..='\u{036F}').contains(&c)
-        && !(c == '\u{0306}' && matches!(base, 'И' | 'и' | 'У' | 'у'))
-        && !(c == '\u{0308}' && matches!(base, 'І' | 'і'))
+    let letters = match c {
+        '\u{0301}' => "гк",
+        '\u{0304}' => "иу",
+        '\u{0306}' => "ажеиу",
+        '\u{0308}' => "аәжзиіоөучыэ",
+        '\u{030B}' => "у",
+        '\u{030F}' => "ѵ",
+        _ => "",
+    };
+    ('\u{0300}'..='\u{036F}').contains(&c) && !base.to_lowercase().all(|b| letters.contains(b))
 }
 
 /// The plain spelling of a lower-case letter that Unicode does not decompose (and of final sigma).
@@ -264,6 +271,47 @@ mod tests {
             assert_eq!(tokens(word).len(), 1, "{word}: {:?}", tokens(word));
         }
         assert_eq!(tokens("co\u{ad}operate 1\u{fe0f}"), ["cooperate", "1"]);
+    }
+
+    #[test]
+    fn cyrillic_marks_fold_only_for_stress_and_yo() {
+        // letters of their own, composed and decomposed
+        for word in [
+            "йод",
+            "ўзбек",
+            "їжак",
+            "ќе",
+            "ѓон",
+            "чӑваш",
+            "ӗ",
+            "ӂ",
+            "ӓ",
+            "ӛ",
+            "ӝ",
+            "ӟ",
+            "өмӥр",
+            "ӧ",
+            "ӫ",
+            "ӭ",
+            "ӱ",
+            "ӵ",
+            "ӹ",
+            "ӣ",
+            "ӯ",
+            "ӳ",
+            "ѷ",
+        ] {
+            assert_eq!(tokens(word), [word]);
+            assert_eq!(tokens(&word.nfd().collect::<String>()), [word]);
+            assert_eq!(tokens(&word.to_uppercase()), [word]);
+        }
+        // stress marks and ё are not spelling
+        assert_eq!(
+            tokens("замо\u{301}к Ѝ ѐ ёлка Ё\u{301} й\u{301} ќу\u{301}"),
+            ["замок", "и", "е", "елка", "е", "й", "ќу"]
+        );
+        // the double grave marks stress too, except where it makes ѷ
+        assert_eq!(tokens("ѵ пра\u{30f}вда"), ["ѵ", "правда"]);
     }
 
     #[test]

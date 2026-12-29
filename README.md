@@ -205,7 +205,8 @@ This makes `Better Dictionaries.arm64.alfredworkflow`. Every release is publishe
   screen, and the cache is pruned automatically.
 - A damaged index is rebuilt from its pack. A damaged pack is reported: import it again
   with `.dict-import` (the built-in books are re-imported automatically).
-- Accents on Latin and Greek letters are ignored, and ø ł æ œ ß match o l ae oe ss.
+- Accents on Latin and Greek letters are ignored, and ø ł æ œ ß match o l ae oe ss. In
+  Cyrillic, stress marks are ignored and ё matches е, but letters such as й, ќ and ӧ are kept.
   Searching inside Chinese and Japanese definitions is limited.
 - Earlier releases turned on an Alfred preference for their preview pane. To clear it:
   `defaults delete com.runningwithcrayons.Alfred experimental.presssecretary`
