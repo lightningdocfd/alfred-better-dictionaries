@@ -236,7 +236,7 @@ fn escape(out: &mut String, text: &str) {
     }
 }
 
-/// The text of markup too deep to parse: tags, comments, script and style removed, one pass.
+/// The text of markup unsafe to parse: tags, comments, script and style removed, one pass.
 /// Entities stay as written; no `<` or `>` survives.
 fn as_text(s: &str) -> String {
     let lower = s.to_ascii_lowercase();

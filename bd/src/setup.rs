@@ -1,38 +1,52 @@
 //! `bd setup`: first-run import of Apple's built-in dictionary and thesaurus.
 use crate::import::{import, Objects};
+use crate::retry::record_failure;
 use crate::store::{imported_ids, share_data, write_atomic, DataDir, Job};
 use crate::{dict, ui};
 use anyhow::{bail, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Import the built-in dictionaries, holding the setup lock while it runs; no workflow objects.
 /// Background workers respect the retry window after acquiring the setup lock.
 pub fn run(data: &DataDir, wf_dir: &Path, background: bool) -> Result<()> {
-    run_locked(data, background, || import_builtin(data, wf_dir))
+    run_locked(data, background, || {
+        import_builtin(data, dict::builtin_paths(), |path| {
+            import(data, wf_dir, path, Objects::Skip).map(drop)
+        })
+    })
 }
 
 fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<()>) -> Result<()> {
-    let Some(_running) = Job::Setup.acquire(data)? else {
+    let lock = || -> Result<_> {
+        let Some(running) = Job::Setup.acquire(data)? else {
+            return Ok(None);
+        };
+        let writing = share_data(data)?;
+        let ids = if background {
+            imported_ids(data)?
+        } else {
+            vec![]
+        };
+        Ok(Some((running, writing, ids)))
+    };
+    let Some((_running, _writing, ids)) =
+        lock().inspect_err(|e| record_early(data, background, e))?
+    else {
         return Ok(());
     };
-    let _writing = share_data(data)?;
     if background {
-        let ids = imported_ids(data)?;
         if done(data, ids.iter().map(String::as_str)) {
             return Ok(());
         }
         let Some(attempts) = crate::retry::setup_attempt(data, !ids.is_empty()) else {
             return Ok(());
         };
-        let attempts = crate::retry::next_attempts(attempts, Job::Setup.failed_path(data).exists());
-        if let Err(e) = write_atomic(&data.file("setup.tried"), attempts.to_string()) {
-            ui::log_line(data, &format!("Could not record the setup attempt: {e:#}"));
-        }
+        record_attempt(data, attempts);
     }
     let _ = std::fs::remove_file(Job::Setup.failed_path(data));
     let r = import();
     if let Err(e) = &r {
-        let _ = std::fs::write(Job::Setup.failed_path(data), format!("{e}"));
+        record_failure(data, Job::Setup, e);
         ui::log_line(data, &format!("SETUP ERROR: {e:?}"));
         // a user who already has dictionaries keeps the status file as it was
         if imported_ids(data).map_or(true, |ids| ids.is_empty()) {
@@ -42,8 +56,30 @@ fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<
     r
 }
 
-fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
-    let found = dict::builtin_paths();
+/// Count a background attempt, which starts the retry window.
+fn record_attempt(data: &DataDir, attempts: u32) {
+    let attempts = crate::retry::next_attempts(attempts, Job::Setup.failed_path(data).exists());
+    if let Err(e) = write_atomic(&data.file("setup.tried"), attempts.to_string()) {
+        ui::log_line(data, &format!("Could not record the setup attempt: {e:#}"));
+    }
+}
+
+/// Record a failure before the import starts, so lookup backs off and says why.
+fn record_early(data: &DataDir, background: bool, error: &anyhow::Error) {
+    if background {
+        if let Some(attempts) = crate::retry::setup_attempt(data, false) {
+            record_attempt(data, attempts);
+        }
+    }
+    record_failure(data, Job::Setup, error);
+}
+
+/// Import each of the `found` (path, id) books that is not registered or whose pack is damaged.
+fn import_builtin(
+    data: &DataDir,
+    found: Vec<(PathBuf, String)>,
+    mut import: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     if found.is_empty() {
         bail!("No built-in dictionary found. Open Dictionary.app > Settings and tick New Oxford American Dictionary and the Thesaurus, then try again (or .dict-import another)");
     }
@@ -53,7 +89,7 @@ fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
         if have.contains(id) && !crate::pack::needs_reimport(data, id) {
             continue;
         }
-        if let Err(e) = import(data, wf_dir, path, Objects::Skip) {
+        if let Err(e) = import(path) {
             ui::log_line(data, &format!("ERROR importing {id}: {e:?}"));
             failed.push(format!("{id}: {e}"));
         }
@@ -139,6 +175,35 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_before_the_import_starts_is_recorded_and_backs_off() {
+        for blocked in ["data.lock", "setup.lock", "imported.json"] {
+            let dir = std::env::temp_dir().join(format!("bd-early-{}", uuid::Uuid::new_v4()));
+            let data = DataDir::create(&dir).unwrap();
+            std::fs::create_dir(data.file(blocked)).unwrap();
+            run_locked(&data, true, || panic!("failed before the import")).unwrap_err();
+            assert!(Job::Setup.failed_path(&data).exists(), "{blocked}");
+            assert!(
+                crate::retry::setup_attempt(&data, false).is_none(),
+                "{blocked}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_early_failure_replaces_a_marker_that_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("bd-marker-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        std::fs::create_dir(data.file("data.lock")).unwrap();
+        let marker = Job::Setup.failed_path(&data);
+        // stands in for another user's file, which root could still write
+        std::os::unix::fs::symlink(dir.join("missing/marker"), &marker).unwrap();
+        let why = run_locked(&data, true, || panic!("failed before the import")).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), why.to_string());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn setup_is_not_done_until_a_thesaurus_is_imported_too() {
         let dir = std::env::temp_dir().join(format!("bd-setup-{}", uuid::Uuid::new_v4()));
         let data = DataDir::create(&dir).unwrap();
@@ -176,6 +241,45 @@ mod tests {
         std::fs::write(data.pack(ids[0]), "BDPACK02 junk after the header").unwrap();
         crate::pack::reindex_from_pack(&data, ids[0]).unwrap_err();
         assert!(!done(&data, ids));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_imports_a_registered_builtin_book_again_only_if_its_pack_is_damaged() {
+        let dir = std::env::temp_dir().join(format!("bd-setup-damaged-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let ids = ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"];
+        for id in ids {
+            register_dict(&data, "Book", id).unwrap();
+            std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+            std::fs::write(data.pack(id), "").unwrap();
+        }
+        let paths = ids.map(|id| dir.join(format!("{id}.dictionary")));
+        let mut received = vec![];
+        // the importer fails, so each attempt also shows as that book's error
+        let mut run = || {
+            received.clear();
+            let found = paths.iter().cloned().zip(ids.map(String::from)).collect();
+            let result = import_builtin(&data, found, |path| {
+                received.push(path.to_path_buf());
+                bail!("not imported")
+            });
+            (result.map_err(|e| e.to_string()), received.clone())
+        };
+        assert_eq!(run(), (Ok(()), vec![]));
+        let damage = |id| {
+            std::fs::write(data.pack(id), "BDPACK02 junk after the header").unwrap();
+            crate::pack::reindex_from_pack(&data, id).unwrap_err();
+        };
+        for (id, path) in ids.iter().zip(&paths) {
+            damage(id);
+            let err = format!("{id}: not imported");
+            assert_eq!(run(), (Err(err), vec![path.clone()]));
+            std::fs::write(data.pack(id), "").unwrap(); // sound again
+        }
+        ids.into_iter().for_each(damage);
+        let err = ids.map(|id| format!("{id}: not imported")).join("; ");
+        assert_eq!(run(), (Err(err), paths.to_vec()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

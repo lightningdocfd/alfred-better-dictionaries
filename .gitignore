@@ -3,6 +3,7 @@
 *.alfredworkflow
 *.orig
 *.bkp
+*.bkp-*
 alfred-dict-server
 wfbuild
 bd/target

@@ -1,0 +1,9 @@
+{
+  "items": [
+    {
+      "title": "Made Up Dictionary",
+      "arg": "com-example-betterdict-madeup",
+      "source": "bundle:com.example.betterdict.madeup/MadeUp.dictionary"
+    }
+  ]
+}
