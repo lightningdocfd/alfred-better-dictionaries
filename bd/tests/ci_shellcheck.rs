@@ -14,6 +14,11 @@ fn ci_shellchecks_every_shell_script() {
         .flat_map(str::split_whitespace)
         .map(|arg| arg.trim_start_matches("./"))
         .collect();
+    // A source archive has no list of tracked files to check against.
+    if !root.join(".git").exists() {
+        eprintln!("skipped: not a git checkout");
+        return;
+    }
     let listed = Command::new("git")
         .args(["ls-files", "*.sh"])
         .current_dir(&root)
@@ -23,13 +28,14 @@ fn ci_shellchecks_every_shell_script() {
     let scripts = String::from_utf8(listed.stdout).unwrap();
     assert!(!scripts.is_empty(), "no shell scripts found");
 
-    // `*.sh` is the only glob the step uses, and it stays in the top folder.
+    // `*.sh` is the only glob the step uses. It stays in the top folder and skips dotfiles.
     let missed: Vec<&str> = scripts
         .lines()
         .filter(|script| {
+            let globbed = !script.contains('/') && !script.starts_with('.');
             !args
                 .iter()
-                .any(|arg| arg == script || (*arg == "*.sh" && !script.contains('/')))
+                .any(|arg| arg == script || (*arg == "*.sh" && globbed))
         })
         .collect();
     assert!(missed.is_empty(), "CI does not shellcheck {missed:?}");
