@@ -9,7 +9,7 @@
 //!              off | len (the gzip block in `defs.pack`) | start | size (the definition in the
 //!              inflated block)
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
-//!   section 3: head terms    words of titles + inflected forms (outermost `.infg .inf`, capped)
+//!   section 3: head terms    words of titles + inflected forms (each `.infg .inf`, capped)
 //!   section 4: full terms    words of the whole definition text (common words dropped)
 //!   section 5: shown offsets u64 x (n+1)       into section 6
 //!   section 6: shown records hash u64 | subtitle | pronunciation (varint-prefixed strings):
