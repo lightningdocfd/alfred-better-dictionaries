@@ -428,6 +428,16 @@ mod tests {
     }
 
     #[test]
+    fn a_respelling_is_hidden_where_the_ipa_follows_it() {
+        let css = include_str!("../../dict-entry.css");
+        assert!(css.contains("span.ph.t_respell:has(+ span.ph.t_IPA)\n{\n\t  display: none;"));
+        let page = clean(
+            r#"<span class="pr"><span class="ph t_respell">ran</span><span class="ph t_IPA">ræn</span></span>"#,
+        );
+        assert!(page.contains(r#"class="ph t_respell""#) && page.contains(r#"class="ph t_IPA""#));
+    }
+
+    #[test]
     fn attributes_the_stylesheet_selects_on_survive() {
         let css = include_str!("../../dict-entry.css");
         for part in css.split('[').skip(1) {
