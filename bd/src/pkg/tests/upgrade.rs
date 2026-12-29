@@ -178,30 +178,21 @@ fn upgrade_moves_an_inline_script_object_to_the_external_script_form() {
     assert!(temps.is_empty(), "{temps:?}");
 }
 
-/// Make `dir` read-only (no new files) for the guard's lifetime.
-struct ReadOnly(PathBuf);
-impl ReadOnly {
-    fn new(dir: &Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        ReadOnly(dir.to_path_buf())
-    }
-}
-impl Drop for ReadOnly {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-    }
-}
-
 #[test]
 fn a_failed_plist_write_leaves_the_original_intact() {
     let t = Tmp::new();
     let dest = make_installed(&t.0);
     let path = dest.join(PLIST);
     let before = std::fs::read(&path).unwrap();
-    let _ro = ReadOnly::new(&dest);
-    assert!(patch_plist(&path, &say_plist(false, "2.0")).is_err());
+    // a folder where the temp file goes fails the write for root too, unlike permission bits
+    let tmp = crate::store::temp_path(&path);
+    std::fs::create_dir(&tmp).unwrap();
+    let err = patch_plist(&path, &say_plist(false, "2.0")).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains(&format!("creating {}", tmp.display())),
+        "{err}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
