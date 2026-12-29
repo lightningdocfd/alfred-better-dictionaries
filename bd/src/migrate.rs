@@ -3,7 +3,7 @@ use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
 use crate::retry::{end_migration, start_migration};
-use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
+use crate::store::{has_registry, imported_ids, share_data, write_atomic, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -41,9 +41,14 @@ pub fn remember_backup(data: &DataDir, backup: Backup) -> Result<()> {
 /// applies even when `backup` says discard.
 pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     // recorded even when it fails before the upgrade starts, so lookup backs off and says why
-    run_job(data, wf_dir, backup).inspect_err(|e| {
-        let _ = std::fs::write(Job::Migrate.failed_path(data), format!("{e}"));
-    })
+    run_job(data, wf_dir, backup).inspect_err(|e| record_failure(data, e))
+}
+
+/// Leave the marker that makes lookup back off and say why (best effort).
+fn record_failure(data: &DataDir, error: &anyhow::Error) {
+    let (path, why) = (Job::Migrate.failed_path(data), error.to_string());
+    // a marker another user left cannot be written, only replaced
+    let _ = std::fs::write(&path, &why).or_else(|_| write_atomic(&path, &why));
 }
 
 fn run_job(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
@@ -80,7 +85,7 @@ fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()>
         }
         Err(e) => {
             ui::log_line(data, &format!("MIGRATE ERROR: {e:?}"));
-            let _ = std::fs::write(Job::Migrate.failed_path(data), format!("{e}"));
+            record_failure(data, e);
             ui::notify(data, "Upgrade failed", &format!("{e}"));
         }
     }
@@ -254,6 +259,18 @@ mod tests {
             assert!(Job::Migrate.failed_path(&data).exists(), "{blocked}");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_failure_marker_that_cannot_be_written_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("bd-marker-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let marker = Job::Migrate.failed_path(&data);
+        // stands in for another user's file, which root could still write
+        std::os::unix::fs::symlink(dir.join("missing/marker"), &marker).unwrap();
+        record_failure(&data, &anyhow::anyhow!("why"));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "why");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
