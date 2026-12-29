@@ -7,4 +7,4 @@ cd "$(dirname "$0")"
 if [ ! -e .dequarantined ] && xattr -dr com.apple.quarantine . 2>/dev/null; then
   touch .dequarantined || true
 fi
-exec ./bd search "$2" "$1"
+exec ./bd search "${2:-}" "${1:-}"

@@ -1,7 +1,9 @@
 use super::*;
 
+mod picker;
+
 fn parsed(args: &[&str]) -> Result<Command> {
-    parse(args.iter().map(ToString::to_string).collect())
+    parse(args.iter().map(Into::into).collect())
 }
 
 #[test]
@@ -13,7 +15,7 @@ fn upgrade_takes_the_folder_after_any_flag() {
         let Ok(Command::Upgrade { dest, migrate, .. }) = parsed(&args) else {
             panic!("did not parse");
         };
-        assert_eq!(dest.as_deref(), Some("/wf"));
+        assert_eq!(dest.as_deref(), Some(Path::new("/wf")));
         assert!(!migrate);
     }
     let Ok(Command::Upgrade { dest, migrate, .. }) = parsed(&["upgrade", ".", "--no-migrate"])
@@ -284,6 +286,150 @@ fn unimported_dictionaries_are_told_apart_by_id_not_name() {
 }
 
 #[test]
+fn the_picker_offers_a_new_edition_and_says_when_the_old_one_is_in_the_way() {
+    let root = std::env::temp_dir().join(format!("bd-picker-edition-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let bundle = |dir: &str, name: &str| {
+        let p = root.join(dir);
+        crate::appledict::test_bundle(&p, "x.a", name, "word");
+        p
+    };
+    let old = bundle("1e.dictionary", "Book (1st)");
+    import::import(&data, &root, &old, Objects::Skip).unwrap();
+    let new = bundle("2e.dictionary", "Book (2nd)");
+    let pick = |paths: &[&PathBuf]| {
+        let paths = paths.iter().map(|p| p.to_path_buf()).collect();
+        list_unimported(&data, &root, paths).unwrap()["items"].clone()
+    };
+
+    let items = pick(&[&old, &new]);
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    assert_eq!(items[0]["arg"].as_str(), new.to_str());
+    assert_eq!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(
+        why.contains("Book (1st)") && why.contains("1e.dictionary"),
+        "{why}"
+    );
+
+    std::fs::remove_dir_all(&old).unwrap();
+    let items = pick(&[&new]);
+    assert_eq!(items[0]["arg"].as_str(), new.to_str());
+    assert_ne!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(
+        why.contains("Replaces") && why.contains("Book (1st)"),
+        "{why}"
+    );
+
+    import::import(&data, &root, &new, Objects::Skip).unwrap();
+    assert_eq!(pick(&[&new]), json!([]));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_picker_offers_a_new_edition_of_an_entry_from_before_folders_were_recorded() {
+    let root = std::env::temp_dir().join(format!("bd-picker-legacy-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let new = root.join("2e.dictionary");
+    crate::appledict::test_bundle(&new, "x.a", "Book (2nd)", "word");
+    let other = root.join("other.dictionary");
+    crate::appledict::test_bundle(&other, "x.a", "Other", "word");
+    crate::pack::pack_and_index(
+        &data,
+        "x-a",
+        vec![(
+            "word".into(),
+            vec![r#"<d:entry d:title="word">x</d:entry>"#.into()],
+        )],
+    )
+    .unwrap();
+    for source in ["", r#","source":"bundle:x.a""#] {
+        let item = format!(r#"{{"title":"Book (1st)","arg":"x-a"{source}}}"#);
+        std::fs::write(
+            data.file("imported.json"),
+            format!(r#"{{"items":[{item}]}}"#),
+        )
+        .unwrap();
+        let pick = |paths| list_unimported(&data, &root, paths).unwrap()["items"].clone();
+        let items = pick(vec![new.clone(), other.clone()]);
+        assert_eq!(items.as_array().unwrap().len(), 2, "{items}");
+        assert_eq!(items[0]["valid"], false);
+        assert_eq!(pick(vec![new.clone()])[0]["valid"], true);
+    }
+    import::import(&data, &root, &new, Objects::Skip).unwrap();
+    assert_eq!(
+        list_unimported(&data, &root, vec![new]).unwrap()["items"],
+        json!([])
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_picker_offers_a_new_edition_installed_under_the_same_folder_name() {
+    let root = std::env::temp_dir().join(format!("bd-picker-retitled-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let bundle = root.join("book.dictionary");
+    crate::appledict::test_bundle(&bundle, "x.a", "Book (1st)", "word");
+    import::import(&data, &root, &bundle, Objects::Skip).unwrap();
+    let pick = || list_unimported(&data, &root, vec![bundle.clone()]).unwrap()["items"].clone();
+    assert_eq!(pick(), json!([]));
+
+    crate::appledict::test_bundle(&bundle, "x.a", "Book (2nd)", "word");
+    let items = pick();
+    assert_eq!(items[0]["arg"].as_str(), bundle.to_str(), "{items}");
+    assert_ne!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(why.contains("Book (1st)"), "{why}");
+
+    import::import(&data, &root, &bundle, Objects::Skip).unwrap();
+    assert_eq!(pick(), json!([]));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// discovery only lists folders ending in `.dictionary`, in that case
+#[test]
+fn the_picker_sees_an_old_bundle_beside_the_new_one_that_discovery_does_not_list() {
+    let root = std::env::temp_dir().join(format!("bd-picker-unlisted-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let old = root.join("1e.DICTIONARY");
+    crate::appledict::test_bundle(&old, "x.a", "Book (1st)", "word");
+    import::import(&data, &root, &old, Objects::Skip).unwrap();
+    let new = root.join("2e.dictionary");
+    crate::appledict::test_bundle(&new, "x.a", "Book (2nd)", "word");
+
+    let items = list_unimported(&data, &root, vec![new.clone()]).unwrap()["items"].clone();
+    assert_eq!(items[0]["valid"], false, "{items}");
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(why.contains("1e.DICTIONARY"), "{why}");
+    import::import(&data, &root, &new, Objects::Skip).unwrap_err();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// import refuses it, although it has the source of the imported built-in
+#[test]
+fn the_picker_does_not_offer_a_bundle_claiming_to_be_apples() {
+    let root = std::env::temp_dir().join(format!("bd-picker-impostor-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let (identifier, id) = ("com.apple.dictionary.NOAD", "com-apple-dictionary-NOAD");
+    let mine = root.join("mine.dictionary");
+    crate::appledict::test_bundle(&mine, identifier, "My NOAD", "word");
+    let word = r#"<d:entry d:title="word">x</d:entry>"#.to_string();
+    crate::pack::pack_and_index(&data, id, vec![("word".into(), vec![word])]).unwrap();
+    for source in ["", r#","source":"bundle:com.apple.dictionary.NOAD""#] {
+        let item = format!(r#"{{"title":"NOAD","arg":"{id}"{source}}}"#);
+        std::fs::write(
+            data.file("imported.json"),
+            format!(r#"{{"items":[{item}]}}"#),
+        )
+        .unwrap();
+        let items = list_unimported(&data, &root, vec![mine.clone()]).unwrap()["items"].clone();
+        assert_eq!(items, json!([]), "{source}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_failed_lookup_repair_leads_to_a_working_reimport() {
     let root = std::env::temp_dir().join(format!("bd-picker-repair-{}", uuid::Uuid::new_v4()));
     let data = DataDir::create(root.join("data")).unwrap();
@@ -395,7 +541,7 @@ fn the_picker_flags_only_dictionaries_that_lookup_cannot_repair() {
     std::fs::write(data.index(id), b"OLDMAGIC").unwrap();
     assert_eq!(offered(&data), 0, "older index format");
     // a recently failed migration means the repair does not work
-    std::fs::write(Job::Migrate.failed_path(&data), "boom").unwrap();
+    crate::retry::record_migrate_failure(&data, "boom").unwrap();
     assert_eq!(offered(&data), 1, "failed repair");
     std::fs::remove_file(Job::Migrate.failed_path(&data)).unwrap();
     // no pack and no legacy pages: nothing to rebuild from
@@ -420,12 +566,12 @@ fn older_bd(root: &std::path::Path) -> std::process::Child {
     let fake = root.join("bd");
     std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
     // a fork by another test thread may briefly hold the new copy open for writing
-    (0..100)
+    let mut child = (0..100)
         .find_map(|_| {
             match std::process::Command::new(&fake)
                 .args(["--ignored", "--exact", "cli::tests::older_bd_stand_in"])
                 .env("BD_FAKE_OLD_BD", "1")
-                .stdout(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
             {
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -435,7 +581,11 @@ fn older_bd(root: &std::path::Path) -> std::process::Child {
                 r => Some(r.unwrap()),
             }
         })
-        .unwrap()
+        .unwrap();
+    // macOS kills a program that is moved or deleted while it is still starting
+    let output = child.stdout.as_mut().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(output), &mut String::new()).unwrap();
+    child
 }
 
 #[test]
@@ -462,6 +612,25 @@ fn an_upgrade_waits_for_an_older_bds_migration() {
     );
     drop(upgrading);
     assert_eq!(claim(), "", "no pid is left behind");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_older_bd_is_recognised_after_its_binary_is_moved_or_deleted() {
+    let root = std::env::temp_dir().join(format!("bd-cli-old-gone-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    for moved in [Some(root.join("trashed")), None] {
+        let mut old = older_bd(&root);
+        std::fs::write(Job::Migrate.lock_path(&data), old.id().to_string()).unwrap();
+        match &moved {
+            Some(to) => std::fs::rename(root.join("bd"), to).unwrap(),
+            None => std::fs::remove_file(root.join("bd")).unwrap(),
+        }
+        let held = Job::Migrate.held_by_older_bd(&data, "bd");
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(held, "moved to {moved:?}");
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -503,4 +672,30 @@ fn required_arguments_are_enforced() {
     assert!(parsed(&["search"]).is_err());
     assert!(parsed(&["package", "repo"]).is_err());
     assert_eq!(parsed(&["version"]).unwrap(), Command::Version);
+}
+
+/// Each `bd ui` probes the job locks, often while another one is doing the same.
+#[test]
+fn probes_do_not_read_each_other_as_a_running_job() {
+    let root = std::env::temp_dir().join(format!("bd-cli-probe-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&root).unwrap();
+    for job in [Job::Setup, Job::Migrate] {
+        let probe = || (0..20_000).filter(|_| job.is_running(&data)).count();
+        let seen = std::thread::scope(|s| {
+            let other = s.spawn(probe);
+            probe() + other.join().unwrap()
+        });
+        assert_eq!(seen, 0, "{job:?}: no job holds the lock");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Over NFSv4 a shared lock on a write-only handle can be refused, so a held one would read as free.
+#[test]
+fn lock_files_are_opened_for_reading() {
+    use std::io::Read;
+    let path = std::env::temp_dir().join(format!("bd-cli-lock-{}", uuid::Uuid::new_v4()));
+    let mut held = crate::store::lock_shared(&path).unwrap();
+    assert!(held.read(&mut [0]).is_ok(), "a lock file must be readable");
+    std::fs::remove_file(&path).unwrap();
 }
