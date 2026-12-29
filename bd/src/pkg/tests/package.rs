@@ -83,3 +83,28 @@ fn package_reports_an_output_folder_it_cannot_clear() {
     let error = package(&repo, &file.join("out")).unwrap_err();
     assert!(error.to_string().starts_with("emptying "), "{error}");
 }
+
+#[test]
+fn package_refuses_dotdot_after_a_missing_folder() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let script = std::fs::read(repo.join("lookup.sh")).unwrap();
+    let unrelated = t.0.join("documents");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::fs::write(unrelated.join("thesis.docx"), "years of work").unwrap();
+    // each names an existing folder once the missing one has been created
+    for out in [repo.join("missing/.."), t.0.join("missing/../documents")] {
+        // a second run would find the marker the first one left and empty the folder
+        for _ in 0..2 {
+            let error = package(&repo, &out).unwrap_err().to_string();
+            assert!(error.starts_with("refusing to package into "), "{error}");
+        }
+    }
+    assert_eq!(std::fs::read(repo.join("lookup.sh")).unwrap(), script);
+    assert!(unrelated.join("thesis.docx").exists());
+    assert!(!unrelated.join(".bd-package").exists());
+    assert!(!repo.join("missing").exists() && !t.0.join("missing").exists());
+    // `..` after folders that exist, and missing folders without it, still work
+    package(&repo, &unrelated.join("../new/build")).unwrap();
+    assert!(t.0.join("new/build/bd").is_file());
+}

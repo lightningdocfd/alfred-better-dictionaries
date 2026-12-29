@@ -5,7 +5,7 @@ use super::{check_sources, FILES, PLIST};
 use crate::graph;
 use anyhow::{bail, Context, Result};
 use plist::Value;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Written into every folder `bd package` builds; only a folder holding it may be emptied by a
 /// later build (an installed workflow also has `info.plist` and `bd`). Not part of the export.
@@ -31,6 +31,18 @@ fn make_export_ready(wf: &mut Value, readme: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `out` goes back up (`..`) from a folder that does not exist. It cannot be resolved until
+/// the build creates that folder, and may then name any existing one.
+fn climbs_out_of_missing(out: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    out.components()
+        .skip_while(|c| {
+            prefix.push(c);
+            prefix.exists()
+        })
+        .any(|c| c == Component::ParentDir)
+}
+
 /// Fail unless `out` may be emptied for a package build: it must not hold the checkout, and an
 /// existing non-empty folder must be an earlier build (it holds [`PACKAGE_MARKER`]).
 fn check_package_out(repo: &Path, out: &Path) -> Result<()> {
@@ -38,6 +50,12 @@ fn check_package_out(repo: &Path, out: &Path) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("resolving {}", repo.display()))?;
     let Ok(out_c) = out.canonicalize() else {
+        if climbs_out_of_missing(out) {
+            bail!(
+                "refusing to package into {}: `..` follows a folder that does not exist",
+                out.display()
+            );
+        }
         return Ok(());
     };
     if repo.starts_with(&out_c) {
