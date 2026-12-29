@@ -89,27 +89,54 @@ fn import_with_paths(
         register_import(data, &name, &id, &source, may_claim, publish)
     })?;
 
-    if objects == Objects::Create {
-        // two imports at once must not both load, edit and save the same plist
-        let _wf_lock = graph::lock_workflow(wf_dir)?;
-        if let Some(wf) = with_workflow_objects(&wf_dir.join("info.plist"), &name, &id)? {
-            wf.save()?;
+    // the dictionary is published by now, so a failure here must not be reported as a failed import
+    let wired = match objects {
+        Objects::Create => save_workflow_objects(wf_dir, &name, &id),
+        Objects::Skip => Ok(false),
+    };
+    let title = if added {
+        format!("Imported {name}")
+    } else {
+        format!("Re-imported {name}")
+    };
+    let mut detail = format!("{n} entries");
+    if skipped > 0 {
+        detail += &format!(", {skipped} entries without a readable title skipped");
+    }
+    match wired {
+        Ok(true) if !added => detail += " (workflow updated)",
+        Ok(false) if !added => detail += " (already in the workflow)",
+        Ok(_) => {}
+        Err(e) => {
+            ui::log_line(data, &format!("ERROR (workflow, {name}): {e:?}"));
+            // `.dict-import` does not offer a built-in dictionary again just for its keyword
+            let retry = if dict::is_builtin(&id) {
+                ""
+            } else {
+                "; run .dict-import again"
+            };
+            let why = format!("{e:#}").replace('\n', " ");
+            detail += &format!(", but its keyword could not be added: {why}{retry}");
         }
     }
-    let (title, detail) = if added {
-        (format!("Imported {name}"), format!("{n} entries"))
-    } else {
-        (
-            format!("Re-imported {name}"),
-            format!("{n} entries (already in the workflow)"),
-        )
-    };
-    let detail = match skipped {
-        0 => detail,
-        n => format!("{detail}, {n} entries without a readable title skipped"),
-    };
     ui::notify(data, &title, &detail);
     Ok(format!("{title}: {detail}"))
+}
+
+/// Add or repair the dictionary's workflow objects; false if there was nothing to change, in
+/// which case the workflow folder is not written to.
+fn save_workflow_objects(wf_dir: &Path, name: &str, id: &str) -> Result<bool> {
+    let plist = wf_dir.join("info.plist");
+    if with_workflow_objects(&plist, name, id)?.is_none() {
+        return Ok(false);
+    }
+    // two imports at once must not both load, edit and save the same plist
+    let _wf_lock = graph::lock_workflow(wf_dir)?;
+    let Some(wf) = with_workflow_objects(&plist, name, id)? else {
+        return Ok(false);
+    };
+    wf.save()?;
+    Ok(true)
 }
 
 /// Prepare the dictionary's graph changes if the workflow has no working search for it.
@@ -544,6 +571,37 @@ mod tests {
             assert!(titles(&data).is_empty());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_workflow_that_cannot_be_written_keeps_the_import_and_says_so() {
+        for blocked in [
+            ".info.plist.lock".to_string(),
+            format!("info.plist.{}.tmp", std::process::id()),
+        ] {
+            let root = template_in_tmp("unwritable-workflow");
+            let data = DataDir::create(root.join("data")).unwrap();
+            let a = book(&root, "A.dictionary", Some("x.a"), "A");
+            let plist = root.join("info.plist");
+            let before = std::fs::read(&plist).unwrap();
+            // a folder where a file belongs stops even root, unlike a read-only mode
+            std::fs::create_dir(root.join(&blocked)).unwrap();
+            let line = import(&data, &root, &a, Objects::Create).unwrap();
+            assert!(line.contains("keyword could not be added"), "{line}");
+            assert!(line.contains(".dict-import again"), "{line}");
+            assert_eq!(titles(&data).len(), 1);
+            assert_eq!(std::fs::read(&plist).unwrap(), before);
+            std::fs::remove_dir(root.join(&blocked)).unwrap();
+            let line = import(&data, &root, &a, Objects::Create).unwrap();
+            assert!(line.contains("(workflow updated)"), "{line}");
+            assert!(Graph::load(&plist).unwrap().has_search_for("x-a"));
+            // nothing left to add, so the workflow folder is not needed
+            let _ = std::fs::remove_file(root.join(&blocked));
+            std::fs::create_dir_all(root.join(&blocked).join("x")).unwrap();
+            let line = import(&data, &root, &a, Objects::Create).unwrap();
+            assert!(line.contains("(already in the workflow)"), "{line}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
