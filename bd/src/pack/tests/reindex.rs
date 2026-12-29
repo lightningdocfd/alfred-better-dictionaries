@@ -338,3 +338,14 @@ fn an_oversized_definition_in_an_old_pack_is_refused() {
     assert!(!data.index("d").exists());
     std::fs::remove_dir_all(data.path()).unwrap();
 }
+
+#[test]
+fn a_legacy_folder_without_pages_is_nothing_to_rebuild_from() {
+    let data = tmp_data("nopages");
+    let html = data.legacy_html("dict");
+    std::fs::create_dir_all(&html).unwrap();
+    assert!(needs_reimport(&data, "dict"), "an empty folder");
+    std::fs::write(html.join("a.html"), "").unwrap();
+    assert!(!needs_reimport(&data, "dict"), "a page to migrate");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
