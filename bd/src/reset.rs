@@ -67,7 +67,8 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save the workflow plist on first run or replace an obsolete reset backup.
+/// Save the workflow plist on first run, or replace a reset backup that is obsolete or does not
+/// parse (the latter is first kept as `info.plist.orig.damaged`).
 pub fn save_original(wf_dir: &Path) -> Result<()> {
     let _wf = graph::lock_workflow(wf_dir)?;
     let live = wf_dir.join("info.plist");
@@ -75,17 +76,31 @@ pub fn save_original(wf_dir: &Path) -> Result<()> {
     if !original.is_file() {
         return copy_atomic(&live, &original);
     }
-    if let Ok(saved) = graph::Graph::load(&original) {
-        if !saved.has_object(graph::LOOKUP_UI) || references_retired_runtime(&saved.root) {
-            let current = graph::Graph::load(&live)?;
-            if current.has_object(graph::LOOKUP_UI)
-                && saved.root.get("bundleid") == current.root.get("bundleid")
-                && has_required_graph(&current.root) == Some(true)
-                && !references_retired_runtime(&current.root)
-            {
-                copy_atomic(&live, &original)?;
-            }
+    // a failed read may pass, so only a backup that was read is ever replaced
+    let Ok(bytes) = std::fs::read(&original) else {
+        return Ok(());
+    };
+    let saved = Value::from_reader(std::io::Cursor::new(bytes))
+        .ok()
+        .and_then(Value::into_dictionary);
+    if saved
+        .as_ref()
+        .is_some_and(|saved| has_lookup_ui(saved) && !references_retired_runtime(saved))
+    {
+        return Ok(());
+    }
+    let current = graph::Graph::load(&live)?;
+    if current.has_object(graph::LOOKUP_UI)
+        && saved
+            .as_ref()
+            .is_none_or(|saved| saved.get("bundleid") == current.root.get("bundleid"))
+        && has_required_graph(&current.root) == Some(true)
+        && !references_retired_runtime(&current.root)
+    {
+        if saved.is_none() {
+            copy_atomic(&original, &wf_dir.join("info.plist.orig.damaged"))?;
         }
+        copy_atomic(&live, &original)?;
     }
     Ok(())
 }
@@ -129,7 +144,13 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
 /// The bytes of the original plist after checking its identity and essential wiring.
 fn checked_original(path: &Path, bundle_id: &str, needs_ui: bool) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let damaged = || format!("{} is damaged; nothing was deleted", path.display());
+    let damaged = || {
+        format!(
+            "{} is damaged; nothing was deleted. Delete that file, run .dict-import to save it \
+             again, then retry",
+            path.display()
+        )
+    };
     let value = plist::Value::from_reader(std::io::Cursor::new(&bytes)).with_context(damaged)?;
     let root = value.as_dictionary().with_context(damaged)?;
     if root.get("bundleid").and_then(Value::as_string) != Some(bundle_id)
@@ -380,6 +401,7 @@ mod tests {
             std::fs::write(wf.join("info.plist.orig"), bad).unwrap();
             let err = run(&data, &wf).unwrap_err();
             assert!(format!("{err}").contains("damaged"), "{err}");
+            assert!(format!("{err}").contains(".dict-import"), "{err}");
             assert!(data.file("imported.json").exists());
             assert_eq!(
                 std::fs::read_to_string(wf.join("info.plist")).unwrap(),
@@ -448,6 +470,26 @@ mod tests {
         assert!(graph::Graph::load(&live)
             .unwrap()
             .has_object(graph::LOOKUP_UI));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_replaces_a_backup_that_does_not_parse_and_keeps_a_copy() {
+        let (root, wf, _) = workflow_with_data("torn-backup");
+        let backup = wf.join("info.plist.orig");
+        let kept = wf.join("info.plist.orig.damaged");
+        let torn = &original()[..original().len() / 2];
+        for bad in ["", torn] {
+            // a live graph that could not be reset to never becomes the backup
+            std::fs::write(wf.join("info.plist"), CHANGED).unwrap();
+            std::fs::write(&backup, bad).unwrap();
+            save_original(&wf).unwrap();
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), bad);
+            std::fs::write(wf.join("info.plist"), original()).unwrap();
+            save_original(&wf).unwrap();
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), original());
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), bad);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
