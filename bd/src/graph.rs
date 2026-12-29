@@ -3,7 +3,10 @@ use crate::pkg::{connects_to, remove_objects};
 use crate::store::{lock_exclusive, write_atomic_with, Durability};
 use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
+use quick_xml::{events::Event, Reader};
+use std::borrow::Cow;
 use std::fs::File;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 /// Lock serialising every editor of the plists in the workflow folder `wf_dir`; it lives in that
@@ -15,6 +18,56 @@ pub fn lock_workflow(wf_dir: &Path) -> Result<File> {
 /// Write `value` to `path` as XML atomically; a failure leaves `path` untouched.
 pub fn write_plist(path: &Path, value: &Value) -> Result<()> {
     write_atomic_with(path, Durability::Sync, |w| Ok(value.to_writer_xml(w)?))
+}
+
+/// The plist at `path`, its CDATA sections kept (see [`without_cdata`]).
+pub fn read_plist(path: &Path) -> Result<Value> {
+    let context = || format!("reading {}", path.display());
+    let bytes = std::fs::read(path).with_context(context)?;
+    Value::from_reader(Cursor::new(without_cdata(&bytes))).with_context(context)
+}
+
+/// `bytes` with each CDATA section of an XML plist rewritten as escaped text. `plist` drops CDATA
+/// without an error, so a rewrite would save the emptied string over the original; parse through
+/// this, never the file's bytes directly.
+pub fn without_cdata(bytes: &[u8]) -> Cow<'_, [u8]> {
+    const OPEN: &[u8] = b"<![CDATA[";
+    const CLOSE: &[u8] = b"]]>";
+    // binary and OpenStep plists are left alone: the latter's quoted strings take CDATA literally
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if !text.trim_ascii_start().starts_with(b"<") || !text.windows(OPEN.len()).any(|w| w == OPEN) {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = bytes[..bytes.len() - text.len()].to_vec();
+    let mut copied = 0;
+    // the tokenizer `plist` itself uses, so comments, instructions and DOCTYPE strings that only
+    // look like a section are never taken for one
+    let mut reader = Reader::from_reader(text);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::CData(section)) => {
+                let end = reader.buffer_position() as usize;
+                let content = end - CLOSE.len() - section.len()..end - CLOSE.len();
+                out.extend_from_slice(&text[copied..content.start - OPEN.len()]);
+                for &c in &text[content] {
+                    match c {
+                        b'&' => out.extend_from_slice(b"&amp;"),
+                        b'<' => out.extend_from_slice(b"&lt;"),
+                        b'>' => out.extend_from_slice(b"&gt;"),
+                        _ => out.push(c),
+                    }
+                }
+                copied = end;
+            }
+            // what cannot be read is left as it is for the parser to reject
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    out.extend_from_slice(&text[copied..]);
+    Cow::Owned(out)
 }
 
 /// The combined lookup input’s stable Alfred object ID.
@@ -91,7 +144,7 @@ pub(crate) fn objects(root: &Dictionary) -> impl Iterator<Item = &Dictionary> {
 impl Graph {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let v = Value::from_file(path).with_context(|| format!("reading {}", path.display()))?;
+        let v = read_plist(path)?;
         Ok(Graph {
             path: path.to_path_buf(),
             root: v
@@ -471,5 +524,55 @@ mod tests {
         assert_eq!(x["xpos"].as_signed_integer(), Some(7));
         assert!(g.has_object(&b));
         assert!(!g.has_object("hk"));
+    }
+
+    const CDATA: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+<key><![CDATA[script]]></key><string><![CDATA[echo \"a\" && b <c>]]></string>\
+<key>mixed</key><string>a<![CDATA[b &amp;]]><![CDATA[]]>c</string></dict></plist>";
+
+    #[test]
+    fn cdata_survives_a_load_and_save() {
+        let dir = std::env::temp_dir().join(format!("bd-cdata-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("info.plist");
+        std::fs::write(&path, CDATA).unwrap();
+        Graph::load(&path).unwrap().save().unwrap();
+        let root = Graph::load(&path).unwrap().root;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(root["script"].as_string(), Some("echo \"a\" && b <c>"));
+        assert_eq!(root["mixed"].as_string(), Some("ab &amp;c"));
+    }
+
+    #[test]
+    fn cdata_openings_in_a_doctype_are_not_sections() {
+        for entity in ["<![CDATA[", "<!--", "<?"] {
+            let xml = format!(
+                "<?xml version=\"1.0\"?><!DOCTYPE plist [<!ENTITY x \"{entity}\">]>\
+<plist version=\"1.0\"><dict><key>k</key><string><![CDATA[a&b]]></string></dict></plist>"
+            );
+            let out = without_cdata(xml.as_bytes());
+            assert_eq!(&*out, xml.replace("<![CDATA[a&b]]>", "a&amp;b").as_bytes());
+        }
+    }
+
+    #[test]
+    fn without_cdata_leaves_comments_and_broken_sections_alone() {
+        for same in [
+            "<string>a</string>",
+            "<!-- <![CDATA[ --><string>a</string><!-- ]]> -->",
+            "<string><![CDATA[never closed</string>",
+            "bplist00<![CDATA[a]]>",
+            "{ k = \"<![CDATA[a&b]]>\"; }",
+        ] {
+            assert_eq!(&*without_cdata(same.as_bytes()), same.as_bytes());
+        }
+        assert_eq!(
+            &*without_cdata(b"<!--x--><![CDATA[<!--]]><?p <![CDATA[ ?>"),
+            b"<!--x-->&lt;!--<?p <![CDATA[ ?>"
+        );
+        assert_eq!(
+            &*without_cdata(b"\xef\xbb\xbf\r\n <![CDATA[&]]>"),
+            b"\xef\xbb\xbf\r\n &amp;"
+        );
     }
 }
