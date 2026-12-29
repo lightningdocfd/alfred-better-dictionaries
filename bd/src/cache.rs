@@ -366,6 +366,7 @@ mod tests {
         let blank = || blank_page(&data).unwrap();
         let writers: [&(dyn Fn() -> PathBuf + Sync); 2] = [&materialize, &blank];
         for write in writers {
+            let _ = std::fs::remove_dir_all(data.cache());
             // first with no page yet, then with one to reuse
             for cached in [false, true] {
                 let held = lock_for_removal(&data).unwrap();
@@ -373,8 +374,9 @@ mod tests {
                     let writer = s.spawn(write);
                     std::thread::sleep(WOULD_HAVE_FINISHED);
                     let early = writer.is_finished();
+                    let written = !cached && data.cache().exists();
                     drop(held);
-                    assert!(!early, "cached: {cached}");
+                    assert!(!early && !written, "cached: {cached}");
                     assert!(writer.join().unwrap().is_file());
                 });
             }
