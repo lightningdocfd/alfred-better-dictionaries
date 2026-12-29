@@ -91,6 +91,14 @@ pub(super) fn start_repair(data: &DataDir, spawn: Spawn<'_>) -> Repair {
     Repair::Running
 }
 
+/// Start the rebuild of an index just discarded as damaged, without the backoff: an earlier
+/// failure or crash, maybe another dictionary's, says nothing about this new fault. A missing
+/// index cannot be discarded again, so if this rebuild fails, the next one waits as usual.
+pub(super) fn rebuild_discarded(data: &DataDir, spawn: Spawn<'_>) -> Repair {
+    spawn(data, Job::Migrate);
+    Repair::Running
+}
+
 /// Why indexes are being rebuilt: an older format or pack mismatch found on opening, or damage
 /// found while searching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

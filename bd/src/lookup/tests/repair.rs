@@ -34,6 +34,55 @@ fn an_index_found_damaged_while_searching_is_rebuilt_at_once() {
 }
 
 #[test]
+fn a_discarded_index_is_rebuilt_despite_another_dictionarys_failure_or_crash() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    let failed = |data: &DataDir| {
+        std::fs::write(Job::Migrate.failed_path(data), "other-book: boom").unwrap();
+    };
+    let crashed = |data: &DataDir| crate::retry::start_migration(data).unwrap();
+    // the other dictionary may itself still be waiting for that upgrade
+    let still_broken = |data: &DataDir| {
+        add_broken_dict(data);
+        failed(data);
+    };
+    let held_back: [&dyn Fn(&DataDir); 3] = [&failed, &crashed, &still_broken];
+    for hold_back in held_back {
+        for keyword in [false, true] {
+            let data = data_with_good_dict();
+            hold_back(&data);
+            let started = RefCell::new(vec![]);
+            let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+            let wf = data.file("wf");
+            let v = if keyword {
+                search_dict_with(&data, &wf, "good", "word", &spawn, &panics)
+            } else {
+                lookup_with(&data, &wf, "word", &spawn, &panics)
+            }
+            .unwrap();
+            assert!(titles(&v).contains(&DAMAGED.0.to_string()), "{v}");
+            assert!(!v.to_string().contains("failed"), "{v}");
+            assert!(!data.index("good").exists());
+            assert_eq!(*started.borrow(), [Job::Migrate]);
+            std::fs::remove_dir_all(data.path()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_rebuild_of_a_discarded_index_that_fails_backs_off() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    let data = data_with_good_dict();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    lookup_with(&data, &data.file("wf"), "word", &spawn, &panics).unwrap();
+    std::fs::write(Job::Migrate.failed_path(&data), "good: disk full").unwrap();
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &panics).unwrap();
+    assert!(v.to_string().contains("good: disk full"), "{v}");
+    assert_eq!(*started.borrow(), [Job::Migrate]);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
 fn one_broken_index_does_not_block_the_healthy_dictionaries() {
     let data = data_with_good_dict();
     add_broken_dict(&data);
@@ -472,9 +521,13 @@ fn an_index_pointing_at_the_wrong_definition_is_rebuilt_from_a_sound_pack() {
     b.finish(data.index("good")).unwrap();
     let started = RefCell::new(vec![]);
     let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    // another dictionary's recent failure does not hold this rebuild back
+    std::fs::write(Job::Migrate.failed_path(&data), "other-book: boom").unwrap();
     lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
     assert!(!data.index("good").exists());
     assert_eq!(*started.borrow(), [Job::Migrate]);
+    // the migration just started clears the old marker, which `needs_reimport` also reads
+    std::fs::remove_file(Job::Migrate.failed_path(&data)).unwrap();
     assert!(!crate::pack::needs_reimport(&data, "good"));
     std::fs::remove_dir_all(data.path()).unwrap();
 }
