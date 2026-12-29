@@ -3,12 +3,14 @@ use crate::import::{import, Objects};
 use crate::store::{imported_ids, share_data, write_atomic, DataDir, Job};
 use crate::{dict, ui};
 use anyhow::{bail, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Import the built-in dictionaries, holding the setup lock while it runs; no workflow objects.
 /// Background workers respect the retry window after acquiring the setup lock.
 pub fn run(data: &DataDir, wf_dir: &Path, background: bool) -> Result<()> {
-    run_locked(data, background, || import_builtin(data, wf_dir))
+    run_locked(data, background, || {
+        import_builtin(data, wf_dir, dict::builtin_paths())
+    })
 }
 
 fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -42,8 +44,8 @@ fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<
     r
 }
 
-fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
-    let found = dict::builtin_paths();
+/// Import each of the `found` (path, id) books that is not registered or whose pack is damaged.
+fn import_builtin(data: &DataDir, wf_dir: &Path, found: Vec<(PathBuf, String)>) -> Result<()> {
     if found.is_empty() {
         bail!("No built-in dictionary found. Open Dictionary.app > Settings and tick New Oxford American Dictionary and the Thesaurus, then try again (or .dict-import another)");
     }
@@ -176,6 +178,32 @@ mod tests {
         std::fs::write(data.pack(ids[0]), "BDPACK02 junk after the header").unwrap();
         crate::pack::reindex_from_pack(&data, ids[0]).unwrap_err();
         assert!(!done(&data, ids));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_imports_a_registered_builtin_book_again_only_if_its_pack_is_damaged() {
+        let dir = std::env::temp_dir().join(format!("bd-setup-damaged-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let ids = ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"];
+        for id in ids {
+            register_dict(&data, "Book", id).unwrap();
+            std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+            std::fs::write(data.pack(id), "").unwrap();
+        }
+        // nothing is there to import from, so an attempt shows as that book's error
+        let found = || {
+            ids.map(|id| (dir.join("gone.dictionary"), id.to_string()))
+                .to_vec()
+        };
+        import_builtin(&data, &dir, found()).unwrap();
+        std::fs::write(data.pack(ids[0]), "BDPACK02 junk after the header").unwrap();
+        crate::pack::reindex_from_pack(&data, ids[0]).unwrap_err();
+        let err = import_builtin(&data, &dir, found())
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with(&format!("{}: ", ids[0])), "{err}");
+        assert!(!err.contains(ids[1]), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

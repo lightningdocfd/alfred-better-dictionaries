@@ -157,3 +157,12 @@ fn a_part_of_the_query_beats_a_full_list_of_typo_matches() {
         hit("atrial flutter", T_PHRASE + 2)
     );
 }
+
+#[test]
+fn equal_scores_at_the_candidate_cap_keep_the_lower_doc_ids() {
+    let mut docs = vec![("zeta alpha", "", ""); CANDIDATE_CAP];
+    // shorter titles would be listed first if any of them got past the cap
+    docs.extend([("b alpha", "", ""); 10]);
+    let (_d, ix) = build(&docs);
+    assert_eq!(titles(&ix, "zzzz alpha"), ["zeta alpha"; 9]);
+}
