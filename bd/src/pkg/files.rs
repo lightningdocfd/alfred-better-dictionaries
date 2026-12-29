@@ -84,7 +84,7 @@ fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
 
 /// Copy `file` to `<file>.<tag>`, or to `<file>.<tag>-2`, `-3`, … when an earlier backup with
 /// other contents holds that name; a backup with the same contents is reused. Returns its path.
-pub(super) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
+pub(crate) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
     let current = std::fs::read(file)?;
     for n in 1..=1000u32 {
         let name = if n == 1 {

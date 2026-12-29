@@ -1,4 +1,5 @@
 //! `bd factory-reset`: forget every import and restore the workflow's original `info.plist`.
+use crate::pkg::keep_copy;
 use crate::store::{
     copy_atomic, is_lock_file, try_own_data, write_atomic_with, DataDir, Durability, Job,
 };
@@ -90,10 +91,10 @@ pub fn save_original(wf_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Put the original workflow plist back (keeping the current one as `info.plist.bkp`), then empty
-/// the data folder. Refuses while a setup, upgrade or import is running; the plist is replaced
-/// first so a failure there deletes nothing, and lock files stay so their holders keep excluding
-/// each other.
+/// Put the original workflow plist back (keeping the current one as `info.plist.bkp`, or `.bkp-2`,
+/// `.bkp-3`, … so that no earlier backup is overwritten), then empty the data folder. Refuses while
+/// a setup, upgrade or import is running; the plist is replaced first so a failure there deletes
+/// nothing, and lock files stay so their holders keep excluding each other.
 pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
     let target = checked_target(data, wf_dir)?;
     let original = wf_dir.join("info.plist.orig");
@@ -120,7 +121,7 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
             .and_then(Value::as_string)
             .context("the live plist has no bundleid")?;
         let restored = checked_original(&original, bundle_id, live.has_object(graph::LOOKUP_UI))?;
-        copy_atomic(&plist, &wf_dir.join("info.plist.bkp"))?;
+        keep_copy(&plist, "bkp")?;
         write_atomic_with(&plist, Durability::Sync, |w| Ok(w.write_all(&restored)?))?;
     }
     clear_except_locks(&target)
@@ -307,6 +308,27 @@ mod tests {
             std::fs::read_to_string(wf.join("info.plist.bkp")).unwrap(),
             CHANGED
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_later_reset_keeps_the_earlier_plist_backups() {
+        let (root, wf, data) = workflow_with_data("bkp-twice");
+        let read = |name: &str| std::fs::read_to_string(wf.join(name)).unwrap();
+        // the second reset has only the restored plist to keep
+        run(&data, &wf).unwrap();
+        run(&data, &wf).unwrap();
+        assert_eq!(read("info.plist.bkp"), CHANGED);
+        assert_eq!(read("info.plist.bkp-2"), original());
+        // another edited plist gets its own name, and a repeated one reuses it
+        let edited = CHANGED.replace("</dict>", "<key>x</key><true/></dict>");
+        for _ in 0..2 {
+            std::fs::write(wf.join("info.plist"), &edited).unwrap();
+            run(&data, &wf).unwrap();
+        }
+        assert_eq!(read("info.plist.bkp"), CHANGED);
+        assert_eq!(read("info.plist.bkp-3"), edited);
+        assert!(!wf.join("info.plist.bkp-4").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
