@@ -1,6 +1,6 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
-//! Layout (version 6; all integers little-endian):
+//! Layout (version 7; all integers little-endian):
 //!   header  : magic[8] | n_docs u32 | pack_id u32 | pack_len u64 | 7 x (offset u64, len u64)
 //!             (`pack_len` is the byte length of the paired `defs.pack` and `pack_id` its
 //!             generation id; 0 = unknown)
@@ -9,7 +9,7 @@
 //!              off | len (the gzip block in `defs.pack`) | start | size (the definition in the
 //!              inflated block)
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
-//!   section 3: head terms    words of titles + inflected forms (every `.infg .inf`)
+//!   section 3: head terms    words of titles + inflected forms (each `.infg .inf`, capped)
 //!   section 4: full terms    words of the whole definition text (common words dropped)
 //!   section 5: shown offsets u64 x (n+1)       into section 6
 //!   section 6: shown records hash u64 | subtitle | pronunciation (varint-prefixed strings):
