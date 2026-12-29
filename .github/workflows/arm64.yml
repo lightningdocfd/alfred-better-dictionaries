@@ -4,7 +4,8 @@ name: Apple silicon
 # are often never assigned: GitHub then cancels the job, which fails its whole run even with
 # continue-on-error. Releases do not wait for this.
 on:
-  # Only pushes to the default branch get past the job's `if`, so no fork's package is run.
+  # The branch filter and the job's `if` let only pushes to main through, so no fork's package
+  # is run.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI]
     types: [completed]
@@ -23,13 +24,15 @@ jobs:
     timeout-minutes: 15
     permissions:
       actions: read
-      contents: read
     steps:
-      # the commit CI built, so the smoke test matches the package
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # No checkout: the smoke test and its fixture come from the CI run too, so they match the
+      # package.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          persist-credentials: false
+          name: smoke-test
+          path: .github
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: workflow
@@ -37,4 +40,4 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Smoke test the packaged workflow
-        run: .github/smoke.sh "$PWD"/dist/*.alfredworkflow
+        run: bash .github/smoke.sh "$PWD"/dist/*.alfredworkflow
