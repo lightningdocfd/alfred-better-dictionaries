@@ -63,6 +63,7 @@ fn is_accent(c: char, base: char) -> bool {
         '\u{0306}' => "ажеиу",
         '\u{0308}' => "аәжзиіоөучыэ",
         '\u{030B}' => "у",
+        '\u{030F}' => "ѵ",
         _ => "",
     };
     ('\u{0300}'..='\u{036F}').contains(&c) && !base.to_lowercase().all(|b| letters.contains(b))
@@ -295,6 +296,7 @@ mod tests {
             "ӣ",
             "ӯ",
             "ӳ",
+            "ѷ",
         ] {
             assert_eq!(tokens(word), [word]);
             assert_eq!(tokens(&word.nfd().collect::<String>()), [word]);
@@ -305,6 +307,8 @@ mod tests {
             tokens("замо\u{301}к Ѝ ѐ ёлка Ё\u{301} й\u{301} ќу\u{301}"),
             ["замок", "и", "е", "елка", "е", "й", "ќу"]
         );
+        // the double grave marks stress too, except where it makes ѷ
+        assert_eq!(tokens("ѵ пра\u{30f}вда"), ["ѵ", "правда"]);
     }
 
     #[test]
