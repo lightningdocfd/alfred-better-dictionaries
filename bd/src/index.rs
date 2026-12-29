@@ -1,6 +1,6 @@
 //! On-disk search index (`<dict>/index.bin`), memory-mapped at query time.
 //!
-//! Layout (version 6; all integers little-endian):
+//! Layout (version 7; all integers little-endian):
 //!   header  : magic[8] | n_docs u32 | pack_id u32 | pack_len u64 | 7 x (offset u64, len u64)
 //!             (`pack_len` is the byte length of the paired `defs.pack` and `pack_id` its
 //!             generation id; 0 = unknown)
@@ -9,7 +9,7 @@
 //!              off | len (the gzip block in `defs.pack`) | start | size (the definition in the
 //!              inflated block)
 //!   section 2: title order   u32 x n           doc ids sorted by folded title
-//!   section 3: head terms    words of titles + inflected forms (every `.infg .inf`)
+//!   section 3: head terms    words of titles + inflected forms (each `.infg .inf`, capped)
 //!   section 4: full terms    words of the whole definition text (common words dropped)
 //!   section 5: shown offsets u64 x (n+1)       into section 6
 //!   section 6: shown records hash u64 | subtitle | pronunciation (varint-prefixed strings):
@@ -41,7 +41,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Bumped whenever what an index holds changes, so older indexes are rebuilt from their pack.
-pub(crate) const MAGIC: &[u8; 8] = b"BDIDX006";
+pub(crate) const MAGIC: &[u8; 8] = b"BDIDX008";
 /// Bumped whenever `Index::open`'s full checks change, so older validation markers stop counting.
 const CHECKS: u32 = 3;
 /// Start of the checksum trailer.
@@ -306,10 +306,20 @@ impl Index {
 
     /// First position in title order whose folded title is >= `key`.
     pub fn title_lower_bound(&self, key: &str) -> usize {
+        self.title_partition(|title| title < key)
+    }
+
+    /// Position in title order just past the folded titles that start with `prefix`.
+    pub fn title_prefix_end(&self, prefix: &str) -> usize {
+        self.title_partition(|title| title < prefix || title.starts_with(prefix))
+    }
+
+    /// First position in title order whose folded title is not `before`.
+    fn title_partition(&self, before: impl Fn(&str) -> bool) -> usize {
         let (mut lo, mut hi) = (0, self.n);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if fold_key(self.doc(self.sorted_doc(mid)).title).as_str() < key {
+            if before(&fold_key(self.doc(self.sorted_doc(mid)).title)) {
                 lo = mid + 1;
             } else {
                 hi = mid;
