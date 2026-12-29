@@ -30,8 +30,29 @@ fn build(n: usize, path: &str) {
     b.finish(path).unwrap();
 }
 
-/// Build a small index, let `patch` edit its bytes, and return what `Index::open` says.
+/// Cut the checksum trailer off, so that damage reaches the structural checks behind it.
+fn strip_sum(bytes: &mut Vec<u8>) {
+    let (off, len) = sec(bytes, SECTIONS - 1);
+    bytes.truncate(off + len);
+}
+
+fn build_unsummed(n: usize, path: &str) {
+    build(n, path);
+    let mut bytes = std::fs::read(path).unwrap();
+    strip_sum(&mut bytes);
+    std::fs::write(path, &bytes).unwrap();
+}
+
+/// `open_summed` on an index without its checksum, which only the structural checks guard.
 fn open_patched(name: &str, patch: impl Fn(&mut Vec<u8>)) -> Result<Index> {
+    open_summed(name, |b| {
+        strip_sum(b);
+        patch(b);
+    })
+}
+
+/// Build a small index, let `patch` edit its bytes, and return what `Index::open` says.
+fn open_summed(name: &str, patch: impl Fn(&mut Vec<u8>)) -> Result<Index> {
     let path = tmp(name);
     build(50, &path);
     let mut bytes = std::fs::read(&path).unwrap();
@@ -77,7 +98,7 @@ fn a_full_validation_writes_the_marker_for_this_exact_file() {
 #[test]
 fn a_matching_marker_skips_only_the_full_checks() {
     let path = tmp("marker-skip");
-    build(50, &path);
+    build_unsummed(50, &path);
     corrupt_in_place(&path);
     assert!(
         Index::open(&path).is_err(),
@@ -141,7 +162,7 @@ fn a_word_in_over_an_eighth_of_a_large_dictionary_is_left_out() {
 #[test]
 fn an_index_changed_after_its_validation_is_checked_again() {
     let path = tmp("marker-stale");
-    build(50, &path);
+    build_unsummed(50, &path);
     Index::open(&path).unwrap();
     corrupt_in_place(&path);
     assert!(Index::open(&path).is_err(), "a stale marker is ignored");
@@ -151,7 +172,7 @@ fn an_index_changed_after_its_validation_is_checked_again() {
 #[test]
 fn a_rewrite_that_restores_the_mtime_is_still_checked_again() {
     let path = tmp("marker-ctime");
-    build(50, &path);
+    build_unsummed(50, &path);
     Index::open(&path).unwrap();
     let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
     corrupt_in_place(&path);
@@ -171,7 +192,7 @@ fn a_marker_that_names_another_file_or_is_garbage_is_ignored() {
     let (good, bad) = (tmp("marker-good"), tmp("marker-bad"));
     build(50, &good);
     Index::open(&good).unwrap();
-    build(50, &bad);
+    build_unsummed(50, &bad);
     corrupt_in_place(&bad);
     let (good_marker, bad_marker) = (marker_path(Path::new(&good)), marker_path(Path::new(&bad)));
     std::fs::copy(&good_marker, &bad_marker).unwrap();
@@ -265,7 +286,7 @@ fn sec(bytes: &[u8], i: usize) -> (usize, usize) {
 
 #[test]
 fn open_accepts_a_good_index() {
-    let ix = open_patched("good", |_| {}).unwrap();
+    let ix = open_summed("good", |_| {}).unwrap();
     assert_eq!(ix.n, 50);
     assert_eq!(ix.head().n, 50);
     assert!(ix.full().exact(b"def7").is_some());
@@ -305,6 +326,14 @@ fn open_rejects_corrupt_term_sections() {
         b[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
         let at1 = at - 8;
         b[at1..at1 + 8].copy_from_slice(&5u64.to_le_bytes());
+    })
+    .is_err());
+    // the last post_off of the head section points past the posting bytes
+    assert!(open_patched("postend", |b| {
+        let (o, _) = sec(b, 3);
+        let n = u32::from_le_bytes(le_bytes(b, o)) as usize;
+        let at = o + 4 + (n + 1) * 4 + n * 8;
+        b[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     })
     .is_err());
     // term_off[1] of the head section passes term_off[2], though both lie inside the term bytes
@@ -500,16 +529,13 @@ fn a_changed_byte_in_a_record_or_posting_is_refused() {
     let (full, full_len) = sec(&good, 4);
     let (shown, _) = sec(&good, 6);
     for at in [title, full + full_len - 1, shown + 3] {
-        let r = open_patched("flip", |b| b[at] ^= 1);
+        let r = open_summed("flip", |b| b[at] ^= 1);
         assert!(r.is_err(), "byte {at}");
     }
 }
 
 #[test]
 fn an_index_without_a_checksum_still_opens() {
-    let r = open_patched("nosum", |b| {
-        let (off, len) = sec(b, SECTIONS - 1);
-        b.truncate(off + len);
-    });
+    let r = open_patched("nosum", |_| {});
     assert!(r.is_ok(), "written by an earlier bd");
 }
