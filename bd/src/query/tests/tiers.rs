@@ -192,3 +192,146 @@ fn a_whole_form_past_the_prefix_scan_cap_is_ranked_before_shorter_titles() {
     let r = ranked(&ix, "s");
     assert_eq!(r[..2], [hit("szzzzzzzzzz", T_FORM), hit("sb0", T_PREFIX)]);
 }
+
+#[test]
+fn among_exact_titles_the_one_spelled_as_typed_leads() {
+    let (_d, ix) = build(&[
+        ("C", "", "the third letter"),
+        ("c.", "", "century"),
+        ("C++", "", "a programming language"),
+        ("re", "", "about"),
+        ("re-", "", "again"),
+        ("Polish", "", "of Poland"),
+        ("polish", "", "make shiny"),
+        ("cafe", "", "a small restaurant"),
+        ("café", "", "the same"),
+        ("S", "", "the letter"),
+        ("-s", "", "a plural ending"),
+        ("R &amp; D", "", "research"),
+        ("r &amp; d", "", "the same"),
+    ]);
+    for (query, first) in [
+        ("C++", "C++"),
+        ("c++", "C++"),
+        (" C++ ", "C++"),
+        ("c.", "c."),
+        ("C", "C"),
+        ("re-", "re-"),
+        ("-s", "-s"),
+        ("S", "S"),
+        ("Polish", "Polish"),
+        ("polish", "polish"),
+        ("café", "café"),
+        // as macOS may pass it, the accent apart from its letter
+        ("cafe\u{301}", "café"),
+        ("r & d", "r &amp; d"),
+    ] {
+        let best = ranked(&ix, query);
+        assert_eq!(best[0], hit(first, T_EXACT), "{query}: {best:?}");
+    }
+    // the rank also decides what survives a short list
+    let one = search(&ix, "C++", 1);
+    assert_eq!(ix.doc(one[0].doc).title, "C++");
+}
+
+#[test]
+fn the_forms_of_sigma_differ_only_in_case() {
+    let (_d, ix) = build(&[
+        ("όδοσ", "", "folded alike only"),
+        ("ΟΔΟΣ", "", "a road"),
+        ("ı", "", "dotless"),
+        ("I", "", "the letter"),
+        ("Straße", "", "folded alike only"),
+        ("STRASSE", "", "a street"),
+    ]);
+    for (query, first) in [
+        ("οδοσ", "ΟΔΟΣ"),
+        ("οδος", "ΟΔΟΣ"),
+        ("i", "I"),
+        ("strasse", "STRASSE"),
+    ] {
+        let best = ranked(&ix, query);
+        assert_eq!(best[0], hit(first, T_EXACT), "{query}: {best:?}");
+    }
+}
+
+#[test]
+fn a_long_title_is_exact_only_when_all_of_it_is_typed() {
+    let cut = "one two three four five six seven eight nine ten eleven twelve";
+    let whole = format!("{cut} thirteen fourteen");
+    let other = format!("{cut} thirteen other");
+    let form = format!("{cut} thirteen forms");
+    let (_d, ix) = build(&[
+        (cut, "", "x"),
+        (&other, "", "x"),
+        (&whole, "", "x"),
+        ("proverb", &form, "x"),
+    ]);
+    let best = ranked(&ix, &whole);
+    assert_eq!(best[0], hit(&whole, T_EXACT), "{best:?}");
+    assert!(best[1..].iter().all(|h| h.1 < T_FORM), "{best:?}");
+    let best = ranked(&ix, &form);
+    assert_eq!(best[0], hit("proverb", T_FORM), "{best:?}");
+    assert!(best[1..].iter().all(|h| h.1 < T_FORM), "{best:?}");
+    assert_eq!(ranked(&ix, cut)[0], hit(cut, T_EXACT));
+}
+
+#[test]
+fn an_unfinished_last_word_past_the_term_cap_still_finds_its_title() {
+    // more terms start with "ne" than a prefix is expanded to, the wanted ones last
+    let mut words: Vec<String> = (0..TERM_EXPANSION_CAP)
+        .map(|i| format!("nea{i:04}"))
+        .collect();
+    words.extend(["new york".into(), "newquay harbour".into()]);
+    let mut docs: Vec<(&str, &str, &str)> = words.iter().map(|w| (w.as_str(), "", "x")).collect();
+    docs.push(("big apple", "york, neville", "x"));
+    docs.push(("yorkshire nether", "", "x"));
+    let (_d, ix) = build(&docs);
+    for query in ["york ne", "york n"] {
+        let found = ranked(&ix, query);
+        assert_eq!(found[0], hit("new york", T_TITLE_WORDS), "{query}");
+        assert!(
+            found.contains(&hit("big apple", T_HEAD_WORDS)),
+            "{query}: {found:?}"
+        );
+    }
+    // the same when an earlier word is mistyped
+    assert_eq!(
+        ranked(&ix, "yorkshrie ne")[0],
+        hit("yorkshire nether", T_TYPO)
+    );
+}
+
+#[test]
+fn titles_recovered_past_the_term_cap_push_out_nothing_already_found() {
+    // a full list of long titles whose "ne" word is past the cap, all before the wanted one
+    let nea: Vec<String> = (0..TERM_EXPANSION_CAP)
+        .map(|i| format!("nea{i:04}"))
+        .collect();
+    let long: Vec<String> = (0..CANDIDATE_CAP)
+        .map(|i| format!("big old york nez{i:04}"))
+        .collect();
+    let mut docs: Vec<(&str, &str, &str)> = long.iter().map(|w| (w.as_str(), "", "x")).collect();
+    docs.extend(nea.iter().map(|w| (w.as_str(), "", "x")));
+    docs.push(("nea0000 york", "", "x"));
+    let (_d, ix) = build(&docs);
+    assert_eq!(
+        ranked(&ix, "york ne")[0],
+        hit("nea0000 york", T_TITLE_WORDS)
+    );
+}
+
+#[test]
+fn the_shortest_recovered_titles_survive_a_full_list_of_them() {
+    let nea: Vec<String> = (0..TERM_EXPANSION_CAP)
+        .map(|i| format!("nea{i:04}"))
+        .collect();
+    let long: Vec<String> = (0..CANDIDATE_CAP)
+        .map(|i| format!("big old york nez{i:04}"))
+        .collect();
+    let mut docs: Vec<(&str, &str, &str)> = long.iter().map(|w| (w.as_str(), "", "x")).collect();
+    docs.extend(nea.iter().map(|w| (w.as_str(), "", "x")));
+    docs.push(("new york", "", "x"));
+    let (_d, ix) = build(&docs);
+    assert_eq!(ranked(&ix, "york ne")[0], hit("new york", T_TITLE_WORDS));
+}

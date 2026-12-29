@@ -86,3 +86,41 @@ fn a_function_word_in_the_line_is_not_needed() {
     ]);
     assert_eq!(titles(&ix, "kick the bucket"), ["croak", "go"]);
 }
+
+#[test]
+fn the_best_definition_match_is_found_past_the_candidate_cap() {
+    // a term in more than an eighth of the entries is not indexed, hence so many entries
+    let (hits, n) = (CANDIDATE_CAP + 500, (CANDIDATE_CAP + 500) * 8);
+    let dir = tempdir::Dir::new();
+    let mut b = Builder::new();
+    for i in 0..n {
+        let mut p = Prepared {
+            rec: DocRec {
+                title: format!("t{i}"),
+                name: format!("n{i}"),
+                off: i as u64,
+                len: 1,
+                size: 4000,
+                ..Default::default()
+            },
+            full_terms: vec![],
+            shown: Default::default(),
+        };
+        if i < hits {
+            p.full_terms.push("zeta".into());
+        }
+        // the last two matches rank first: one by its result line, one by its size
+        if i == hits - 2 {
+            p.shown.subtitle = "the letter zeta".into();
+        }
+        if i == hits - 1 {
+            p.rec.size = 40;
+        }
+        b.add(&p);
+    }
+    let path = format!("{}/index.bin", dir.path);
+    b.finish(&path).unwrap();
+    let ix = Index::open(&path).unwrap();
+    let expected = [format!("t{}", hits - 2), format!("t{}", hits - 1)];
+    assert_eq!(titles(&ix, "zeta")[..2], expected);
+}
