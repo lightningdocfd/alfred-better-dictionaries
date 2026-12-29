@@ -7,7 +7,7 @@ Every word and definition here is invented, so nothing of Apple's is committed.
 The bundle has the layout `bd import` reads (see bd/src/appledict.rs):
 Contents/Info.plist and Contents/Resources/Body.data, whose body starts at 0x60
 and holds one zlib section of length-prefixed <d:entry> records. The smoke test
-in .github/workflows/build.yml looks up these words, so change them together.
+in .github/smoke.sh looks up these words, so change them together.
 """
 import pathlib
 import plistlib

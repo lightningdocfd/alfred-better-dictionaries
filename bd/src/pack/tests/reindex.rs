@@ -141,7 +141,7 @@ fn a_damaged_pack_is_refused_and_left_as_it_is() {
     let mut newer = good.clone();
     newer[7] = b'3';
     let old_pack: Vec<u8> = gzip(defn("a", 1).as_bytes()).unwrap();
-    let cases: [(&str, Vec<u8>, &str); 9] = [
+    let cases: [(&str, Vec<u8>, &str); 10] = [
         (
             "cut inside a block",
             good[..good.len() - 5].to_vec(),
@@ -166,6 +166,11 @@ fn a_damaged_pack_is_refused_and_left_as_it_is() {
             "inside a definition",
         ),
         ("an empty block", block(b""), "holds no definitions"),
+        (
+            "an empty block after good ones",
+            [good.as_slice(), &gzip(b"").unwrap()].concat(),
+            "holds no definitions",
+        ),
         (
             "an old pack cut short",
             old_pack[..old_pack.len() - 3].to_vec(),
@@ -336,5 +341,16 @@ fn an_oversized_definition_in_an_old_pack_is_refused() {
     assert!(error.to_string().contains("larger than"), "{error}");
     assert_eq!(std::fs::read(data.pack("d")).unwrap(), pack);
     assert!(!data.index("d").exists());
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_legacy_folder_without_pages_is_nothing_to_rebuild_from() {
+    let data = tmp_data("nopages");
+    let html = data.legacy_html("dict");
+    std::fs::create_dir_all(&html).unwrap();
+    assert!(needs_reimport(&data, "dict"), "an empty folder");
+    std::fs::write(html.join("a.html"), "").unwrap();
+    assert!(!needs_reimport(&data, "dict"), "a page to migrate");
     std::fs::remove_dir_all(data.path()).unwrap();
 }

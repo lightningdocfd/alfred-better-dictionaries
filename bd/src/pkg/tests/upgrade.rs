@@ -178,30 +178,21 @@ fn upgrade_moves_an_inline_script_object_to_the_external_script_form() {
     assert!(temps.is_empty(), "{temps:?}");
 }
 
-/// Make `dir` read-only (no new files) for the guard's lifetime.
-struct ReadOnly(PathBuf);
-impl ReadOnly {
-    fn new(dir: &Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        ReadOnly(dir.to_path_buf())
-    }
-}
-impl Drop for ReadOnly {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-    }
-}
-
 #[test]
 fn a_failed_plist_write_leaves_the_original_intact() {
     let t = Tmp::new();
     let dest = make_installed(&t.0);
     let path = dest.join(PLIST);
     let before = std::fs::read(&path).unwrap();
-    let _ro = ReadOnly::new(&dest);
-    assert!(patch_plist(&path, &say_plist(false, "2.0")).is_err());
+    // a folder where the temp file goes fails the write for root too, unlike permission bits
+    let tmp = crate::store::temp_path(&path);
+    std::fs::create_dir(&tmp).unwrap();
+    let err = patch_plist(&path, &say_plist(false, "2.0")).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains(&format!("creating {}", tmp.display())),
+        "{err}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
@@ -214,7 +205,8 @@ fn upgrade_leaves_the_live_graph_untouched_if_the_original_cannot_be_patched() {
     let live = dest.join(PLIST);
     std::fs::write(&live, V011).unwrap();
     std::fs::write(dest.join("info.plist.orig"), "broken plist").unwrap();
-    assert!(upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).is_err());
+    let err = upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap_err();
+    assert!(format!("{err:#}").contains("delete it"), "{err:#}");
     assert_eq!(std::fs::read(&live).unwrap(), V011);
 }
 
@@ -379,4 +371,31 @@ fn upgrade_changes_nothing_if_a_plist_cannot_be_patched() {
     assert_eq!(std::fs::read(dest.join("info.plist.orig")).unwrap(), V011);
     assert_eq!(std::fs::read(dest.join("sayipa.sh")).ok(), script);
     assert!(!dest.join("bd").exists());
+}
+
+#[test]
+fn upgrade_takes_the_about_text_a_fresh_install_gets() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let mut release = read(LATEST);
+    let root = release.as_dictionary_mut().unwrap();
+    root.insert(
+        "readme".into(),
+        Value::String("the plist's own text".into()),
+    );
+    release.to_file_xml(repo.join(PLIST)).unwrap();
+    let dest = make_installed(&t.0);
+    std::fs::write(dest.join(PLIST), V011).unwrap();
+    std::fs::write(dest.join("info.plist.orig"), V011).unwrap();
+    let out = t.0.join("output");
+    package(&repo, &out).unwrap();
+    upgrade(&repo, Some(&dest), |_| Ok(()), |_, ()| Ok(())).unwrap();
+    let readme = |p: PathBuf| {
+        let wf = Value::from_file(p).unwrap();
+        wf.as_dictionary().unwrap()["readme"].clone()
+    };
+    let fresh = readme(out.join(PLIST));
+    for name in [PLIST, "info.plist.orig"] {
+        assert_eq!(readme(dest.join(name)), fresh, "{name}");
+    }
 }
