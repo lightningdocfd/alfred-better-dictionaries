@@ -391,3 +391,23 @@ fn longer_sub_phrase_beats_shorter_one_beyond_four_words() {
         ["alpha beta gamma delta epsilon", "alpha beta gamma delta"]
     );
 }
+
+#[test]
+fn the_definition_tier_never_holds_more_than_the_limit_of_keys() {
+    for limit in [0, 1, 3, 100, 200] {
+        let mut top = Top::new();
+        // 101 is prime, so this offers 0..101 once each, out of order
+        for i in 0..101u64 {
+            let key = i * 37 % 101;
+            keep_top(&mut top, limit, key, key as u32 + 1);
+            assert!(top.len() <= limit);
+        }
+        let mut kept: Vec<(u64, u32)> = top.into_iter().map(|Reverse(k)| k).collect();
+        kept.sort_unstable();
+        let want: Vec<(u64, u32)> = (0..101u64)
+            .skip(101usize.saturating_sub(limit))
+            .map(|k| (k, k as u32 + 1))
+            .collect();
+        assert_eq!(kept, want, "limit {limit}");
+    }
+}

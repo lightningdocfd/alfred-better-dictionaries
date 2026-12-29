@@ -20,7 +20,8 @@ mod typos;
 
 use crate::index::{fold_key, Index, Terms};
 use crate::text::{ascii_words, tokens, unescape_entities};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use typos::{fuzzy_terms, typo_distance};
 
 pub const T_EXACT: u64 = 100;
@@ -119,6 +120,21 @@ fn mk_typo_key(dist: usize, title_chars: usize, doc: u32) -> u64 {
         | ((15 - dist.min(15)) as u64) << 44
         | ((0xFFF - title_chars.min(0xFFF)) as u64) << 32
         | (u32::MAX - doc) as u64
+}
+
+/// The `limit` highest keys seen so far, with their docs; the lowest of them is on top. Keys are
+/// unique (they hold the doc id), so which are kept does not depend on the order of offering.
+type Top = BinaryHeap<Reverse<(u64, u32)>>;
+
+/// Keep `(key, doc)` if it is among the best `limit`, never holding more than that.
+fn keep_top(top: &mut Top, limit: usize, key: u64, doc: u32) {
+    if top.len() < limit {
+        top.push(Reverse((key, doc)));
+    } else if let Some(mut lowest) = top.peek_mut() {
+        if key > lowest.0 .0 {
+            *lowest = Reverse((key, doc));
+        }
+    }
 }
 
 /// Record a candidate; untitled entries (front matter) are never results.
@@ -397,7 +413,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                 acc.retain(|d| l.binary_search(d).is_ok());
             }
             // Every match is ranked: a cut by doc id would hide better entries further on. Only
-            // titles the index says hold a query word are tokenized, and only the top keys kept.
+            // titles the index says hold a query word are tokenized, and only the top keys are held.
             let words: Vec<&String> = qt
                 .iter()
                 .filter(|q| !STOPWORDS.contains(&q.as_str()))
@@ -408,7 +424,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                 titled.extend(docs.into_iter().filter(|d| d.1).map(|d| d.0));
             }
             titled.sort_unstable();
-            let mut keys: Vec<(u64, u32)> = vec![];
+            let mut top = Top::new();
             for doc in acc {
                 if best.contains_key(&doc) {
                     continue;
@@ -427,14 +443,10 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
                 let key = mk_full_key(T_FULL + named * 2, line, common, d.size, doc);
                 // `put` drops untitled entries, so they must not take a place among the kept
                 if !d.title.trim().is_empty() {
-                    keys.push((key, doc));
+                    keep_top(&mut top, limit, key, doc);
                 }
             }
-            if keys.len() > limit {
-                keys.select_nth_unstable_by_key(limit, |k| std::cmp::Reverse(k.0));
-                keys.truncate(limit);
-            }
-            for (key, doc) in keys {
+            for Reverse((key, doc)) in top {
                 put(ix, &mut best, doc, key);
             }
         }
@@ -507,7 +519,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         .into_iter()
         .map(|(doc, key)| Hit { doc, key })
         .collect();
-    hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.key));
+    hits.sort_unstable_by_key(|a| Reverse(a.key));
     hits.truncate(limit);
     hits
 }
