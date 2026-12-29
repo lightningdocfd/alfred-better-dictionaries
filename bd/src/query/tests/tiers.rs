@@ -159,6 +159,15 @@ fn a_part_of_the_query_beats_a_full_list_of_typo_matches() {
 }
 
 #[test]
+fn equal_scores_at_the_candidate_cap_keep_the_lower_doc_ids() {
+    let mut docs = vec![("zeta alpha", "", ""); CANDIDATE_CAP];
+    // shorter titles would be listed first if any of them got past the cap
+    docs.extend([("b alpha", "", ""); 10]);
+    let (_d, ix) = build(&docs);
+    assert_eq!(titles(&ix, "zzzz alpha"), ["zeta alpha"; 9]);
+}
+
+#[test]
 fn the_shortest_titles_past_the_prefix_scan_cap_are_ranked() {
     // the scan's cap is filled by titles that sort before the short ones
     let mut words: Vec<String> = (0..PREFIX_SCAN_CAP).map(|i| format!("sa{i:04}x")).collect();

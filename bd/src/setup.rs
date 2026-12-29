@@ -4,12 +4,16 @@ use crate::retry::record_failure;
 use crate::store::{imported_ids, share_data, write_atomic, DataDir, Job};
 use crate::{dict, ui};
 use anyhow::{bail, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Import the built-in dictionaries, holding the setup lock while it runs; no workflow objects.
 /// Background workers respect the retry window after acquiring the setup lock.
 pub fn run(data: &DataDir, wf_dir: &Path, background: bool) -> Result<()> {
-    run_locked(data, background, || import_builtin(data, wf_dir))
+    run_locked(data, background, || {
+        import_builtin(data, dict::builtin_paths(), |path| {
+            import(data, wf_dir, path, Objects::Skip).map(drop)
+        })
+    })
 }
 
 fn run_locked(data: &DataDir, background: bool, import: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -70,8 +74,12 @@ fn record_early(data: &DataDir, background: bool, error: &anyhow::Error) {
     record_failure(data, Job::Setup, error);
 }
 
-fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
-    let found = dict::builtin_paths();
+/// Import each of the `found` (path, id) books that is not registered or whose pack is damaged.
+fn import_builtin(
+    data: &DataDir,
+    found: Vec<(PathBuf, String)>,
+    mut import: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     if found.is_empty() {
         bail!("No built-in dictionary found. Open Dictionary.app > Settings and tick New Oxford American Dictionary and the Thesaurus, then try again (or .dict-import another)");
     }
@@ -81,7 +89,7 @@ fn import_builtin(data: &DataDir, wf_dir: &Path) -> Result<()> {
         if have.contains(id) && !crate::pack::needs_reimport(data, id) {
             continue;
         }
-        if let Err(e) = import(data, wf_dir, path, Objects::Skip) {
+        if let Err(e) = import(path) {
             ui::log_line(data, &format!("ERROR importing {id}: {e:?}"));
             failed.push(format!("{id}: {e}"));
         }
@@ -233,6 +241,45 @@ mod tests {
         std::fs::write(data.pack(ids[0]), "BDPACK02 junk after the header").unwrap();
         crate::pack::reindex_from_pack(&data, ids[0]).unwrap_err();
         assert!(!done(&data, ids));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_imports_a_registered_builtin_book_again_only_if_its_pack_is_damaged() {
+        let dir = std::env::temp_dir().join(format!("bd-setup-damaged-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let ids = ["com-apple-dictionary-NOAD", "com-apple-dictionary-OAWT"];
+        for id in ids {
+            register_dict(&data, "Book", id).unwrap();
+            std::fs::create_dir_all(data.dict_dir(id)).unwrap();
+            std::fs::write(data.pack(id), "").unwrap();
+        }
+        let paths = ids.map(|id| dir.join(format!("{id}.dictionary")));
+        let mut received = vec![];
+        // the importer fails, so each attempt also shows as that book's error
+        let mut run = || {
+            received.clear();
+            let found = paths.iter().cloned().zip(ids.map(String::from)).collect();
+            let result = import_builtin(&data, found, |path| {
+                received.push(path.to_path_buf());
+                bail!("not imported")
+            });
+            (result.map_err(|e| e.to_string()), received.clone())
+        };
+        assert_eq!(run(), (Ok(()), vec![]));
+        let damage = |id| {
+            std::fs::write(data.pack(id), "BDPACK02 junk after the header").unwrap();
+            crate::pack::reindex_from_pack(&data, id).unwrap_err();
+        };
+        for (id, path) in ids.iter().zip(&paths) {
+            damage(id);
+            let err = format!("{id}: not imported");
+            assert_eq!(run(), (Err(err), vec![path.clone()]));
+            std::fs::write(data.pack(id), "").unwrap(); // sound again
+        }
+        ids.into_iter().for_each(damage);
+        let err = ids.map(|id| format!("{id}: not imported")).join("; ");
+        assert_eq!(run(), (Err(err), paths.to_vec()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

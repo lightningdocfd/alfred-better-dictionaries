@@ -141,7 +141,7 @@ fn a_damaged_pack_is_refused_and_left_as_it_is() {
     let mut newer = good.clone();
     newer[7] = b'3';
     let old_pack: Vec<u8> = gzip(defn("a", 1).as_bytes()).unwrap();
-    let cases: [(&str, Vec<u8>, &str); 9] = [
+    let cases: [(&str, Vec<u8>, &str); 10] = [
         (
             "cut inside a block",
             good[..good.len() - 5].to_vec(),
@@ -166,6 +166,11 @@ fn a_damaged_pack_is_refused_and_left_as_it_is() {
             "inside a definition",
         ),
         ("an empty block", block(b""), "holds no definitions"),
+        (
+            "an empty block after good ones",
+            [good.as_slice(), &gzip(b"").unwrap()].concat(),
+            "holds no definitions",
+        ),
         (
             "an old pack cut short",
             old_pack[..old_pack.len() - 3].to_vec(),
