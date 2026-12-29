@@ -73,6 +73,9 @@ Type `.dict-import` and pick a dictionary installed on your Mac, such as one add
 Dictionary.app. It joins the `lookup` search and also gets its own keyword and hotkey,
 which you can assign in the workflow editor.
 
+After installing a new edition of a dictionary, remove the old one and pick the new one in
+`.dict-import`; it replaces the old import.
+
 `.dict-factory-reset` removes everything imported. It asks first, with **Cancel** as the
 safe default, and the next `lookup` sets up the built-in books again.
 
