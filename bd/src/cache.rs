@@ -238,6 +238,7 @@ fn trim(mut pages: Vec<(SystemTime, u64, PathBuf)>, limit: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::lock_tests::watch;
 
     fn tmp() -> DataDir {
         DataDir::create(std::env::temp_dir().join(format!("bd-cache-{}", uuid::Uuid::new_v4())))
@@ -354,9 +355,6 @@ mod tests {
         assert!(names_title(far.as_bytes(), "word"));
     }
 
-    /// How long a call that should be waiting for `cache.lock` gets to show that it does not.
-    const WOULD_HAVE_FINISHED: Duration = Duration::from_millis(300);
-
     #[test]
     fn page_writes_and_reuse_wait_while_the_cache_is_being_removed() {
         let data = tmp();
@@ -371,12 +369,16 @@ mod tests {
             for cached in [false, true] {
                 let held = lock_for_removal(&data).unwrap();
                 std::thread::scope(|s| {
-                    let writer = s.spawn(write);
-                    std::thread::sleep(WOULD_HAVE_FINISHED);
-                    let early = writer.is_finished();
+                    let (waiting, waits) = std::sync::mpsc::channel();
+                    let writer = s.spawn(move || {
+                        // the sender drops with the watch, so a writer that never waits ends `recv`
+                        let _watch = watch(move || waiting.send(()).unwrap());
+                        write()
+                    });
+                    let waited = waits.recv().is_ok();
                     let written = !cached && data.cache().exists();
                     drop(held);
-                    assert!(!early && !written, "cached: {cached}");
+                    assert!(waited && !written, "cached: {cached}");
                     assert!(writer.join().unwrap().is_file());
                 });
             }

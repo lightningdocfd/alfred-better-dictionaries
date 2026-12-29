@@ -286,21 +286,20 @@ fn upgrade_waits_for_another_plist_editor_before_removing_retired_files() {
     let dest = make_installed(&t.0);
     let retired = dest.join("sayipa.py");
     std::fs::write(&retired, "old").unwrap();
-    let mut editor = None;
+    let removed_under_lock = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut watch = None;
     let migrate = |dest: &Path, ()| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (held_dest, retired) = (dest.to_path_buf(), retired.clone());
-        editor = Some(std::thread::spawn(move || {
-            let _lock = crate::graph::lock_workflow(&held_dest).unwrap();
-            tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            retired.exists()
+        // another editor takes the lock, and lets go once the upgrade is waiting for it
+        let mut held = Some(crate::graph::lock_workflow(dest)?);
+        let (retired, seen) = (retired.clone(), std::rc::Rc::clone(&removed_under_lock));
+        watch = Some(crate::store::lock_tests::watch(move || {
+            seen.set(retired.exists());
+            held.take();
         }));
-        rx.recv()?;
         Ok(())
     };
     upgrade(&repo, Some(&dest), |_| Ok(()), migrate).unwrap();
-    assert!(editor.unwrap().join().unwrap(), "removed under the lock");
+    assert!(removed_under_lock.get(), "removed under the lock");
     assert!(!retired.exists());
 }
 

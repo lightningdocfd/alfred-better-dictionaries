@@ -164,6 +164,8 @@ pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
 /// Open `path` (creating it) and take an exclusive lock, released when the file drops.
 pub fn lock_exclusive(path: &Path) -> Result<File> {
     let f = open_lock_file(path)?;
+    #[cfg(test)]
+    lock_tests::probe(path, File::try_lock);
     f.lock()
         .with_context(|| format!("locking {}", path.display()))?;
     Ok(f)
@@ -172,6 +174,8 @@ pub fn lock_exclusive(path: &Path) -> Result<File> {
 /// Open `path` and take a shared lock, released when the file drops.
 pub fn lock_shared(path: &Path) -> Result<File> {
     let f = open_lock_file(path)?;
+    #[cfg(test)]
+    lock_tests::probe(path, File::try_lock_shared);
     f.lock_shared()
         .with_context(|| format!("locking {}", path.display()))?;
     Ok(f)
@@ -312,6 +316,8 @@ impl Job {
             if let Some(held) = try_lock_exclusive(&self.lock_path(data))? {
                 return Ok(Some(held));
             }
+            #[cfg(test)]
+            lock_tests::met();
             std::thread::sleep(PROBE_GRACE_STEP);
         }
         Ok(None)
@@ -524,7 +530,7 @@ fn register(
 }
 
 #[cfg(test)]
-mod lock_tests;
+pub mod lock_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
