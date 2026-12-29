@@ -2,6 +2,7 @@
 use crate::store::{lock_exclusive, write_atomic_with, Durability};
 use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
+use quick_xml::{events::Event, Reader};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::Cursor;
@@ -29,50 +30,42 @@ pub fn read_plist(path: &Path) -> Result<Value> {
 /// without an error, so a rewrite would save the emptied string over the original; parse through
 /// this, never the file's bytes directly.
 pub fn without_cdata(bytes: &[u8]) -> Cow<'_, [u8]> {
-    const CDATA: &[u8] = b"<![CDATA[";
-    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    const OPEN: &[u8] = b"<![CDATA[";
+    const CLOSE: &[u8] = b"]]>";
     // binary and OpenStep plists are left alone: the latter's quoted strings take CDATA literally
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    if !text.trim_ascii_start().starts_with(b"<") || find(bytes, CDATA).is_none() {
+    if !text.trim_ascii_start().starts_with(b"<") || !text.windows(OPEN.len()).any(|w| w == OPEN) {
         return Cow::Borrowed(bytes);
     }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while let Some(at) = rest.iter().position(|&c| c == b'<') {
-        out.extend_from_slice(&rest[..at]);
-        rest = &rest[at..];
-        // comments are skipped whole, since a CDATA opening inside one does not open anything
-        let (open, close): (&[u8], &[u8]) = if rest.starts_with(CDATA) {
-            (CDATA, b"]]>")
-        } else if rest.starts_with(b"<!--") {
-            (b"<!--", b"-->")
-        } else if rest.starts_with(b"<?") {
-            (b"<?", b"?>")
-        } else {
-            out.push(b'<');
-            rest = &rest[1..];
-            continue;
-        };
-        // unterminated: leave the rest as it is for the parser to reject
-        let Some(end) = find(&rest[open.len()..], close) else {
-            break;
-        };
-        let (section, after) = rest.split_at(open.len() + end + close.len());
-        if open == CDATA {
-            for &c in &section[open.len()..open.len() + end] {
-                match c {
-                    b'&' => out.extend_from_slice(b"&amp;"),
-                    b'<' => out.extend_from_slice(b"&lt;"),
-                    b'>' => out.extend_from_slice(b"&gt;"),
-                    _ => out.push(c),
+    let mut out = bytes[..bytes.len() - text.len()].to_vec();
+    let mut copied = 0;
+    // the tokenizer `plist` itself uses, so comments, instructions and DOCTYPE strings that only
+    // look like a section are never taken for one
+    let mut reader = Reader::from_reader(text);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::CData(section)) => {
+                let end = reader.buffer_position() as usize;
+                let content = end - CLOSE.len() - section.len()..end - CLOSE.len();
+                out.extend_from_slice(&text[copied..content.start - OPEN.len()]);
+                for &c in &text[content] {
+                    match c {
+                        b'&' => out.extend_from_slice(b"&amp;"),
+                        b'<' => out.extend_from_slice(b"&lt;"),
+                        b'>' => out.extend_from_slice(b"&gt;"),
+                        _ => out.push(c),
+                    }
                 }
+                copied = end;
             }
-        } else {
-            out.extend_from_slice(section);
+            // what cannot be read is left as it is for the parser to reject
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => {}
         }
-        rest = after;
     }
-    out.extend_from_slice(rest);
+    out.extend_from_slice(&text[copied..]);
     Cow::Owned(out)
 }
 
@@ -505,6 +498,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(root["script"].as_string(), Some("echo \"a\" && b <c>"));
         assert_eq!(root["mixed"].as_string(), Some("ab &amp;c"));
+    }
+
+    #[test]
+    fn cdata_openings_in_a_doctype_are_not_sections() {
+        for entity in ["<![CDATA[", "<!--", "<?"] {
+            let xml = format!(
+                "<?xml version=\"1.0\"?><!DOCTYPE plist [<!ENTITY x \"{entity}\">]>\
+<plist version=\"1.0\"><dict><key>k</key><string><![CDATA[a&b]]></string></dict></plist>"
+            );
+            let out = without_cdata(xml.as_bytes());
+            assert_eq!(&*out, xml.replace("<![CDATA[a&b]]>", "a&amp;b").as_bytes());
+        }
     }
 
     #[test]
