@@ -14,12 +14,13 @@ use crate::pack::{check_damaged, is_damaged, open_paired, Paired};
 use crate::query::{self, Hit};
 use crate::scope::{parse_scope, search_order};
 use crate::store::{
-    check_writable, imported_dicts, imported_ids, is_safe_id, try_lock_exclusive, DataDir, DictRef,
-    Job,
+    check_writable, imported_dicts, is_safe_id, try_lock_exclusive, DataDir, DictRef, Job,
 };
 use anyhow::{bail, Result};
 use rayon::prelude::*;
-use repair::{attach_repair_notice, first_run, start_repair, upgrade_status, Cause};
+use repair::{
+    attach_repair_notice, first_run, rebuild_discarded, start_repair, upgrade_status, Cause, Repair,
+};
 use rows::{
     damaged_row, guarded, item_json, message, missing_row, render_row, unwritable, DAMAGED_PACK,
     UNREADABLE,
@@ -39,14 +40,26 @@ struct Opened {
     pack: File,
 }
 
-/// Delete the damaged index `index` so the next lookup rebuilds it from the pack; left alone while
-/// a writer holds the dictionary, or once a writer has already replaced it with a new one.
-fn discard_index(data: &DataDir, id: &str, index: &Index) {
+/// What searching found wrong with the indexes, and what became of them (worst last).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Damage {
+    None,
+    /// A damaged index was left to a writer.
+    Left,
+    /// A damaged index was deleted, so it has to be rebuilt.
+    Discarded,
+}
+
+/// Delete the damaged index `index` so it is rebuilt from the pack; left alone while a writer
+/// holds the dictionary, or once a writer has already replaced it with a new one.
+fn discard_index(data: &DataDir, id: &str, index: &Index) -> Damage {
     if let Ok(Some(_lock)) = try_lock_exclusive(&data.dict_lock(id)) {
-        if index.is_file_at(&data.index(id)) {
-            let _ = std::fs::remove_file(data.index(id));
+        if index.is_file_at(&data.index(id)) && std::fs::remove_file(data.index(id)).is_ok() {
+            crate::retry::want_rebuild(data, id);
+            return Damage::Discarded;
         }
     }
+    Damage::Left
 }
 
 /// Search one dictionary with the same pairing check and background repair as combined lookup.
@@ -68,7 +81,8 @@ fn search_dict_with(
     if let Err(e) = check_writable(data) {
         return Ok(unwritable(&e));
     }
-    if !imported_ids(data)?.iter().any(|imported| imported == id) {
+    let dicts = imported_dicts(data)?;
+    if !dicts.iter().any(|d| d.id == id) {
         return Ok(message(
             "This dictionary is not imported",
             "Import it with .dict-import",
@@ -82,7 +96,7 @@ fn search_dict_with(
     if !broken.is_empty() {
         let mut result = json!({ "items": [] });
         let status = upgrade_status(data);
-        let repair = start_repair(data, spawn);
+        let repair = start_repair(data, spawn, &dicts, &broken);
         attach_repair_notice(&mut result, repair, Cause::Upgrade, status);
         return Ok(result);
     }
@@ -96,10 +110,28 @@ fn search_dict_with(
         ));
     }
     let (mut result, damaged) = search_all(data, wf_dir, &opened, q, Labels::Hide, search)?;
-    if damaged {
-        attach_repair_notice(&mut result, start_repair(data, spawn), Cause::Damage, None);
+    if let Some((repair, cause)) = repair_damage(data, spawn, damaged, None) {
+        attach_repair_notice(&mut result, repair, cause, None);
     }
     Ok(result)
+}
+
+/// The repair to tell the user about after searching, given the one already asked for because an
+/// index would not open. A discarded index is rebuilt now if that one was held back; if that one
+/// is running and has already passed this dictionary, the next lookup finds it broken.
+fn repair_damage(
+    data: &DataDir,
+    spawn: Spawn<'_>,
+    damage: Damage,
+    opening: Option<Repair>,
+) -> Option<(Repair, Cause)> {
+    match (opening, damage) {
+        (Some(Repair::Running), _) => Some((Repair::Running, Cause::Upgrade)),
+        (_, Damage::Discarded) => Some((rebuild_discarded(data, spawn), Cause::Damage)),
+        (Some(failed), _) => Some((failed, Cause::Upgrade)),
+        (None, Damage::Left) => Some((start_repair(data, spawn, &[], &[]), Cause::Damage)),
+        (None, Damage::None) => None,
+    }
 }
 
 /// How one index is searched; replaced in tests to simulate a damaged index.
@@ -115,7 +147,8 @@ enum Labels {
 /// Order merged hits best first, across dictionaries.
 ///
 /// Matches by title, forms or typos (tier 50 and up) compare across dictionaries: tier and title
-/// length (`key >> 32`) first, then dictionary order, then the in-dictionary key. Definition-text
+/// length (for exact titles, how closely they are spelled as typed), both in `key >> 32`, first,
+/// then dictionary order, then the in-dictionary key. Definition-text
 /// hits below them are scored against their own dictionary's words and entries, so the
 /// dictionaries take turns, each in its own order: otherwise one full of synonym lists pushes
 /// the other's entries out. A thesaurus entry with only some of the words matched them in
@@ -144,8 +177,8 @@ fn order_hits(all: &mut [(usize, Hit)], thesaurus: impl Fn(usize) -> bool) {
     }
 }
 
-/// One merged result list across several opened dictionaries, in search order, and whether an
-/// index turned out damaged (it is then deleted, for the caller to start its rebuild).
+/// One merged result list across several opened dictionaries, in search order, and what became
+/// of any index that turned out damaged (the caller starts the rebuild).
 fn search_all(
     data: &DataDir,
     wf_dir: &Path,
@@ -153,15 +186,14 @@ fn search_all(
     q: &str,
     labels: Labels,
     search: Search<'_>,
-) -> Result<(Value, bool)> {
+) -> Result<(Value, Damage)> {
     let mut all: Vec<(usize, Hit)> = vec![];
-    let mut damaged = false;
+    let mut damaged = Damage::None;
     for (i, o) in opened.iter().enumerate() {
         match guarded(|| search(&o.index, q, LIMIT)) {
             Some(hits) => all.extend(hits.into_iter().map(|h| (i, h))),
             None => {
-                discard_index(data, &o.dict.id, &o.index);
-                damaged = true;
+                damaged = damaged.max(discard_index(data, &o.dict.id, &o.index));
             }
         }
     }
@@ -202,8 +234,7 @@ fn search_all(
                 items[k]["subtitle"] = json!(format!("Definition unavailable. {DAMAGED_PACK}"));
             }
         } else {
-            discard_index(data, &o.dict.id, &o.index);
-            damaged = true;
+            damaged = damaged.max(discard_index(data, &o.dict.id, &o.index));
         }
     }
     Ok((json!({ "items": items }), damaged))
@@ -262,7 +293,7 @@ fn lookup_with(
     let (mut indexes, broken) = open_indexes(data, &dicts);
     // read before a repair is started, so the lock probe cannot turn the new job away
     let status = (!broken.is_empty()).then(|| upgrade_status(data)).flatten();
-    let repair = (!broken.is_empty()).then(|| start_repair(data, spawn));
+    let repair = (!broken.is_empty()).then(|| start_repair(data, spawn, &dicts, &broken));
 
     let (scope, word) = parse_scope(query);
     let chosen = search_order(&dicts, scope);
@@ -281,13 +312,13 @@ fn lookup_with(
                     .map(damaged_row),
             );
         }
-        (m, false)
+        (m, Damage::None)
     } else if chosen.is_empty() {
         let m = message(
             "Nothing imported for that scope",
             "Try without the d: / t: prefix",
         );
-        (m, false)
+        (m, Damage::None)
     } else {
         let missing: Vec<Value> = chosen
             .iter()
@@ -314,12 +345,7 @@ fn lookup_with(
         (result, damaged)
     };
     // an index found damaged while searching is rebuilt now, not on some later lookup
-    let cause = if repair.is_some() {
-        Cause::Upgrade
-    } else {
-        Cause::Damage
-    };
-    if let Some(repair) = repair.or_else(|| damaged.then(|| start_repair(data, spawn))) {
+    if let Some((repair, cause)) = repair_damage(data, spawn, damaged, repair) {
         attach_repair_notice(&mut result, repair, cause, status);
     }
     Ok(result)

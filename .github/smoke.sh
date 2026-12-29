@@ -30,7 +30,7 @@ if [ -n "$(find "$T/wf" -maxdepth 1 \( -name '*uv*' -o -name '*pyapp*' -o -name 
 fi
 # A fresh retry marker keeps this lookup from importing the runner's dictionaries.
 mkdir -p "$T/wfdata"
-touch "$T/wfdata/setup.tried" "$T/wf/.setup-done"
+touch "$T/wfdata/setup.tried" "$T/wf/.setup-ok"
 alfred_workflow_data="$T/wfdata" BD_WORKFLOW_DIR="$T/wf" "$T/wf/bd" ui "" |
   tee "$T/initial.json" | plutil -extract update.ids.results.data.src.0 json -o - -
 (

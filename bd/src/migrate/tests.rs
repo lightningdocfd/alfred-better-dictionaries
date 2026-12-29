@@ -1,0 +1,480 @@
+use super::*;
+use crate::pack::pack_and_index;
+use crate::retry::record_migrate_failure;
+
+#[test]
+fn a_failure_before_the_upgrade_starts_is_recorded() {
+    for blocked in ["data.lock", "migrate.lock", "migrate.keep-backup"] {
+        let dir = std::env::temp_dir().join(format!("bd-early-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        std::fs::create_dir(data.file(blocked)).unwrap();
+        run(&data, &dir, Backup::Keep).unwrap_err();
+        assert!(
+            crate::retry::recent_migrate_failure(&data).is_some(),
+            "{blocked}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_failure_marker_that_cannot_be_written_is_replaced() {
+    let dir = std::env::temp_dir().join(format!("bd-marker-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let marker = Job::Migrate.failed_path(&data);
+    // stands in for another user's file, which root could still write
+    std::os::unix::fs::symlink(dir.join("missing/marker"), &marker).unwrap();
+    record_failure(&data, Job::Migrate, &anyhow::anyhow!("why"));
+    let why = std::fs::read_to_string(&marker).unwrap();
+    assert_eq!(why, format!("bd {}: why", env!("CARGO_PKG_VERSION")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_upgrade_is_recorded_only_once() {
+    let dir = std::env::temp_dir().join(format!("bd-once-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    // fails inside the upgrade itself: an unreadable registry would stop it before that
+    crate::store::register_dict(&data, "X", "x").unwrap();
+    std::fs::create_dir_all(data.dict_dir("x")).unwrap();
+    std::fs::write(data.pack("x"), "junk").unwrap();
+    // the status write that follows the marker blocks until the pipe is read
+    let status = data.file("progress.txt");
+    let made = std::process::Command::new("mkfifo").arg(&status).status();
+    assert!(made.unwrap().success());
+    let marker = Job::Migrate.failed_path(&data);
+    std::thread::scope(|s| {
+        s.spawn(|| run(&data, &dir, Backup::Keep).unwrap_err());
+        while std::fs::read_to_string(&marker).map_or(true, |why| why.is_empty()) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // as a factory reset would, emptying the folder once the locks are free
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::read(&status).unwrap();
+    });
+    assert!(!marker.exists(), "the failure was recorded a second time");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_run_forgets_the_failure_whose_reason_could_not_be_written() {
+    let data = DataDir::create(
+        std::env::temp_dir().join(format!("bd-migrate-forget-{}", std::process::id())),
+    )
+    .unwrap();
+    std::fs::create_dir(Job::Migrate.failed_path(&data)).unwrap();
+    assert!(record_migrate_failure(&data, "disk full").is_err());
+    std::fs::remove_dir(Job::Migrate.failed_path(&data)).unwrap();
+    run_recorded(&data, || Ok(())).unwrap();
+    assert_eq!(crate::retry::recent_migrate_failure(&data), None);
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_page_body_runs_from_the_first_opening_to_the_last_closing_tag() {
+    assert_eq!(body_of("<body>a</body>b</body>c"), Some("a</body>b"));
+    assert_eq!(body_of("x<body>\n<body>y\n</body>"), Some("\n<body>y\n"));
+    assert_eq!(body_of("<body></body>"), Some(""));
+    assert_eq!(body_of("</body><body>late"), None);
+    assert_eq!(body_of("<body>unclosed"), None);
+    assert_eq!(body_of("no body"), None);
+}
+
+#[test]
+fn legacy_html_dir_preserves_body_whitespace() {
+    let dir = std::env::temp_dir().join(format!("bd-legacy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = "\n<d:entry d:title=\"word\"><span>sub</span>\n</d:entry>\n";
+    std::fs::write(
+        dir.join("a.html"),
+        format!("<html><body>{body}</body></html>"),
+    )
+    .unwrap();
+    let data = DataDir::new(&dir).unwrap();
+    let (words, skipped) = read_legacy_html_dir(&data, &dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(words, vec![("word".to_string(), vec![body.to_string()])]);
+    assert!(skipped.is_empty());
+}
+
+#[test]
+fn old_pages_that_cannot_be_read_keep_the_html_folder() {
+    let dir = std::env::temp_dir().join(format!("bd-mig7-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let html = data.legacy_html("old");
+    std::fs::create_dir_all(&html).unwrap();
+    std::fs::write(
+        html.join("a.html"),
+        "<html><body><d:entry d:title=\"a\">x</d:entry></body></html>",
+    )
+    .unwrap();
+    // a truncated page: no closing body tag
+    std::fs::write(html.join("b.html"), "<html><body><d:entry d:title=\"b\">y").unwrap();
+    crate::store::register_dict(&data, "Old", "old").unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(index_ok(&data, "old"), "the readable page was migrated");
+    assert!(html.join("b.html").exists(), "the unread page was kept");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_page_read_error_is_logged_and_readable_pages_are_published() {
+    let dir = std::env::temp_dir().join(format!("bd-mig-read-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let html = data.legacy_html("old");
+    std::fs::create_dir_all(&html).unwrap();
+    std::fs::write(
+        html.join("a.html"),
+        r#"<body><d:entry d:title="a">x</d:entry></body>"#,
+    )
+    .unwrap();
+    let unreadable = html.join("b.html");
+    std::os::unix::fs::symlink("absent", &unreadable).unwrap();
+    crate::store::register_dict(&data, "Old", "old").unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(index_ok(&data, "old"));
+    assert!(unreadable.symlink_metadata().is_ok());
+    assert!(std::fs::read_to_string(data.file("import.log"))
+        .unwrap()
+        .contains(&format!("Could not read {}", unreadable.display())));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_read_dir_iteration_error_prevents_conversion() {
+    let data = DataDir::new("/unused").unwrap();
+    let entries = [
+        Ok(data.file("a.html")),
+        Err(std::io::Error::other("directory entry failed")),
+    ];
+    let err = read_legacy_pages(&data, entries).unwrap_err();
+    assert_eq!(err.to_string(), "directory entry failed");
+}
+
+#[test]
+fn a_second_migration_while_one_runs_does_nothing() {
+    let dir = std::env::temp_dir().join(format!("bd-mig-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let held = Job::Migrate.acquire(&data).unwrap().unwrap();
+    run(&data, &dir, Backup::Keep).unwrap();
+    assert!(
+        !Job::Migrate.failed_path(&data).exists(),
+        "the idle copy must not touch the running job's markers"
+    );
+    drop(held);
+    run(&data, &dir, Backup::Keep).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn one_broken_dictionary_does_not_stop_the_others_being_rebuilt() {
+    let dir = std::env::temp_dir().join(format!("bd-mig3-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let d = |w: &str| format!("<d:entry d:title=\"{w}\">x</d:entry>");
+    for id in ["bad", "good"] {
+        pack_and_index(&data, id, vec![("a".into(), vec![d("a")])]).unwrap();
+        crate::store::register_dict(&data, id, id).unwrap();
+        std::fs::remove_file(data.index(id)).unwrap();
+    }
+    std::fs::write(data.pack("bad"), b"not a gzip member").unwrap();
+    let err = run(&data, &dir, Backup::Keep).unwrap_err();
+    assert!(format!("{err}").contains("bad"));
+    assert!(
+        index_ok(&data, "good"),
+        "the second dictionary was still rebuilt"
+    );
+    let why = crate::retry::recent_migrate_failure(&data);
+    assert!(why.is_some_and(|w| w.starts_with("bad: ")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_remembered_keep_backup_survives_into_a_later_migration() {
+    let dir = std::env::temp_dir().join(format!("bd-mig4-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let html = data.legacy_html("old");
+    std::fs::create_dir_all(&html).unwrap();
+    std::fs::write(
+        html.join("a.html"),
+        "<html><body><d:entry d:title=\"a\">x</d:entry></body></html>",
+    )
+    .unwrap();
+    crate::store::register_dict(&data, "Old", "old").unwrap();
+    remember_backup(&data, Backup::Keep).unwrap();
+    // the background job started by a later lookup passes the default policy
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(index_ok(&data, "old"));
+    assert!(html.join("a.html").exists(), "the old pages were kept");
+    // a later run, such as a pack format conversion, leaves the kept database alone
+    let db = data.file("db.premigrate");
+    std::fs::create_dir_all(&db).unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(db.exists(), "the backup outlives later migrations");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A dictionary whose index is as a bd before 0.10.0 wrote it.
+fn indexed_by_an_older_bd(data: &DataDir, id: &str) {
+    let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+    pack_and_index(data, id, vec![("a".into(), vec![d])]).unwrap();
+    crate::store::register_dict(data, id, id).unwrap();
+    let mut index = std::fs::read(data.index(id)).unwrap();
+    index[..8].copy_from_slice(b"BDIDX002");
+    std::fs::write(data.index(id), index).unwrap();
+}
+
+#[test]
+fn a_database_kept_by_a_bd_that_wrote_no_marker_is_not_deleted() {
+    for old in ["db", "db.premigrate", ".venv"] {
+        let dir = std::env::temp_dir().join(format!("bd-mig11-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        indexed_by_an_older_bd(&data, "dict");
+        std::fs::create_dir_all(data.file(old)).unwrap();
+        // the background job started by a lookup passes the default policy
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(index_ok(&data, "dict"));
+        assert!(data.file(old).exists(), "{old}");
+        // the old index is gone by now, so the choice must have been recorded
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(data.file(old).exists(), "{old} after a second run");
+        let log = std::fs::read_to_string(data.file("import.log")).unwrap();
+        assert_eq!(log.matches("Keeping the old data").count(), 1, "{log}");
+        // removing the marker would not last while an old index remains
+        assert!(!log.contains("migrate.keep-backup"), "{log}");
+        assert!(log.contains(&data.file(old).display().to_string()), "{log}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn an_index_that_cannot_be_read_keeps_the_old_database() {
+    let (dir, data) = old_database("unread");
+    indexed_by_an_older_bd(&data, "dict");
+    // a link to itself fails to open, even for root
+    std::fs::remove_file(data.index("dict")).unwrap();
+    std::os::unix::fs::symlink(data.index("dict"), data.index("dict")).unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(index_ok(&data, "dict"), "the index was rebuilt");
+    assert!(data.file("db").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_older_index_with_no_old_database_records_nothing() {
+    let dir = std::env::temp_dir().join(format!("bd-mig12-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    indexed_by_an_older_bd(&data, "dict");
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(!keep_marker(&data).exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn old_pages_with_nothing_usable_are_kept_and_nothing_is_published() {
+    let dir = std::env::temp_dir().join(format!("bd-mig5-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let html = data.legacy_html("old");
+    std::fs::create_dir_all(&html).unwrap();
+    // a truncated page: no closing body tag
+    std::fs::write(html.join("a.html"), "<html><body><d:entry d:title=\"a\">x").unwrap();
+    crate::store::register_dict(&data, "Old", "old").unwrap();
+    let err = run(&data, &dir, Backup::Discard).unwrap_err();
+    assert!(format!("{err:#}").contains("no definitions"), "{err:#}");
+    assert!(html.join("a.html").exists(), "the old pages were kept");
+    assert!(!data.pack("old").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_dictionary_imported_as_db_survives_the_old_database_cleanup() {
+    let dir = std::env::temp_dir().join(format!("bd-mig6-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+    pack_and_index(&data, "db", vec![("a".into(), vec![d])]).unwrap();
+    crate::store::register_dict(&data, "Db", "db").unwrap();
+    std::fs::create_dir_all(data.file("db.new")).unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(index_ok(&data, "db"), "the imported dictionary is intact");
+    assert!(
+        !data.file("db.new").exists(),
+        "old database folders still go"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_dictionary_imported_as_upper_case_db_survives_the_cleanup() {
+    // on a case-insensitive volume `DB` and `db` are the same folder
+    let dir = std::env::temp_dir().join(format!("bd-mig9-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+    pack_and_index(&data, "DB", vec![("a".into(), vec![d])]).unwrap();
+    crate::store::register_dict(&data, "Db", "DB").unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(index_ok(&data, "DB"), "the imported dictionary is intact");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_page_with_an_empty_title_is_kept_like_any_unread_page() {
+    let dir = std::env::temp_dir().join(format!("bd-mig10-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let html = data.legacy_html("old");
+    std::fs::create_dir_all(&html).unwrap();
+    std::fs::write(
+        html.join("a.html"),
+        "<html><body><d:entry d:title=\"a\">x</d:entry></body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        html.join("b.html"),
+        "<html><body><d:entry d:title=\"\">y</d:entry></body></html>",
+    )
+    .unwrap();
+    crate::store::register_dict(&data, "Old", "old").unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(index_ok(&data, "old"));
+    assert!(html.join("b.html").exists(), "the page left out was kept");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn old_database(tag: &str) -> (PathBuf, DataDir) {
+    let dir = std::env::temp_dir().join(format!("bd-{tag}-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    std::fs::create_dir_all(data.file("db")).unwrap();
+    (dir, data)
+}
+
+#[test]
+fn the_old_database_is_kept_when_the_registry_is_missing() {
+    let (dir, data) = old_database("noreg");
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(data.file("db").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_old_database_is_kept_when_a_listed_dictionary_has_no_data() {
+    let (dir, data) = old_database("nodata");
+    crate::store::register_dict(&data, "Gone", "gone").unwrap();
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(data.file("db").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_old_database_is_kept_while_a_pack_is_known_to_be_damaged() {
+    let (dir, data) = old_database("damageddb");
+    let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+    pack_and_index(&data, "dict", vec![("a".into(), vec![d])]).unwrap();
+    crate::store::register_dict(&data, "Dict", "dict").unwrap();
+    // the last bytes are the block's checksum, so the index still pairs with the pack
+    let mut pack = std::fs::read(data.pack("dict")).unwrap();
+    let at = pack.len() - 6;
+    pack[at] ^= 0xff;
+    std::fs::write(data.pack("dict"), pack).unwrap();
+    let open = std::fs::File::open(data.pack("dict")).unwrap();
+    assert!(crate::pack::check_damaged(&data, "dict", &open));
+    assert!(index_ok(&data, "dict"));
+    run(&data, &dir, Backup::Discard).unwrap();
+    assert!(data.file("db").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_failed_migration_keeps_the_old_database() {
+    let (dir, data) = old_database("faildb");
+    std::fs::create_dir_all(data.dict_dir("bad")).unwrap();
+    std::fs::write(data.pack("bad"), b"not a gzip member").unwrap();
+    crate::store::register_dict(&data, "Bad", "bad").unwrap();
+    assert!(run(&data, &dir, Backup::Discard).is_err());
+    assert!(data.file("db").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_migration_that_crashes_leaves_a_marker_and_one_that_ends_does_not() {
+    let (dir, data) = old_database("crash");
+    let crashed = std::panic::catch_unwind(|| run_recorded(&data, || panic!("killed")));
+    assert!(crashed.is_err());
+    assert!(crate::retry::migrate_crashed(&data));
+    let running = Job::Migrate.acquire(&data).unwrap().unwrap();
+    assert!(
+        !crate::retry::migrate_crashed(&data),
+        "it is running, not dead"
+    );
+    drop(running);
+    assert!(run_recorded(&data, || bail!("failed")).is_err());
+    assert!(!data.file("migrate.tried").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_migration_waits_for_a_factory_reset_to_release_the_data() {
+    let (dir, data) = old_database("miglock");
+    crate::store::register_dict(&data, "Old", "old").unwrap();
+    let held = crate::store::try_own_data(&data).unwrap().unwrap();
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| run(&data, &dir, Backup::Keep).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let early = worker.is_finished();
+        drop(held);
+        assert!(!early, "migrated while the data folder was held");
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_dictionary_named_like_a_global_lock_migrates_without_deadlock() {
+    // bd 0.9.0 took any bundle identifier as the id
+    for id in ["data", "migrate"] {
+        let dir = std::env::temp_dir().join(format!("bd-mig-id-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::create(&dir).unwrap();
+        let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+        pack_and_index(&data, id, vec![("a".into(), vec![d])]).unwrap();
+        crate::store::register_dict(&data, id, id).unwrap();
+        std::fs::remove_file(data.index(id)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (worker, wf) = (data.clone(), dir.clone());
+        std::thread::spawn(move || tx.send(run(&worker, &wf, Backup::Keep).is_ok()));
+        let done = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(done, Ok(true), "{id}: migration did not finish");
+        assert!(index_ok(&data, id));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn migration_reindexes_a_dictionary_whose_index_is_missing() {
+    let dir = std::env::temp_dir().join(format!("bd-mig2-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(&dir).unwrap();
+    let d = |w: &str| format!("<d:entry d:title=\"{w}\">x</d:entry>");
+    pack_and_index(&data, "dict", vec![("a".into(), vec![d("a")])]).unwrap();
+    crate::store::register_dict(&data, "Dict", "dict").unwrap();
+    std::fs::remove_file(data.index("dict")).unwrap();
+    assert!(!index_ok(&data, "dict"));
+    run(&data, &dir, Backup::Keep).unwrap();
+    assert!(index_ok(&data, "dict"));
+    assert!(!Job::Migrate.failed_path(&data).exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_run_clears_every_rebuild_mark_before_its_work() {
+    let dir = std::env::temp_dir().join(format!("bd-mark-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::new(dir).unwrap();
+    std::fs::create_dir_all(data.dict_dir("a")).unwrap();
+    std::fs::write(
+        data.file("imported.json"),
+        r#"{"items":[{"title":"A","arg":"a"}]}"#,
+    )
+    .unwrap();
+    crate::retry::want_rebuild(&data, "a");
+    assert!(crate::retry::is_rebuild_wanted(&data, "a"));
+    run_recorded(&data, || {
+        assert!(!crate::retry::is_rebuild_wanted(&data, "a"));
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
