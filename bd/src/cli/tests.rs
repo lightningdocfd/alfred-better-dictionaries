@@ -416,12 +416,12 @@ fn older_bd(root: &std::path::Path) -> std::process::Child {
     let fake = root.join("bd");
     std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
     // a fork by another test thread may briefly hold the new copy open for writing
-    (0..100)
+    let mut child = (0..100)
         .find_map(|_| {
             match std::process::Command::new(&fake)
                 .args(["--ignored", "--exact", "cli::tests::older_bd_stand_in"])
                 .env("BD_FAKE_OLD_BD", "1")
-                .stdout(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
             {
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -431,7 +431,11 @@ fn older_bd(root: &std::path::Path) -> std::process::Child {
                 r => Some(r.unwrap()),
             }
         })
-        .unwrap()
+        .unwrap();
+    // macOS kills a program that is moved or deleted while it is still starting
+    let output = child.stdout.as_mut().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(output), &mut String::new()).unwrap();
+    child
 }
 
 #[test]

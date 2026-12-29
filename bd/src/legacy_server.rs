@@ -163,6 +163,7 @@ fn uses_database(args: &[Vec<u8>], databases: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
 
     struct Child(std::process::Child);
 
@@ -179,7 +180,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
-    /// Start this test binary as `executable`, a fake server on `database`.
+    /// Start this test binary as `executable`, a fake server on `database`, its output piped.
     fn serve(executable: &Path, database: &Path) -> Child {
         std::fs::copy(std::env::current_exe().unwrap(), executable).unwrap();
         // The test harness accepts its helper arguments before the database flag via --.
@@ -193,7 +194,7 @@ mod tests {
                     "--db-path",
                 ])
                 .arg(database)
-                .stdout(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap(),
         )
@@ -218,6 +219,12 @@ mod tests {
         let executable = root.join(SERVER);
         for moved in [Some(root.join("old server")), None] {
             let mut child = serve(&executable, &data.file("db"));
+            // macOS kills a program that is moved or deleted while it is still starting
+            let mut started = String::new();
+            let output = child.0.stdout.as_mut().unwrap();
+            std::io::BufReader::new(output)
+                .read_line(&mut started)
+                .unwrap();
             match &moved {
                 Some(to) => std::fs::rename(&executable, to).unwrap(),
                 None => std::fs::remove_file(&executable).unwrap(),
