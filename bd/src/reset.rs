@@ -67,25 +67,55 @@ fn clear_except_locks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save the workflow plist on first run or replace an obsolete reset backup.
+/// Write the live plist to `original` without the objects of imported dictionaries: a reset
+/// deletes their data, so it must not restore their shortcuts.
+fn save_baseline(live: &Path, original: &Path) -> Result<()> {
+    if let Ok(mut graph) = graph::Graph::load(live) {
+        if graph.remove_dictionaries() {
+            return graph::write_plist(original, &Value::Dictionary(graph.root));
+        }
+    }
+    copy_atomic(live, original)
+}
+
+/// Save the workflow plist on first run, or replace a reset backup that is obsolete or that a
+/// reset would refuse as damaged (the latter is first kept as `info.plist.orig.damaged`).
 pub fn save_original(wf_dir: &Path) -> Result<()> {
     let _wf = graph::lock_workflow(wf_dir)?;
     let live = wf_dir.join("info.plist");
     let original = wf_dir.join("info.plist.orig");
     if !original.is_file() {
-        return copy_atomic(&live, &original);
+        return save_baseline(&live, &original);
     }
-    if let Ok(saved) = graph::Graph::load(&original) {
-        if !saved.has_object(graph::LOOKUP_UI) || references_retired_runtime(&saved.root) {
-            let current = graph::Graph::load(&live)?;
-            if current.has_object(graph::LOOKUP_UI)
-                && saved.root.get("bundleid") == current.root.get("bundleid")
-                && has_required_graph(&current.root) == Some(true)
-                && !references_retired_runtime(&current.root)
-            {
-                copy_atomic(&live, &original)?;
-            }
+    // a failed read may pass, so only a backup that was read is ever replaced
+    let Ok(bytes) = std::fs::read(&original) else {
+        return Ok(());
+    };
+    let saved = Value::from_reader(std::io::Cursor::new(bytes))
+        .ok()
+        .and_then(Value::into_dictionary);
+    let owner = saved
+        .as_ref()
+        .and_then(|saved| saved.get("bundleid")?.as_string());
+    let usable = owner.is_some()
+        && saved
+            .as_ref()
+            .is_some_and(|saved| has_required_graph(saved) == Some(true));
+    let old = |saved| !has_lookup_ui(saved) || references_retired_runtime(saved);
+    if usable && !saved.as_ref().is_some_and(old) {
+        return Ok(());
+    }
+    let current = graph::Graph::load(&live)?;
+    if current.has_object(graph::LOOKUP_UI)
+        && owner
+            .is_none_or(|id| current.root.get("bundleid").and_then(Value::as_string) == Some(id))
+        && has_required_graph(&current.root) == Some(true)
+        && !references_retired_runtime(&current.root)
+    {
+        if !usable {
+            copy_atomic(&original, &wf_dir.join("info.plist.orig.damaged"))?;
         }
+        save_baseline(&live, &original)?;
     }
     Ok(())
 }
@@ -129,7 +159,13 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
 /// The bytes of the original plist after checking its identity and essential wiring.
 fn checked_original(path: &Path, bundle_id: &str, needs_ui: bool) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let damaged = || format!("{} is damaged; nothing was deleted", path.display());
+    let damaged = || {
+        format!(
+            "{} is damaged; nothing was deleted. Delete that file, run .dict-import to save it \
+             again, then retry",
+            path.display()
+        )
+    };
     let value = plist::Value::from_reader(std::io::Cursor::new(&bytes)).with_context(damaged)?;
     let root = value.as_dictionary().with_context(damaged)?;
     if root.get("bundleid").and_then(Value::as_string) != Some(bundle_id)
@@ -233,6 +269,9 @@ fn has_required_graph(root: &Dictionary) -> Option<bool> {
 }
 
 #[cfg(test)]
+mod backup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -243,13 +282,13 @@ mod tests {
     }
 
     /// The edited workflow plist the tests start from.
-    const CHANGED: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string></dict></plist>";
+    pub(super) const CHANGED: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>bundleid</key><string>com.example.bd</string></dict></plist>";
 
-    fn original() -> String {
+    pub(super) fn original() -> String {
         include_str!("../../info.plist").replace("mr.pennyworth.betterDicts", "com.example.bd")
     }
 
-    fn workflow_with_data(tag: &str) -> (PathBuf, PathBuf, DataDir) {
+    pub(super) fn workflow_with_data(tag: &str) -> (PathBuf, PathBuf, DataDir) {
         let root = tmp_root(tag);
         let wf = root.join("wf");
         let data_path = root.join(ALFRED_DATA_PARENT).join("com.example.bd");
@@ -380,6 +419,7 @@ mod tests {
             std::fs::write(wf.join("info.plist.orig"), bad).unwrap();
             let err = run(&data, &wf).unwrap_err();
             assert!(format!("{err}").contains("damaged"), "{err}");
+            assert!(format!("{err}").contains(".dict-import"), "{err}");
             assert!(data.file("imported.json").exists());
             assert_eq!(
                 std::fs::read_to_string(wf.join("info.plist")).unwrap(),

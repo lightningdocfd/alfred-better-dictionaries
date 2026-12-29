@@ -280,6 +280,150 @@ fn unimported_dictionaries_are_told_apart_by_id_not_name() {
 }
 
 #[test]
+fn the_picker_offers_a_new_edition_and_says_when_the_old_one_is_in_the_way() {
+    let root = std::env::temp_dir().join(format!("bd-picker-edition-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let bundle = |dir: &str, name: &str| {
+        let p = root.join(dir);
+        crate::appledict::test_bundle(&p, "x.a", name, "word");
+        p
+    };
+    let old = bundle("1e.dictionary", "Book (1st)");
+    import::import(&data, &root, &old, Objects::Skip).unwrap();
+    let new = bundle("2e.dictionary", "Book (2nd)");
+    let pick = |paths: &[&PathBuf]| {
+        let paths = paths.iter().map(|p| p.to_path_buf()).collect();
+        list_unimported(&data, &root, paths).unwrap()["items"].clone()
+    };
+
+    let items = pick(&[&old, &new]);
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    assert_eq!(items[0]["arg"].as_str(), new.to_str());
+    assert_eq!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(
+        why.contains("Book (1st)") && why.contains("1e.dictionary"),
+        "{why}"
+    );
+
+    std::fs::remove_dir_all(&old).unwrap();
+    let items = pick(&[&new]);
+    assert_eq!(items[0]["arg"].as_str(), new.to_str());
+    assert_ne!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(
+        why.contains("Replaces") && why.contains("Book (1st)"),
+        "{why}"
+    );
+
+    import::import(&data, &root, &new, Objects::Skip).unwrap();
+    assert_eq!(pick(&[&new]), json!([]));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_picker_offers_a_new_edition_of_an_entry_from_before_folders_were_recorded() {
+    let root = std::env::temp_dir().join(format!("bd-picker-legacy-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let new = root.join("2e.dictionary");
+    crate::appledict::test_bundle(&new, "x.a", "Book (2nd)", "word");
+    let other = root.join("other.dictionary");
+    crate::appledict::test_bundle(&other, "x.a", "Other", "word");
+    crate::pack::pack_and_index(
+        &data,
+        "x-a",
+        vec![(
+            "word".into(),
+            vec![r#"<d:entry d:title="word">x</d:entry>"#.into()],
+        )],
+    )
+    .unwrap();
+    for source in ["", r#","source":"bundle:x.a""#] {
+        let item = format!(r#"{{"title":"Book (1st)","arg":"x-a"{source}}}"#);
+        std::fs::write(
+            data.file("imported.json"),
+            format!(r#"{{"items":[{item}]}}"#),
+        )
+        .unwrap();
+        let pick = |paths| list_unimported(&data, &root, paths).unwrap()["items"].clone();
+        let items = pick(vec![new.clone(), other.clone()]);
+        assert_eq!(items.as_array().unwrap().len(), 2, "{items}");
+        assert_eq!(items[0]["valid"], false);
+        assert_eq!(pick(vec![new.clone()])[0]["valid"], true);
+    }
+    import::import(&data, &root, &new, Objects::Skip).unwrap();
+    assert_eq!(
+        list_unimported(&data, &root, vec![new]).unwrap()["items"],
+        json!([])
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_picker_offers_a_new_edition_installed_under_the_same_folder_name() {
+    let root = std::env::temp_dir().join(format!("bd-picker-retitled-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let bundle = root.join("book.dictionary");
+    crate::appledict::test_bundle(&bundle, "x.a", "Book (1st)", "word");
+    import::import(&data, &root, &bundle, Objects::Skip).unwrap();
+    let pick = || list_unimported(&data, &root, vec![bundle.clone()]).unwrap()["items"].clone();
+    assert_eq!(pick(), json!([]));
+
+    crate::appledict::test_bundle(&bundle, "x.a", "Book (2nd)", "word");
+    let items = pick();
+    assert_eq!(items[0]["arg"].as_str(), bundle.to_str(), "{items}");
+    assert_ne!(items[0]["valid"], false);
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(why.contains("Book (1st)"), "{why}");
+
+    import::import(&data, &root, &bundle, Objects::Skip).unwrap();
+    assert_eq!(pick(), json!([]));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// discovery only lists folders ending in `.dictionary`, in that case
+#[test]
+fn the_picker_sees_an_old_bundle_beside_the_new_one_that_discovery_does_not_list() {
+    let root = std::env::temp_dir().join(format!("bd-picker-unlisted-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let old = root.join("1e.DICTIONARY");
+    crate::appledict::test_bundle(&old, "x.a", "Book (1st)", "word");
+    import::import(&data, &root, &old, Objects::Skip).unwrap();
+    let new = root.join("2e.dictionary");
+    crate::appledict::test_bundle(&new, "x.a", "Book (2nd)", "word");
+
+    let items = list_unimported(&data, &root, vec![new.clone()]).unwrap()["items"].clone();
+    assert_eq!(items[0]["valid"], false, "{items}");
+    let why = items[0]["subtitle"].as_str().unwrap();
+    assert!(why.contains("1e.DICTIONARY"), "{why}");
+    import::import(&data, &root, &new, Objects::Skip).unwrap_err();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// import refuses it, although it has the source of the imported built-in
+#[test]
+fn the_picker_does_not_offer_a_bundle_claiming_to_be_apples() {
+    let root = std::env::temp_dir().join(format!("bd-picker-impostor-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let (identifier, id) = ("com.apple.dictionary.NOAD", "com-apple-dictionary-NOAD");
+    let mine = root.join("mine.dictionary");
+    crate::appledict::test_bundle(&mine, identifier, "My NOAD", "word");
+    let word = r#"<d:entry d:title="word">x</d:entry>"#.to_string();
+    crate::pack::pack_and_index(&data, id, vec![("word".into(), vec![word])]).unwrap();
+    for source in ["", r#","source":"bundle:com.apple.dictionary.NOAD""#] {
+        let item = format!(r#"{{"title":"NOAD","arg":"{id}"{source}}}"#);
+        std::fs::write(
+            data.file("imported.json"),
+            format!(r#"{{"items":[{item}]}}"#),
+        )
+        .unwrap();
+        let items = list_unimported(&data, &root, vec![mine.clone()]).unwrap()["items"].clone();
+        assert_eq!(items, json!([]), "{source}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_failed_lookup_repair_leads_to_a_working_reimport() {
     let root = std::env::temp_dir().join(format!("bd-picker-repair-{}", uuid::Uuid::new_v4()));
     let data = DataDir::create(root.join("data")).unwrap();

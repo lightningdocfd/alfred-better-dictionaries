@@ -143,12 +143,16 @@ pub fn write_atomic_with(
 }
 
 /// Replace `to` with a copy of `from` through a temp file and a rename, so a reader (or a running
-/// script) never sees it half-written; a failure leaves `to` as it was.
+/// script) never sees it half-written; a failure leaves `to` as it was. The copy is synced first,
+/// so a power cut cannot leave `to` empty or torn.
 pub fn copy_atomic(from: &Path, to: &Path) -> Result<()> {
     let tmp = temp_path(to);
     let res = std::fs::copy(from, &tmp)
         .with_context(|| format!("copying {}", from.display()))
         .and_then(|_| {
+            File::open(&tmp)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("syncing {}", tmp.display()))?;
             std::fs::rename(&tmp, to).with_context(|| format!("replacing {}", to.display()))
         });
     if res.is_err() {
@@ -366,7 +370,7 @@ fn registry_path(data: &DataDir) -> PathBuf {
 
 /// The registry; a missing file is an empty one, an unreadable or malformed one is an error
 /// (so a damaged list is reported, never silently replaced).
-fn read_registry(data: &DataDir) -> Result<Value> {
+pub fn read_registry(data: &DataDir) -> Result<Value> {
     let path = registry_path(data);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
