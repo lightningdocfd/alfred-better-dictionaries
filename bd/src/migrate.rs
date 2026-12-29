@@ -6,7 +6,7 @@ pub use empty_id::{adopt as adopt_empty_id, differs_from_adopted};
 use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
-use crate::retry::{end_migration, start_migration};
+use crate::retry::{clear_migrate_failure, end_migration, record_migrate_failure, start_migration};
 use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
@@ -123,7 +123,7 @@ fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()>
             &format!("Could not record the upgrade attempt: {e:#}"),
         );
     }
-    let _ = std::fs::remove_file(Job::Migrate.failed_path(data));
+    clear_migrate_failure(data);
     let r = work();
     match &r {
         Ok(()) => {
@@ -131,7 +131,7 @@ fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()>
         }
         Err(e) => {
             ui::log_line(data, &format!("MIGRATE ERROR: {e:?}"));
-            let _ = std::fs::write(Job::Migrate.failed_path(data), format!("{e}"));
+            let _ = record_migrate_failure(data, &e.to_string());
             ui::notify(data, "Upgrade failed", &format!("{e}"));
         }
     }
@@ -296,6 +296,20 @@ mod tests {
     use crate::pack::pack_and_index;
 
     #[test]
+    fn a_run_forgets_the_failure_whose_reason_could_not_be_written() {
+        let data = DataDir::create(
+            std::env::temp_dir().join(format!("bd-migrate-forget-{}", std::process::id())),
+        )
+        .unwrap();
+        std::fs::create_dir(Job::Migrate.failed_path(&data)).unwrap();
+        assert!(record_migrate_failure(&data, "disk full").is_err());
+        std::fs::remove_dir(Job::Migrate.failed_path(&data)).unwrap();
+        run_recorded(&data, || Ok(())).unwrap();
+        assert_eq!(crate::retry::recent_migrate_failure(&data), None);
+        std::fs::remove_dir_all(data.path()).unwrap();
+    }
+
+    #[test]
     fn a_page_body_runs_from_the_first_opening_to_the_last_closing_tag() {
         assert_eq!(body_of("<body>a</body>b</body>c"), Some("a</body>b"));
         assert_eq!(body_of("x<body>\n<body>y\n</body>"), Some("\n<body>y\n"));
@@ -408,7 +422,8 @@ mod tests {
             index_ok(&data, "good"),
             "the second dictionary was still rebuilt"
         );
-        assert!(Job::Migrate.failed_path(&data).exists());
+        let why = crate::retry::recent_migrate_failure(&data);
+        assert!(why.is_some_and(|w| w.starts_with("bad: ")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
