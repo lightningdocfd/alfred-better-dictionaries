@@ -86,8 +86,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: shellcheck *.sh
-        run: shellcheck ./*.sh .github/smoke.sh
+      - name: shellcheck
+        run: shellcheck ./*.sh .github/smoke.sh lookup.alfredui/ui.sh
 
   # Lint and test the macOS-only code, then build and smoke-test. Intel, because hosted
   # Apple silicon runners are often never assigned; the package is cross-built for arm64.
