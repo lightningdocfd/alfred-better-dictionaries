@@ -6,7 +6,7 @@ use crate::retry::{end_migration, start_migration};
 use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Whether migration keeps the old Meilisearch-era data (HTML folders, database) afterwards.
@@ -51,25 +51,38 @@ fn old_data<'a>(data: &'a DataDir, ids: &'a [String]) -> impl Iterator<Item = Pa
 
 /// Record a `--keep-backup` given to a `bd` before 0.10.0, which wrote no marker. Its migration
 /// otherwise deleted the old data, so old data beside an index it wrote was meant to stay (or its
-/// migration never finished). Call before an index is replaced.
+/// migration never finished). An index that cannot be read may be such an index, so it counts as
+/// one. Call before an index is replaced.
 pub fn remember_earlier_keep(data: &DataDir) -> Result<()> {
     let ids = imported_ids(data)?;
     let older_index = |id: &String| {
         let mut magic = [0; 8];
-        std::fs::File::open(data.index(id))
-            .and_then(|mut f| f.read_exact(&mut magic))
-            .is_ok()
-            && matches!(&magic, b"BDIDX001" | b"BDIDX002")
+        match std::fs::File::open(data.index(id)).and_then(|mut f| f.read_exact(&mut magic)) {
+            Ok(()) => matches!(&magic, b"BDIDX001" | b"BDIDX002"),
+            // no index, or one too short to be one
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => false,
+            Err(e) => {
+                let path = data.index(id);
+                ui::log_line(data, &format!("Could not read {}: {e}", path.display()));
+                true
+            }
+        }
     };
-    if keep_marker(data).exists() || old_data(data, &ids).next().is_none() {
+    let old: Vec<String> = old_data(data, &ids)
+        .map(|path| path.display().to_string())
+        .collect();
+    if keep_marker(data).exists() || old.is_empty() {
         return Ok(());
     }
     if ids.iter().any(older_index) {
         remember_backup(data, Backup::Keep)?;
+        // not "remove the marker": it is written again while an old index remains
         ui::log_line(
             data,
-            "Keeping the old database left by an earlier version. To have it deleted, remove \
-             migrate.keep-backup from this folder and run bd migrate.",
+            &format!(
+                "Keeping the old data left by an earlier version. To reclaim the space, delete: {}",
+                old.join(", ")
+            ),
         );
     }
     Ok(())
@@ -441,9 +454,25 @@ mod tests {
             run(&data, &dir, Backup::Discard).unwrap();
             assert!(data.file(old).exists(), "{old} after a second run");
             let log = std::fs::read_to_string(data.file("import.log")).unwrap();
-            assert_eq!(log.matches("migrate.keep-backup").count(), 1, "{log}");
+            assert_eq!(log.matches("Keeping the old data").count(), 1, "{log}");
+            // removing the marker would not last while an old index remains
+            assert!(!log.contains("migrate.keep-backup"), "{log}");
+            assert!(log.contains(&data.file(old).display().to_string()), "{log}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_read_keeps_the_old_database() {
+        let (dir, data) = old_database("unread");
+        indexed_by_an_older_bd(&data, "dict");
+        // a link to itself fails to open, even for root
+        std::fs::remove_file(data.index("dict")).unwrap();
+        std::os::unix::fs::symlink(data.index("dict"), data.index("dict")).unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(index_ok(&data, "dict"), "the index was rebuilt");
+        assert!(data.file("db").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
