@@ -14,6 +14,10 @@ pub(super) const DAMAGED: (&str, &str) = (
 /// A job's status older than this is left over from an earlier run.
 pub(super) const STATUS_FRESH_SECS: u64 = 60;
 
+/// Shown for an empty failure marker: a full disk creates it but cannot write the reason, nor
+/// append to import.log.
+const UNSAVED_REASON: &str = "The reason could not be saved (is the disk full?)";
+
 /// The last line a running job recorded, for the subtitle of the row that waits for it.
 fn job_status(data: &DataDir) -> Option<String> {
     let file = data.file("progress.txt");
@@ -63,7 +67,10 @@ pub(super) fn first_run(data: &DataDir, dicts: &[DictRef], spawn: Spawn<'_>) -> 
         return None;
     }
     Some(match failure {
-        Some(why) if !due => message("Couldn't set up the built-in dictionaries", &why),
+        Some(why) if !due => {
+            let why = if why.is_empty() { UNSAVED_REASON } else { &why };
+            message("Couldn't set up the built-in dictionaries", why)
+        }
         _ => setting_up(),
     })
 }
@@ -112,6 +119,13 @@ pub(super) fn attach_repair_notice(
             status.unwrap_or_else(|| "Other dictionaries search meanwhile".to_string()),
         ),
         (Repair::Running, Cause::Damage) => (DAMAGED.0.to_string(), DAMAGED.1.to_string()),
+        (Repair::Failed(why), _) if why.is_empty() => (
+            "Upgrading a dictionary failed".to_string(),
+            format!(
+                "{UNSAVED_REASON}. Free some space; if it keeps failing, re-import the \
+                 dictionary with .dict-import"
+            ),
+        ),
         (Repair::Failed(why), _) => (
             "Upgrading a dictionary failed".to_string(),
             format!(

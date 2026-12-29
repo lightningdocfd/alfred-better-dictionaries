@@ -190,6 +190,31 @@ fn a_recent_upgrade_failure_is_shown_not_retried() {
     std::fs::remove_dir_all(data.path()).unwrap();
 }
 
+/// A full disk creates a failure marker but cannot write the reason into it.
+#[test]
+fn a_failure_whose_reason_could_not_be_saved_still_says_something() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    std::fs::write(Job::Migrate.failed_path(&data), "").unwrap();
+    let spawn = |_: &DataDir, _: Job| {};
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    let subtitle = v["items"][1]["subtitle"].as_str().unwrap();
+    assert!(subtitle.starts_with("The reason could not be saved (is the disk full?)"));
+    assert!(!subtitle.contains("import.log"), "nothing was logged there");
+    assert!(subtitle.contains(".dict-import"));
+
+    let empty = temp();
+    std::fs::write(Job::Setup.failed_path(&empty), "").unwrap();
+    std::fs::write(empty.file("setup.tried"), "0").unwrap();
+    let v = first_run(&empty, &[], &spawn).unwrap();
+    assert_eq!(
+        v["items"][0]["subtitle"],
+        "The reason could not be saved (is the disk full?)"
+    );
+    std::fs::remove_dir_all(data.path()).unwrap();
+    std::fs::remove_dir_all(empty.path()).unwrap();
+}
+
 #[test]
 fn with_only_broken_dictionaries_the_notice_stands_alone_and_reruns() {
     let data = temp();
