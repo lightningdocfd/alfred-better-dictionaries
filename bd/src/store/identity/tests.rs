@@ -152,3 +152,16 @@ fn a_retargeted_bundle_link_does_not_add_a_second_entry() {
     assert_eq!(titles(&data), entry);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_gone_bundle_of_another_name_keeps_its_entry() {
+    let root = template_in_tmp("no-id-other-name");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let a = book(&root, "A.dictionary", "Book");
+    import(&data, &root, &a, Objects::Skip).unwrap();
+    std::fs::remove_dir_all(&a).unwrap();
+    let b = book(&root, "B.dictionary", "Other");
+    import(&data, &root, &b, Objects::Skip).unwrap();
+    assert_eq!(titles(&data).len(), 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
