@@ -15,7 +15,7 @@ mod titles;
 pub use damage::{check_damaged, is_damaged};
 #[cfg(test)]
 pub use format::single_definition_pack;
-pub use format::{read_from_pack, MAX_DEFINITION_BYTES};
+pub use format::{definition_hashes, read_from_pack, MAX_DEFINITION_BYTES};
 pub use reindex::reindex_from_pack;
 pub use titles::{group_by_title, title_of};
 

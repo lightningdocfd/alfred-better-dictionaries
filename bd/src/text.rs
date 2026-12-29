@@ -12,7 +12,10 @@ pub fn unescape_entities(s: &str) -> std::borrow::Cow<'_, str> {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
+        // The `;` is looked for only this far: scanning to the end of the string for every
+        // `&` would be quadratic.
+        let semicolon = rest.bytes().take(11).position(|b| b == b';');
+        let decoded = semicolon.and_then(|end| {
             let name = &rest[1..end];
             let c = match name {
                 "amp" => Some('&'),
@@ -287,5 +290,20 @@ mod tests {
             "R&B; a & b &bogus; &#xZZ;"
         );
         assert_eq!(unescape_entities("tail &amp"), "tail &amp");
+    }
+
+    #[test]
+    fn many_ampersands_without_semicolons_decode_in_linear_time() {
+        // A scan to the end of the string for every `&` takes minutes at this length.
+        let s = "&".repeat(2_000_000);
+        let start = std::time::Instant::now();
+        assert_eq!(unescape_entities(&s), s);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_reference_ends_within_eleven_bytes() {
+        assert_eq!(unescape_entities("&#00000065;"), "A");
+        assert_eq!(unescape_entities("&#000000065;"), "&#000000065;");
     }
 }
