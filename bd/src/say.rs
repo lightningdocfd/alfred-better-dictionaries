@@ -363,6 +363,18 @@ mod tests {
     }
 
     #[test]
+    fn temp_download_fills_the_file_and_removes_it() {
+        let from = scratch("temp-from");
+        let to = AudioFile::temp(&std::env::temp_dir()).unwrap();
+        let path = to.path.clone();
+        download(CURL, &file_url(&from), &to).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"audio");
+        drop(to);
+        assert!(!path.exists());
+        std::fs::remove_file(&from).unwrap();
+    }
+
+    #[test]
     fn temp_download_never_writes_through_a_symlink() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let dir = std::env::temp_dir().join(format!("bd-say-{}-link", std::process::id()));
