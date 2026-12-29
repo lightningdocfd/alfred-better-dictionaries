@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use files::{keep_copy, remove_entry, replace_dir};
 use installed::find_installed;
 use patch::patched_plist;
-use plist::Value;
+use plist::{Dictionary, Value};
 use std::path::Path;
 
 /// Files that make up the workflow (besides `bd` itself).
@@ -80,6 +80,15 @@ fn check_sources(repo: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The workflow's About text is the release's README.md, not the source plist's `readme`.
+fn set_readme(root: &mut Dictionary, repo: &Path) -> Result<()> {
+    let path = repo.join("README.md");
+    let readme =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    root.insert("readme".into(), Value::String(readme));
+    Ok(())
+}
+
 /// `bd upgrade <repo> [workflow_dir]`: refresh every workflow file, then patch the plist (so it
 /// never names scripts that are not installed yet). `prepare` runs once the folder is known to
 /// be Better Dictionaries and before anything in it changes (a failure there changes nothing);
@@ -113,7 +122,11 @@ pub fn upgrade<T>(
         );
     }
     check_sources(repo)?;
-    let new = Value::from_file(repo.join(PLIST))?;
+    let mut new = Value::from_file(repo.join(PLIST))?;
+    // The About text is the README, as in the package a fresh install gets.
+    if let Some(root) = new.as_dictionary_mut() {
+        set_readme(root, repo)?;
+    }
     let prepared = prepare(&dest)?;
     let ver = new
         .as_dictionary()
