@@ -137,6 +137,17 @@ pub fn source_of(info: &plist::Dictionary, path: &Path) -> Result<String> {
     ))
 }
 
+/// True if nothing is at `path`; an error, such as a denied permission, does not show that.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// True if both paths lead to one file or folder, however each is spelled.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    id(a).is_some_and(|found| id(b) == Some(found))
+}
+
 /// True if the recorded source of an earlier import may stand for this bundle although it differs:
 /// the identifier alone (as earlier versions recorded it), or the path a moved bundle has left.
 pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
@@ -144,19 +155,32 @@ pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) 
         Some(id) => recorded == format!("bundle:{id}"),
         None => recorded.strip_prefix("path:").is_some_and(|old| {
             let old = Path::new(old);
-            !old.exists() && bundle_name(old).ok() == bundle_name(path).ok()
+            is_gone(old) && bundle_name(old).ok() == bundle_name(path).ok()
         }),
     }
 }
 
-/// True if `recorded` is this identifier under some folder name, as before a bundle was renamed.
-pub fn is_renamed_source(info: &plist::Dictionary, recorded: &str) -> bool {
-    identifier(info).is_some_and(|id| {
-        recorded
+/// True if `recorded` may be where this bundle was before its folder was renamed: its identifier
+/// under some folder name, or without an identifier a path that has gone, or one that still opens
+/// the bundle at `path` (as after a change of case on a volume that ignores it).
+pub fn is_renamed_source(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
+    match identifier(info) {
+        Some(id) => recorded
             .strip_prefix("bundle:")
             .and_then(|r| r.strip_prefix(id))
-            .is_some_and(|folder| folder.starts_with('/'))
-    })
+            .is_some_and(|folder| folder.starts_with('/')),
+        None => recorded
+            .strip_prefix("path:")
+            .map(Path::new)
+            .is_some_and(|old| is_gone(old) || same_file(old, path)),
+    }
+}
+
+/// True if `recorded` is a path whose folder name gives another id than that of `path`.
+pub fn is_other_folder(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
+    recorded
+        .strip_prefix("path:")
+        .is_some_and(|old| id_of(info, Path::new(old)) != id_of(info, path))
 }
 
 /// The bundle under `recorded`'s folder name beside the one at `path`, if it has a body and is
@@ -165,12 +189,6 @@ pub fn old_bundle_beside(path: &Path, recorded: &str) -> Option<PathBuf> {
     let (_, folder) = recorded.rsplit_once('/')?;
     let old = path.with_file_name(folder);
     (body_path(&old).is_some() && !same_file(&old, path)).then_some(old)
-}
-
-/// True if both paths lead to one file or folder, however each is spelled.
-fn same_file(a: &Path, b: &Path) -> bool {
-    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    id(a).is_some_and(|found| id(b) == Some(found))
 }
 
 /// True if the bundle has no identifier.

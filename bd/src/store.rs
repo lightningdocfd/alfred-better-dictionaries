@@ -7,6 +7,9 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod identity;
+pub use identity::{has_namesake, import_id, storage_id};
+
 /// The folder holding every imported dictionary, its caches, locks and logs.
 /// Never empty, so a missing setting cannot turn into paths at the filesystem root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,31 +433,6 @@ pub fn update_registry<T>(
 /// True if the registry file exists, whatever it holds.
 pub fn has_registry(data: &DataDir) -> bool {
     registry_path(data).is_file()
-}
-
-/// The storage id for the bundle at `path`: [`dict::id_of`], except that a bundle without an
-/// identifier keeps the shared `dict` entry an earlier import of it made.
-pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
-    if dict::is_unidentified(info) {
-        let registry = read_registry(data)?;
-        let legacy = registry["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["arg"] == dict::UNIDENTIFIED_ID);
-        if let Some(item) = legacy {
-            let same = match item["source"].as_str() {
-                None => item["title"] == dict::name_of(info),
-                Some(s) => {
-                    s == dict::source_of(info, path)? || dict::is_earlier_source(info, path, s)
-                }
-            };
-            if same {
-                return Ok(dict::UNIDENTIFIED_ID.to_string());
-            }
-        }
-    }
-    Ok(dict::id_of(info, path))
 }
 
 /// Check an import's storage id against the registry under its lock, run `publish`, and only

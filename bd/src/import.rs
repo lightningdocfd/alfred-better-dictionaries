@@ -1,8 +1,9 @@
 //! `bd import`: bring one Apple dictionary into the data folder and, optionally, the workflow.
 use crate::graph::{self, Graph};
-use crate::store::{register_import, share_data, storage_id, DataDir};
+use crate::store::{has_namesake, import_id, register_import, share_data, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
+use std::cell::LazyCell;
 use std::path::Path;
 
 /// Whether an import also gives the dictionary its own keyword and hotkey in the workflow.
@@ -19,7 +20,7 @@ pub fn import(data: &DataDir, wf_dir: &Path, dict_path: &Path, objects: Objects)
     import_with_paths(data, wf_dir, dict_path, objects, dict::all_paths)
 }
 
-fn import_with_paths(
+pub(crate) fn import_with_paths(
     data: &DataDir,
     wf_dir: &Path,
     dict_path: &Path,
@@ -32,7 +33,9 @@ fn import_with_paths(
     if dict::is_impostor(&info, dict_path) {
         bail!("{name} claims to be one of Apple's built-in dictionaries but macOS did not install it; nothing was imported");
     }
-    let id = storage_id(data, &info, dict_path)?;
+    let installed = LazyCell::new(installed);
+    let namesake = || has_namesake(&info, dict_path, &installed);
+    let id = import_id(data, &info, dict_path, namesake)?;
     let source = dict::source_of(&info, dict_path)?;
     let body = dict::body_path(dict_path).context("no Body.data in dictionary")?;
 
@@ -58,27 +61,46 @@ fn import_with_paths(
     }
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
     // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder, such
-    // as a new edition's, takes the entry, under any name, once the recorded bundle is gone.
+    // as a new edition's, takes the entry, under any name, once the recorded bundle is gone. With
+    // no identifier only the name tells which bundle it was, so the name must be unchanged and no
+    // installed one may share it.
     let may_claim = |recorded: Option<&str>, title_matches: bool| {
-        let renamed = recorded.filter(|r| dict::is_renamed_source(&info, r));
+        let renamed = recorded.filter(|r| dict::is_renamed_source(&info, dict_path, r));
         if renamed.is_none()
             && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
         {
             return false;
         }
+        // moved or renamed without an identifier: only the name tells which bundle it was
+        if let Some(recorded) = recorded.filter(|_| dict::is_unidentified(&info)) {
+            if !title_matches || namesake() {
+                return false;
+            }
+            // one moved under the same folder name competes by id too, as below
+            if !dict::is_earlier_source(&info, dict_path, recorded) {
+                return true;
+            }
+        }
+        // A numbered id is no bundle's own, so rivals are those with this one's folder-derived
+        // id. The shared `dict` entry belongs to no folder, so only that very id competes for it.
+        let own = if id == dict::UNIDENTIFIED_ID {
+            id.clone()
+        } else {
+            dict::id_of(&info, dict_path)
+        };
         // a bundle imported from outside the dictionary folders is looked for beside this one
         let beside = renamed.and_then(|r| dict::old_bundle_beside(dict_path, r));
-        let others: Vec<(String, String)> = installed()
-            .into_iter()
-            .chain(beside)
+        let others: Vec<(String, String)> = installed
+            .iter()
+            .chain(beside.iter())
             .filter_map(|path| {
-                let info = dict::read_info(&path).ok()?;
-                let other = dict::source_of(&info, &path).ok()?;
-                (dict::id_of(&info, &path) == id && other != source)
+                let info = dict::read_info(path).ok()?;
+                let other = dict::source_of(&info, path).ok()?;
+                (dict::id_of(&info, path) == own && other != source)
                     .then(|| (other, dict::name_of(&info)))
             })
             .collect();
-        if let Some(recorded) = renamed {
+        if let Some(recorded) = renamed.filter(|_| !dict::is_unidentified(&info)) {
             return others.iter().all(|(other, _)| other != recorded);
         }
         match others.split_first() {

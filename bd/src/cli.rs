@@ -2,7 +2,8 @@
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
 use crate::store::{
-    imported_ids, read_registry, share_data, storage_id, DataDir, Job, OlderBdClaim,
+    has_namesake, import_id, imported_ids, read_registry, share_data, storage_id, DataDir, Job,
+    OlderBdClaim,
 };
 use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, ui};
 use anyhow::{bail, Context, Result};
@@ -468,23 +469,26 @@ fn list_unimported(
     let unwired =
         |id: &str| !dict::is_builtin(id) && wf.as_ref().is_some_and(|g| !g.has_search_for(id));
     let mut items = vec![];
-    for p in paths {
-        match dict::read_info(&p) {
+    for p in &paths {
+        match dict::read_info(p) {
             Ok(info) => {
                 let (id, name, arg) = (
-                    storage_id(data, &info, &p).unwrap_or_else(|_| dict::id_of(&info, &p)),
+                    storage_id(data, &info, p).unwrap_or_else(|_| dict::id_of(&info, p)),
                     dict::name_of(&info),
                     p.to_string_lossy(),
                 );
+                // a renamed dictionary that import would give an entry other than `id`
+                let renamed = import_id(data, &info, p, || has_namesake(&info, p, &paths))
+                    .is_ok_and(|to| to != id);
                 if !imported.contains(&id) {
                     items.push(json!({"title": name, "arg": arg}));
-                    continue;
-                }
-                let entry = registry["items"]
+                } else if renamed {
+                    let sub = "Imported under its old folder name: select to update";
+                    items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
+                } else if let Some((sub, valid)) = registry["items"]
                     .as_array()
-                    .and_then(|items| items.iter().find(|e| e["arg"] == *id));
-                if let Some((sub, valid)) =
-                    entry.and_then(|e| other_bundle(e, &info, &p, &id, &listed))
+                    .and_then(|items| items.iter().find(|e| e["arg"] == *id))
+                    .and_then(|e| other_bundle(e, &info, p, &id, &listed))
                 {
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg, "valid": valid}));
                 } else if crate::pack::needs_reimport(data, &id) {
@@ -525,7 +529,7 @@ fn other_bundle(
             (sub, true)
         });
     }
-    let in_the_way = match recorded.filter(|r| dict::is_renamed_source(info, r)) {
+    let in_the_way = match recorded.filter(|r| dict::is_renamed_source(info, path, r)) {
         Some(recorded) => {
             // import also looks beside this bundle, where discovery may not have listed it
             let beside = dict::old_bundle_beside(path, recorded).is_some_and(|old| {
