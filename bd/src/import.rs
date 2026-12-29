@@ -3,6 +3,7 @@ use crate::graph::{self, Graph};
 use crate::store::{register_import, share_data, storage_id, DataDir};
 use crate::{appledict, dict, pack, ui};
 use anyhow::{bail, Context, Result};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Whether an import also gives the dictionary its own keyword and hotkey in the workflow.
@@ -66,13 +67,12 @@ fn import_with_paths(
         {
             return false;
         }
-        // a bundle imported from outside the dictionary folders is looked for beside this one (on
-        // a volume that ignores case, a name differing only in case is this bundle itself)
+        // a bundle imported from outside the dictionary folders is looked for beside this one;
+        // an old name that opens this same folder (a volume ignoring case) is not a second one
         let beside = renamed
             .and_then(|r| r.rsplit_once('/'))
-            .zip(dict_path.file_name())
-            .filter(|((_, old), new)| old.to_lowercase() != new.to_string_lossy().to_lowercase())
-            .map(|((_, old), _)| dict_path.with_file_name(old));
+            .map(|(_, old)| dict_path.with_file_name(old))
+            .filter(|old| dict::body_path(old).is_some() && !same_file(old, dict_path));
         let others: Vec<(String, String)> = installed()
             .into_iter()
             .chain(beside)
@@ -118,6 +118,12 @@ fn import_with_paths(
     };
     ui::notify(data, &title, &detail);
     Ok(format!("{title}: {detail}"))
+}
+
+/// True if both paths lead to one file or folder, however each is spelled.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    id(a).is_some_and(|found| id(b) == Some(found))
 }
 
 /// Prepare the dictionary's graph changes if the workflow has no working search for it.
@@ -534,13 +540,27 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_renamed_only_in_case_is_not_taken_for_a_second_bundle() {
+    fn an_old_folder_name_that_opens_the_new_bundle_is_not_a_second_one() {
         let root = template_in_tmp("case-rename");
         let data = DataDir::create(root.join("data")).unwrap();
         let old = book(&root, "book.dictionary", Some("x.a"), "Book");
         import(&data, &root, &old, Objects::Skip).unwrap();
-        // what a volume that ignores case shows: the old name still opens the renamed folder
-        let new = book(&root, "Book.dictionary", Some("x.a"), "Book");
+        // what a volume that ignores case shows after a rename, simulated with a link
+        let new = root.join("Book.dictionary");
+        std::fs::rename(&old, &new).unwrap();
+        std::os::unix::fs::symlink(&new, &old).unwrap();
+        import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_of_the_old_bundle_without_a_body_does_not_block_the_new_one() {
+        let root = template_in_tmp("leftover");
+        let data = DataDir::create(root.join("data")).unwrap();
+        let old = book(&root, "1e.dictionary", Some("x.a"), "Book");
+        import(&data, &root, &old, Objects::Skip).unwrap();
+        std::fs::remove_file(dict::body_path(&old).unwrap()).unwrap();
+        let new = book(&root, "2e.dictionary", Some("x.a"), "Book");
         import_with_paths(&data, &root, &new, Objects::Skip, Vec::new).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
