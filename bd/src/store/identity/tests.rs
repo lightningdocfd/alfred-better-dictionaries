@@ -165,3 +165,20 @@ fn a_gone_bundle_of_another_name_keeps_its_entry() {
     assert_eq!(titles(&data).len(), 2);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn an_old_shared_entry_reimports_though_a_copy_is_installed_elsewhere() {
+    let root = template_in_tmp("no-id-shared-copy");
+    let data = DataDir::create(root.join("data")).unwrap();
+    for dir in ["x", "y"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let a = book(&root, "x/A.dictionary", "Book");
+    let b = book(&root, "y/A.dictionary", "Book");
+    let registry = r#"{"items":[{"title":"Book","arg":"dict"}]}"#;
+    std::fs::write(data.file("imported.json"), registry).unwrap();
+    let installed = || vec![a.clone(), b.clone()];
+    import_with_paths(&data, &root, &a, Objects::Skip, installed).unwrap();
+    assert_eq!(titles(&data), [("dict".into(), "Book".into())]);
+    std::fs::remove_dir_all(root).unwrap();
+}

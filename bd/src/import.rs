@@ -67,8 +67,13 @@ pub(crate) fn import_with_paths(
         {
             return false;
         }
-        // a numbered id is no bundle's own, so rivals are those with this one's folder-derived id
-        let own = dict::id_of(&info, dict_path);
+        // A numbered id is no bundle's own, so rivals are those with this one's folder-derived
+        // id. The shared `dict` entry belongs to no folder, so only that very id competes for it.
+        let own = if id == dict::UNIDENTIFIED_ID {
+            id.clone()
+        } else {
+            dict::id_of(&info, dict_path)
+        };
         let others: Vec<(String, String)> = installed()
             .into_iter()
             .filter_map(|path| {
