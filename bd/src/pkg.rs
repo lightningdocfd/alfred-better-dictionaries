@@ -12,8 +12,10 @@ pub use export::package;
 use crate::graph;
 use crate::store::{copy_atomic, sibling};
 use anyhow::{bail, Context, Result};
-use files::{keep_copy, remove_entry, replace_dir};
+pub(crate) use files::keep_copy;
+use files::{remove_entry, replace_dir};
 use installed::find_installed;
+pub(crate) use objects::{connects_to, remove_objects};
 use patch::patched_plist;
 use plist::Value;
 use std::path::{Path, PathBuf};
@@ -113,7 +115,7 @@ pub fn upgrade<T>(
         );
     }
     check_sources(repo)?;
-    let new = Value::from_file(repo.join(PLIST))?;
+    let new = graph::read_plist(&repo.join(PLIST))?;
     // `prepare` moves data, so a plist that cannot be patched is found before it
     patched_plists(&dest, &new)?;
     let prepared = prepare(&dest)?;
@@ -178,8 +180,14 @@ fn patched_plists(
     for name in ["info.plist.orig", PLIST] {
         let p = dest.join(name);
         if p.exists() {
-            let patched = patched_plist(&p, new)
-                .with_context(|| format!("patching {name}; nothing was changed"))?;
+            let patched = patched_plist(&p, new).with_context(|| {
+                let mut why = format!("patching {name}; nothing was changed");
+                if name != PLIST {
+                    let file = p.display();
+                    why += &format!(" (if {file} is damaged, delete it and run the upgrade again)");
+                }
+                why
+            })?;
             plists.push((name, p, patched));
         }
     }

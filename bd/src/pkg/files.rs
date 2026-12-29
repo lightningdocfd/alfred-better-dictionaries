@@ -82,10 +82,11 @@ fn swap_dir(new: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
     remove_entry(old)
 }
 
-/// Copy `file` to `<file>.<tag>`, or to `<file>.<tag>-2`, `-3`, … when an earlier backup with
-/// other contents holds that name; a backup with the same contents is reused. Returns its path.
-pub(super) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
-    let current = std::fs::read(file)?;
+/// Copy `file` to `<file>.<tag>`, or to `<file>.<tag>-2`, `-3`, … when that name is occupied;
+/// a readable regular file with the same contents is reused. A symlink (even a dangling one),
+/// a folder or an unreadable file only occupies its name. Returns the backup's path.
+pub(crate) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
+    let current = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     for n in 1..=1000u32 {
         let name = if n == 1 {
             tag.to_string()
@@ -93,12 +94,17 @@ pub(super) fn keep_copy(file: &Path, tag: &str) -> Result<PathBuf> {
             format!("{tag}-{n}")
         };
         let bak = sibling(file, &name);
-        if !bak.exists() {
-            copy_atomic(file, &bak)?;
-            return Ok(bak);
-        }
-        if std::fs::read(&bak)? == current {
-            return Ok(bak);
+        match std::fs::symlink_metadata(&bak) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                copy_atomic(file, &bak)?;
+                return Ok(bak);
+            }
+            Err(e) => return Err(e).with_context(|| format!("checking {}", bak.display())),
+            // not followed: a link to `file` itself would be no copy of it
+            Ok(meta) if meta.is_file() && std::fs::read(&bak).is_ok_and(|b| b == current) => {
+                return Ok(bak);
+            }
+            Ok(_) => {}
         }
     }
     bail!("no free backup name for {}", file.display())
