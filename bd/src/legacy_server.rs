@@ -218,6 +218,30 @@ mod tests {
         )
     }
 
+    /// Start a fake server and wait for its first line. macOS now and then holds a freshly copied
+    /// program in the loader and never lets it run, so a silent one is killed and started again.
+    fn serve_running(executable: &Path, database: &Path) -> Child {
+        for attempt in 1..=3 {
+            let mut child = serve(executable, database);
+            let output = child.0.stdout.take().unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut output = std::io::BufReader::new(output);
+                let read = output.read_line(&mut String::new());
+                if read.is_ok_and(|bytes| bytes > 0) {
+                    let _ = sender.send(output.into_inner());
+                }
+            });
+            if let Ok(output) = receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+                // kept open, or the server's later output would fail
+                child.0.stdout = Some(output);
+                return child;
+            }
+            eprintln!("fake server did not run, attempt {attempt}");
+        }
+        panic!("the fake server never ran");
+    }
+
     fn exits(child: &mut Child) -> bool {
         (0..100).any(|_| {
             if child.0.try_wait().unwrap().is_some() {
@@ -243,13 +267,8 @@ mod tests {
             .iter()
             .flat_map(|launch| moves.iter().map(move |moved| (launch, moved)))
         {
-            let mut child = serve(launch, &data.file("db"));
             // macOS kills a program that is moved or deleted while it is still starting
-            let mut started = String::new();
-            let output = child.0.stdout.as_mut().unwrap();
-            std::io::BufReader::new(output)
-                .read_line(&mut started)
-                .unwrap();
+            let mut child = serve_running(launch, &data.file("db"));
             match moved {
                 Some(to) => std::fs::rename(&executable, to).unwrap(),
                 None => std::fs::remove_file(&executable).unwrap(),
