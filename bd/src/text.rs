@@ -12,7 +12,10 @@ pub fn unescape_entities(s: &str) -> std::borrow::Cow<'_, str> {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
+        // The `;` is looked for only this far: scanning to the end of the string for every
+        // `&` would be quadratic.
+        let semicolon = rest.bytes().take(11).position(|b| b == b';');
+        let decoded = semicolon.and_then(|end| {
             let name = &rest[1..end];
             let c = match name {
                 "amp" => Some('&'),
@@ -54,12 +57,19 @@ pub fn indexable(term: &str) -> bool {
     term.chars().count() <= MAX_TERM_CHARS
 }
 
-/// Whether the mark `c` on the letter `base` is an accent to drop. The Cyrillic breve and
-/// diaeresis of й, ў and ї make different letters, and other scripts' marks are spelling.
+/// Whether the mark `c` on the letter `base` is an accent to drop. Cyrillic letters such as й,
+/// ќ and ӧ decompose too but are letters of their own; stress marks and ё's diaeresis are not.
 fn is_accent(c: char, base: char) -> bool {
-    ('\u{0300}'..='\u{036F}').contains(&c)
-        && !(c == '\u{0306}' && matches!(base, 'И' | 'и' | 'У' | 'у'))
-        && !(c == '\u{0308}' && matches!(base, 'І' | 'і'))
+    let letters = match c {
+        '\u{0301}' => "гк",
+        '\u{0304}' => "иу",
+        '\u{0306}' => "ажеиу",
+        '\u{0308}' => "аәжзиіоөучыэ",
+        '\u{030B}' => "у",
+        '\u{030F}' => "ѵ",
+        _ => "",
+    };
+    ('\u{0300}'..='\u{036F}').contains(&c) && !base.to_lowercase().all(|b| letters.contains(b))
 }
 
 /// The plain spelling of a lower-case letter that Unicode does not decompose (and of final sigma).
@@ -264,6 +274,47 @@ mod tests {
     }
 
     #[test]
+    fn cyrillic_marks_fold_only_for_stress_and_yo() {
+        // letters of their own, composed and decomposed
+        for word in [
+            "йод",
+            "ўзбек",
+            "їжак",
+            "ќе",
+            "ѓон",
+            "чӑваш",
+            "ӗ",
+            "ӂ",
+            "ӓ",
+            "ӛ",
+            "ӝ",
+            "ӟ",
+            "өмӥр",
+            "ӧ",
+            "ӫ",
+            "ӭ",
+            "ӱ",
+            "ӵ",
+            "ӹ",
+            "ӣ",
+            "ӯ",
+            "ӳ",
+            "ѷ",
+        ] {
+            assert_eq!(tokens(word), [word]);
+            assert_eq!(tokens(&word.nfd().collect::<String>()), [word]);
+            assert_eq!(tokens(&word.to_uppercase()), [word]);
+        }
+        // stress marks and ё are not spelling
+        assert_eq!(
+            tokens("замо\u{301}к Ѝ ѐ ёлка Ё\u{301} й\u{301} ќу\u{301}"),
+            ["замок", "и", "е", "елка", "е", "й", "ќу"]
+        );
+        // the double grave marks stress too, except where it makes ѷ
+        assert_eq!(tokens("ѵ пра\u{30f}вда"), ["ѵ", "правда"]);
+    }
+
+    #[test]
     fn undecomposable_latin_letters_fold_to_plain_spellings() {
         assert_eq!(
             tokens("Øresund Łódź Æsir œuvre Straße STRASSE đ Þór"),
@@ -287,5 +338,20 @@ mod tests {
             "R&B; a & b &bogus; &#xZZ;"
         );
         assert_eq!(unescape_entities("tail &amp"), "tail &amp");
+    }
+
+    #[test]
+    fn many_ampersands_without_semicolons_decode_in_linear_time() {
+        // A scan to the end of the string for every `&` takes minutes at this length.
+        let s = "&".repeat(2_000_000);
+        let start = std::time::Instant::now();
+        assert_eq!(unescape_entities(&s), s);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_reference_ends_within_eleven_bytes() {
+        assert_eq!(unescape_entities("&#00000065;"), "A");
+        assert_eq!(unescape_entities("&#000000065;"), "&#000000065;");
     }
 }

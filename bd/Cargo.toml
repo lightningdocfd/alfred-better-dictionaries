@@ -12,6 +12,9 @@ hmac = "0.12"
 sha2 = "0.10"
 flate2 = "1"
 plist = "1"
+# plist's own parser, which graph::without_cdata asks where the CDATA sections are; keep it at
+# the version plist uses, so the two cannot disagree
+quick-xml = "0.42"
 rayon = "1"
 scraper = "0.29"
 serde = "1"

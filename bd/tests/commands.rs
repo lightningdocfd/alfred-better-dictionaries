@@ -154,6 +154,47 @@ fn prepare_workflow_saves_the_original_unless_told_not_to() {
     assert_eq!(std::fs::read(saved).unwrap(), std::fs::read(PLIST).unwrap());
 }
 
+/// The reset action runs `prepare-workflow --no-orig` and then the reset; a backup left by an
+/// older workflow must not make every reset refuse, nor take over the keyword of a dictionary
+/// imported while it was still there.
+#[test]
+fn the_reset_action_upgrades_an_original_left_by_an_older_workflow() {
+    let s = Sandbox::new();
+    let data = s.path("Library/Application Support/Alfred/Workflow Data/mr.pennyworth.betterDicts");
+    let dir = data.to_str().unwrap();
+    let saved = s.path("wf/info.plist.orig");
+    std::fs::write(&saved, include_str!("../testdata/info-0.11.0.plist")).unwrap();
+    let bundle = s.dictionary("one", "apple");
+    let out = s.bd(&["import", bundle.to_str().unwrap(), dir]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(s.bd(&["prepare-workflow", "--no-orig"]).status.success());
+    let out = s.bd(&["factory-reset", dir]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!data.join("imported.json").exists());
+    let shipped = uids(Path::new(PLIST));
+    assert_eq!(uids(&saved), shipped);
+    assert_eq!(uids(&s.path("wf/info.plist")), shipped);
+}
+
+/// The ids of a workflow plist's objects and of everything its connections name.
+fn uids(plist: &Path) -> std::collections::BTreeSet<String> {
+    let root = plist::Value::from_file(plist).unwrap();
+    let root = root.as_dictionary().unwrap();
+    let uid = |v: &plist::Value, key| v.as_dictionary().unwrap()[key].as_string().unwrap().into();
+    let mut all: std::collections::BTreeSet<String> = root["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| uid(o, "uid"))
+        .collect();
+    for (from, edges) in root["connections"].as_dictionary().unwrap() {
+        all.insert(from.clone());
+        let edges = edges.as_array().unwrap();
+        all.extend(edges.iter().map(|e| uid(e, "destinationuid")));
+    }
+    all
+}
+
 #[test]
 fn import_adds_a_dictionary_and_its_keyword_and_the_listing_drops_it() {
     let s = Sandbox::new();
@@ -192,7 +233,7 @@ fn a_search_reaches_the_dictionary_it_names_and_ui_the_one_in_dict_id() {
 #[test]
 fn factory_reset_deletes_the_dictionaries_only_in_alfreds_own_folder() {
     let s = Sandbox::new();
-    let data = s.path("Workflow Data/mr.pennyworth.betterDicts");
+    let data = s.path("Library/Application Support/Alfred/Workflow Data/mr.pennyworth.betterDicts");
     assert!(s.bd(&["prepare-workflow"]).status.success());
     let bundle = s.dictionary("one", "apple");
     let (bundle, dir) = (bundle.to_str().unwrap(), data.to_str().unwrap());
@@ -203,6 +244,14 @@ fn factory_reset_deletes_the_dictionaries_only_in_alfreds_own_folder() {
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stdout).starts_with("Factory reset failed: "));
     assert!(data.join("one/index.bin").exists());
+
+    // a copy of Alfred's folder elsewhere, such as in a backup, is not Alfred's
+    let copy = s.path("backup/Workflow Data/mr.pennyworth.betterDicts");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("keep.txt"), "mine").unwrap();
+    let refused = s.bd(&["factory-reset", copy.to_str().unwrap()]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(copy.join("keep.txt").exists());
 
     let out = s.bd(&["factory-reset", dir]);
     assert!(out.status.success(), "{out:?}");
@@ -317,4 +366,237 @@ fn a_keyword_search_has_old_pages_pruned_by_another_process() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(!page.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_does_not_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = Sandbox::new();
+    let run = |args: &[&[u8]]| {
+        Command::new(env!("CARGO_BIN_EXE_bd"))
+            .args(args.iter().map(|a| OsStr::from_bytes(a)))
+            .env("BD_WORKFLOW_DIR", sandbox.path("wf"))
+            .env("alfred_workflow_data", sandbox.path("data"))
+            .env("HOME", &sandbox.0)
+            .env("dict_id", "")
+            .output()
+            .unwrap()
+    };
+    std::fs::write(sandbox.path("data/setup.tried"), "").unwrap();
+    // the script filters still answer with JSON
+    for args in [
+        &[&b"lookup"[..], b"caf\xe9"][..],
+        &[b"search", b"d\xe9", b"caf\xe9"],
+        &[b"ui", b"caf\xe9"],
+    ] {
+        printed(&run(args));
+    }
+    // a path is passed on as given, and a failure is the notification's usual line
+    let out = run(&[b"import", b"/nowhere\xe9.dictionary"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.starts_with(b"Import failed: "), "{out:?}");
+}
+
+#[test]
+fn a_killed_writers_temp_files_are_cleared_by_later_runs() {
+    let s = Sandbox::new();
+    // above any pid the system hands out, so no process has it
+    let dead = |name: &str| s.path(&format!("{name}.999999999.tmp"));
+    let live = s.path(&format!("data/imported.json.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(s.path("data/gone")).unwrap();
+    // a dictionary that is never written again, as a killed first import leaves it
+    let in_data = [
+        dead("data/imported.json"),
+        dead("data/gone/defs.pack"),
+        s.path("data/gone/index.bin.new"),
+    ];
+    let in_workflow = [dead("wf/info.plist"), dead("wf/bd")];
+    for path in in_data.iter().chain(&in_workflow).chain([&live]) {
+        std::fs::write(path, "half").unwrap();
+    }
+
+    let writing = std::fs::File::create(s.path("data/gone.lock")).unwrap();
+    writing.lock().unwrap();
+    assert!(s.bd(&["prune"]).status.success());
+    assert!(
+        in_data[2].exists(),
+        "a locked dictionary's build was removed"
+    );
+    drop(writing);
+    assert!(s.bd(&["prune"]).status.success());
+    for path in &in_data {
+        assert!(!path.exists(), "prune left {}", path.display());
+    }
+    assert!(live.exists(), "a running writer's temp file was removed");
+
+    for path in &in_data {
+        std::fs::write(path, "half").unwrap();
+    }
+    let book = s.dictionary("a-book", "word");
+    let out = s.bd(&["import", book.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    for path in in_data.iter().chain(&in_workflow) {
+        assert!(!path.exists(), "import left {}", path.display());
+    }
+    assert!(live.exists(), "a running writer's temp file was removed");
+}
+
+#[test]
+fn sweeping_takes_only_what_bd_left_behind() {
+    let s = Sandbox::new();
+    let book = s.dictionary("a-book", "word");
+    let import = || s.bd(&["import", book.to_str().unwrap()]);
+    assert!(import().status.success());
+    std::fs::create_dir_all(s.path("data/gone")).unwrap();
+    for dir in ["wf/lookup.alfredui.new", "wf/lookup.alfredui.old"] {
+        std::fs::create_dir_all(s.path(dir)).unwrap();
+        std::fs::write(s.path(dir).join("ui.sh"), "half").unwrap();
+    }
+    let me = std::process::id();
+    // a user's own files, and a running lookup's sidecars, written without the dictionary lock
+    let kept = [
+        s.path("wf/notes.999999999.tmp"),
+        s.path("data/notes.999999999.tmp"),
+        s.path("data/gone/notes.999999999.tmp"),
+        s.path(&format!("data/gone/index.bin.ok.{me}.tmp")),
+        s.path(&format!("data/gone/defs.pack.damaged.{me}.tmp")),
+    ];
+    let left = [
+        s.path("wf/info.plist.pre-1.0.999999999.tmp"),
+        s.path("wf/dict-entry.css.pre-1.0-2.999999999.tmp"),
+        s.path("wf/extra-pane-config.json.999999999.tmp"),
+        s.path("data/gone/index.bin.ok.999999999.tmp"),
+        s.path("data/gone/defs.pack.damaged.999999999.tmp"),
+    ];
+    for path in kept.iter().chain(&left) {
+        std::fs::write(path, "half").unwrap();
+    }
+
+    assert!(s.bd(&["prune"]).status.success());
+    let out = import();
+    assert!(out.status.success(), "{out:?}");
+
+    for path in &kept {
+        assert!(path.exists(), "removed {}", path.display());
+    }
+    for path in &left {
+        assert!(!path.exists(), "left {}", path.display());
+    }
+    assert!(!s.path("wf/lookup.alfredui.new").exists());
+    assert!(s.path("wf/lookup.alfredui.old/ui.sh").exists());
+}
+
+/// A bundle with an empty identifier that calls itself "Book".
+fn untitled_book(s: &Sandbox, folder: &str, word: &str) -> PathBuf {
+    let bundle = s.dictionary(folder, word);
+    let mut info = plist::Dictionary::new();
+    info.insert("CFBundleIdentifier".into(), "".into());
+    info.insert("CFBundleDisplayName".into(), "Book".into());
+    plist::Value::Dictionary(info)
+        .to_file_xml(bundle.join("Contents/Info.plist"))
+        .unwrap();
+    bundle
+}
+
+/// bd 0.9.0 gave a bundle whose identifier is empty the id `""`: its files lie in the data
+/// folder itself, and its keyword searches `""`.
+/// An install as 0.9.0 left it after importing such a bundle; returns the bundle.
+fn empty_id_install(s: &Sandbox) -> PathBuf {
+    let bundle = untitled_book(s, "Book", "apple");
+    let dest = s.path("wf");
+    // lay the import out as 0.9.0 did
+    let out = s.bd(&["import", bundle.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let registry: Value =
+        serde_json::from_slice(&std::fs::read(s.path("data/imported.json")).unwrap()).unwrap();
+    let id = registry["items"][0]["arg"].as_str().unwrap().to_string();
+    for f in ["defs.pack", "index.bin"] {
+        std::fs::rename(
+            s.path(&format!("data/{id}/{f}")),
+            s.path(&format!("data/{f}")),
+        )
+        .unwrap();
+    }
+    std::fs::remove_dir_all(s.path(&format!("data/{id}"))).unwrap();
+    std::fs::write(
+        s.path("data/imported.json"),
+        r#"{"items":[{"title":"Book","arg":""}]}"#,
+    )
+    .unwrap();
+    let mut wf = plist::Value::from_file(PLIST).unwrap();
+    let keyword: plist::Value = plist::from_bytes(
+        br#"<plist version="1.0"><dict>
+<key>type</key><string>alfred.workflow.input.scriptfilter</string>
+<key>uid</key><string>OLD-SEARCH</string>
+<key>version</key><integer>3</integer>
+<key>config</key><dict>
+<key>keyword</key><string>book</string>
+<key>type</key><integer>0</integer>
+<key>scriptargtype</key><integer>1</integer>
+<key>scriptfile</key><string></string>
+<key>script</key><string>open -g ./AlfredExtraPane.app
+
+query="$1"
+
+./search.sh "$query" ""</string>
+</dict></dict></plist>"#,
+    )
+    .unwrap();
+    let objects = wf.as_dictionary_mut().unwrap().get_mut("objects").unwrap();
+    objects.as_array_mut().unwrap().push(keyword);
+    wf.to_file_xml(dest.join("info.plist")).unwrap();
+    bundle
+}
+
+#[test]
+fn upgrade_keeps_a_dictionary_that_an_older_bd_stored_under_an_empty_id() {
+    let s = Sandbox::new();
+    let bundle = empty_id_install(&s);
+    let bundle = bundle.to_str().unwrap();
+    let dest = s.path("wf");
+
+    let out = s.bd(&["upgrade", REPO, dest.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+
+    assert_eq!(titles(&s.json(&["search", "dict", "apple"])), ["apple"]);
+    assert!(s.path("data/dict/index.bin").exists());
+    assert!(!s.path("data/defs.pack").exists() && !s.path("data/index.bin").exists());
+    // the keyword the user set now opens the shared interface on that dictionary
+    let wf = std::fs::read_to_string(dest.join("info.plist")).unwrap();
+    assert!(!wf.contains(r#"search.sh "$query""#));
+    assert!(wf.contains("<string>book</string>"));
+    assert!(wf.contains("<key>dict_id</key>"));
+    // another bundle that only shares the title leaves it alone
+    let other = untitled_book(&s, "Other", "pear");
+    let out = s.bd(&["import", other.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(titles(&s.json(&["search", "dict", "apple"])), ["apple"]);
+    // a re-import of the same bundle takes the entry over
+    let out = s.bd(&["import", bundle]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("Re-imported Book"));
+}
+
+#[test]
+fn an_upgrade_that_cannot_keep_that_dictionary_or_patch_the_workflow_changes_nothing() {
+    let s = Sandbox::new();
+    empty_id_install(&s);
+    let dest = s.path("wf");
+    let plist = std::fs::read(dest.join("info.plist")).unwrap();
+    let upgrade = || s.bd(&["upgrade", REPO, dest.to_str().unwrap(), "--no-migrate"]);
+    let unchanged = || {
+        assert_eq!(std::fs::read(dest.join("info.plist")).unwrap(), plist);
+        assert!(s.path("data/defs.pack").exists() && !dest.join("bd").exists());
+    };
+    // a file where the dictionary's folder goes
+    std::fs::write(s.path("data/dict"), "").unwrap();
+    assert!(!upgrade().status.success());
+    unchanged();
+    std::fs::remove_file(s.path("data/dict")).unwrap();
+    std::fs::write(dest.join("info.plist.orig"), "not a plist").unwrap();
+    assert!(!upgrade().status.success());
+    unchanged();
+    assert!(!s.path("data/dict").exists());
 }
