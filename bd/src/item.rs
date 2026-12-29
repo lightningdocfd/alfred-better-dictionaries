@@ -7,6 +7,8 @@ use scraper::{ElementRef, Html, Node, Selector};
 const SUBTITLE_MAX_CHARS: usize = 300;
 /// Only the start of an entry is parsed for the result line (entries reach 450 KB).
 const DISPLAY_PARSE_MAX_BYTES: usize = 32 * 1024;
+/// Far more than any real entry's inflected forms; bounds what one entry adds to the index.
+const FORMS_MAX_BYTES: usize = 16 * 1024;
 const BLOCK_TAGS: [&str; 9] = ["div", "p", "br", "li", "tr", "h1", "h2", "h3", "d:entry"];
 
 fn text_of<'a>(it: impl Iterator<Item = &'a str>) -> String {
@@ -165,20 +167,43 @@ fn visible_text(e: ElementRef<'_>) -> String {
 
 /// Every inflected form of the entry: each `.inf` inside its `.infg` groups (the dictionary puts
 /// "runs", "running" and the past "ran" in separate groups, with pronunciations beside them).
-/// An entry whose groups carry no `.inf` keeps the first group's text.
+/// An `.inf` inside another is part of that one's text and is not listed again, which would
+/// multiply the text by the nesting depth. An entry whose groups carry no `.inf` keeps the first
+/// group's text.
 fn inflections(sel: &Sel, doc: &Html) -> String {
+    let nested = |e: &ElementRef<'_>| {
+        e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|a| a.value().classes().any(|c| c == "inf"))
+    };
     let forms: Vec<String> = doc
         .select(&sel.inflections)
+        .filter(|e| !nested(e))
         .map(|e| visible_text(e).trim().to_string())
         .filter(|f| !f.is_empty())
         .collect();
     if !forms.is_empty() {
-        return forms.join(", ");
+        return cap_forms(forms.join(", "));
     }
-    doc.select(&sel.forms)
-        .next()
-        .map(visible_text)
-        .unwrap_or_default()
+    cap_forms(
+        doc.select(&sel.forms)
+            .next()
+            .map(visible_text)
+            .unwrap_or_default(),
+    )
+}
+
+/// `forms` cut to [`FORMS_MAX_BYTES`], after a whole form where there is one, else a whole word.
+fn cap_forms(forms: String) -> String {
+    if forms.len() <= FORMS_MAX_BYTES {
+        return forms;
+    }
+    let head = text::prefix_bytes(&forms, FORMS_MAX_BYTES);
+    let end = head
+        .rfind(", ")
+        .or_else(|| head.rfind(char::is_whitespace))
+        .unwrap_or(head.len());
+    head[..end].to_string()
 }
 
 /// The index record, search terms and result line of one definition.
@@ -310,6 +335,36 @@ mod tests {
     }
 
     #[test]
+    fn nested_inf_spans_do_not_multiply_the_forms() {
+        let d = format!(
+            r#"<d:entry d:title="x"><span class="infg">{}{}"#,
+            r#"<span class="inf">"#.repeat(250),
+            "a ".repeat(500)
+        );
+        let forms = prepare(&Sel::new().unwrap(), "x", "n", &d).rec.forms;
+        assert_eq!(forms, "a ".repeat(500).trim_end());
+    }
+
+    #[test]
+    fn huge_forms_are_cut_between_forms() {
+        let sel = Sel::new().unwrap();
+        let many = r#"<span class="inf">runs on</span>"#.repeat(4_000);
+        let one = format!(r#"<span class="inf">{}</span>"#, "é".repeat(20_000));
+        for (inner, whole) in [(many, Some("runs on")), (one, None)] {
+            let d = format!(r#"<span class="infg">{inner}</span>"#);
+            let forms = prepare(&sel, "x", "n", &d).rec.forms;
+            assert!(!forms.is_empty() && forms.len() <= FORMS_MAX_BYTES);
+            if let Some(whole) = whole {
+                assert!(forms.split(", ").all(|f| f == whole));
+            }
+        }
+        // the group's own text, when it has no `.inf`, is bounded too
+        let d = format!(r#"<span class="infg">{}</span>"#, "exes ".repeat(10_000));
+        let forms = prepare(&sel, "x", "n", &d).rec.forms;
+        assert!(forms.len() <= FORMS_MAX_BYTES && forms.ends_with("exes"));
+    }
+
+    #[test]
     fn display_reads_only_the_start_of_huge_entries() {
         let sel = Sel::new().unwrap();
         // multi-byte text straddling the cut must not panic
@@ -420,7 +475,7 @@ mod tests {
         // this logic: changing the selectors, limits or output means `index::MAGIC` must be
         // bumped in the same change, then this golden value updated.
         // the two change together
-        assert_eq!(crate::index::MAGIC, b"BDIDX006");
+        assert_eq!(crate::index::MAGIC, b"BDIDX007");
         assert_eq!(
             hash, GOLDEN,
             "item::display output changed: bump index::MAGIC together with this golden value ({hash:#x}); {shown:?}"
