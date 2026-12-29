@@ -166,18 +166,30 @@ pub fn is_unidentified(info: &plist::Dictionary) -> bool {
 /// Longest display name kept, in characters.
 const NAME_MAX_CHARS: usize = 100;
 
+/// The keys that may name a dictionary, best first.
+const NAME_KEYS: [&str; 3] = ["CFBundleDisplayName", "CFBundleName", "CFBundleIdentifier"];
+
 /// Display name of a dictionary.
 pub fn name_of(info: &plist::Dictionary) -> String {
-    ["CFBundleDisplayName", "CFBundleName", "CFBundleIdentifier"]
+    NAME_KEYS
         .iter()
         .find_map(|k| info.get(k).and_then(|v| v.as_string()).and_then(clean_name))
         .unwrap_or_else(|| "Dictionary".to_string())
 }
 
+/// True if `recorded` is the title of this bundle: its name, or the first name key as written,
+/// which earlier versions recorded even when it was blank.
+pub fn is_titled(info: &plist::Dictionary, recorded: &str) -> bool {
+    let written = NAME_KEYS
+        .iter()
+        .find_map(|k| info.get(k).and_then(|v| v.as_string()));
+    recorded == name_of(info) || written == Some(recorded)
+}
+
 /// `raw` as a one-line name, or None if nothing is left of it. It goes into `info.plist`, so
 /// controls and the other characters XML cannot hold become spaces, and braces become
 /// parentheses so that it never reads as an Alfred placeholder.
-pub fn clean_name(raw: &str) -> Option<String> {
+fn clean_name(raw: &str) -> Option<String> {
     let name: String = raw
         .chars()
         .map(|c| match c {

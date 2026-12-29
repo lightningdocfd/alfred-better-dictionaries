@@ -428,11 +428,6 @@ pub fn has_registry(data: &DataDir) -> bool {
     registry_path(data).is_file()
 }
 
-/// True if a recorded title, perhaps from before names were cleaned, stands for `name`.
-fn names(recorded: &Value, name: &str) -> bool {
-    recorded.as_str().and_then(dict::clean_name).as_deref() == Some(name)
-}
-
 /// The storage id for the bundle at `path`: [`dict::id_of`], except that a bundle without an
 /// identifier keeps the shared `dict` entry an earlier import of it made.
 pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
@@ -445,7 +440,9 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
             .find(|i| i["arg"] == dict::UNIDENTIFIED_ID);
         if let Some(item) = legacy {
             let same = match item["source"].as_str() {
-                None => names(&item["title"], &dict::name_of(info)),
+                None => item["title"]
+                    .as_str()
+                    .is_some_and(|t| dict::is_titled(info, t)),
                 Some(s) => {
                     s == dict::source_of(info, path)? || dict::is_earlier_source(info, path, s)
                 }
@@ -460,14 +457,13 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
 
 /// Check an import's storage id against the registry under its lock, run `publish`, and only
 /// then record the entry, so a failed publish leaves no entry. `may_claim` is given the source an
-/// entry of the same id records (none for a legacy entry) and whether its title equals `title`,
-/// and says whether this source may take it over.
+/// entry of the same id records (none for a legacy entry) and the title it records, and says whether this source may take it over.
 pub fn register_import(
     data: &DataDir,
     title: &str,
     id: &str,
     source: &str,
-    may_claim: impl FnOnce(Option<&str>, bool) -> bool,
+    may_claim: impl FnOnce(Option<&str>, Option<&str>) -> bool,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     register(data, title, id, Some(source), may_claim, publish)
@@ -484,7 +480,7 @@ fn register(
     title: &str,
     id: &str,
     source: Option<&str>,
-    may_claim: impl FnOnce(Option<&str>, bool) -> bool,
+    may_claim: impl FnOnce(Option<&str>, Option<&str>) -> bool,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     if !is_safe_id(id) {
@@ -508,9 +504,9 @@ fn register(
         let Some(source) = source else {
             return Ok((false, false));
         };
-        let same_title = names(&item["title"], title);
         if item["arg"] == id
-            && (item["source"] == source || may_claim(item["source"].as_str(), same_title))
+            && (item["source"] == source
+                || may_claim(item["source"].as_str(), item["title"].as_str()))
         {
             publish()?;
             let changed = item["source"] != source || item["title"] != title;

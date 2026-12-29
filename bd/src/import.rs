@@ -59,31 +59,29 @@ fn import_with_paths(
     // An entry recorded in an earlier form (or with no source) is claimed unless another installed
     // bundle has the same id: then only a unique, unchanged name takes it. A renamed folder keeps
     // its entry while the name is unchanged and the recorded bundle is no longer installed.
-    let may_claim = |recorded: Option<&str>, title_matches: bool| {
+    let may_claim = |recorded: Option<&str>, title: Option<&str>| {
+        let title_matches = title.is_some_and(|t| dict::is_titled(&info, t));
         let renamed = recorded.filter(|r| title_matches && dict::is_renamed_source(&info, r));
         if renamed.is_none()
             && recorded.is_some_and(|r| !dict::is_earlier_source(&info, dict_path, r))
         {
             return false;
         }
-        let others: Vec<(String, String)> = installed()
+        let others: Vec<(String, plist::Dictionary)> = installed()
             .into_iter()
             .filter_map(|path| {
                 let info = dict::read_info(&path).ok()?;
                 let other = dict::source_of(&info, &path).ok()?;
-                (dict::id_of(&info, &path) == id && other != source)
-                    .then(|| (other, dict::name_of(&info)))
+                (dict::id_of(&info, &path) == id && other != source).then_some((other, info))
             })
             .collect();
         if let Some(recorded) = renamed {
             return others.iter().all(|(other, _)| other != recorded);
         }
-        match others.split_first() {
-            None => true,
-            Some(((_, first), rest)) => {
-                title_matches && *first != name && rest.iter().all(|(_, n)| *n != name)
-            }
-        }
+        // beside other bundles of this id, only the one bundle the title names may claim it
+        others.is_empty()
+            || title_matches
+                && title.is_some_and(|t| others.iter().all(|(_, o)| !dict::is_titled(o, t)))
     };
     let (n, added) = pack::pack_import(data, &id, words, |publish| {
         register_import(data, &name, &id, &source, may_claim, publish)
@@ -569,22 +567,29 @@ mod tests {
 
     #[test]
     fn a_title_recorded_before_names_were_cleaned_still_matches() {
-        let root = template_in_tmp("raw-title");
-        let data = DataDir::create(root.join("data")).unwrap();
-        // one entry from before sources were recorded, one whose bundle folder is then renamed
-        std::fs::write(
-            data.file("imported.json"),
-            r#"{"items": [{"title": "Old\n", "arg": "dict"},
-                {"title": "A {1} ", "arg": "x-a", "source": "bundle:x.a/Gone.dictionary"}]}"#,
-        )
-        .unwrap();
-        for (dir, id, name) in [("B", None, "Old\n"), ("A", Some("x.a"), "A {1} ")] {
-            let bundle = book(&root, &format!("{dir}.dictionary"), id, name);
-            import(&data, &root, &bundle, Objects::Skip).unwrap();
+        // the recorded title, the display name the bundle still has, and the name it gets now
+        for (raw, cleaned) in [("A {1} ", "A (1)"), ("", "Real"), ("  ", "Real")] {
+            let root = template_in_tmp("raw-title");
+            let data = DataDir::create(root.join("data")).unwrap();
+            // one entry from before sources were recorded, one whose bundle folder is renamed
+            let registry = serde_json::json!({"items": [
+                {"title": raw, "arg": "dict"},
+                {"title": raw, "arg": "x-a", "source": "bundle:x.a/Gone.dictionary"},
+            ]});
+            std::fs::write(data.file("imported.json"), registry.to_string()).unwrap();
+            for (dir, id) in [("B", None), ("A", Some("x.a"))] {
+                let bundle = book(&root, &format!("{dir}.dictionary"), id, raw);
+                let mut info = dict::read_info(&bundle).unwrap();
+                info.insert("CFBundleName".into(), "Real".into());
+                plist::Value::Dictionary(info)
+                    .to_file_xml(bundle.join("Contents/Info.plist"))
+                    .unwrap();
+                import(&data, &root, &bundle, Objects::Skip).unwrap();
+            }
+            let expected = ["dict", "x-a"].map(|id| (id.to_string(), cleaned.to_string()));
+            assert_eq!(titles(&data), expected);
+            std::fs::remove_dir_all(root).unwrap();
         }
-        let expected = [("dict", "Old"), ("x-a", "A (1)")];
-        assert_eq!(titles(&data), expected.map(|(i, t)| (i.into(), t.into())));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
