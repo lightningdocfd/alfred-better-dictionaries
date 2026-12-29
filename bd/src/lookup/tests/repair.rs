@@ -394,6 +394,34 @@ fn a_definition_lost_to_a_damaged_pack_says_to_reimport() {
 }
 
 #[test]
+fn a_pack_with_its_blocks_swapped_says_to_reimport() {
+    let data = data_with_good_dict();
+    // two definitions too large to share a block, compressing to different lengths
+    let big = |w: &str, filler: &str| {
+        let html = format!("<d:entry d:title=\"{w}\">{}</d:entry>", filler.repeat(4000));
+        (w.to_string(), vec![html])
+    };
+    let words = vec![big("word", "lorem "), big("other", "ipsum dolor ")];
+    pack_and_index(&data, "good", words).unwrap();
+    let pack = std::fs::read(data.pack("good")).unwrap();
+    let (header, blocks) = pack.split_at(16);
+    let second = (1..blocks.len())
+        .find(|&i| blocks[i..].starts_with(&[0x1f, 0x8b, 8]))
+        .unwrap();
+    let (a, b) = blocks.split_at(second);
+    std::fs::write(data.pack("good"), [header, b, a].concat()).unwrap();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let v = lookup_with(&data, &data.file("wf"), "word", &spawn, &query::search).unwrap();
+    let row = v["items"][0]["subtitle"].as_str().unwrap();
+    assert!(row.contains("damaged"), "{row}");
+    assert!(data.index("good").exists());
+    assert!(started.borrow().is_empty(), "a rebuild would not help");
+    assert!(crate::pack::needs_reimport(&data, "good"));
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
 fn a_damaged_pack_is_not_rebuilt_again_and_again() {
     let data = data_with_good_dict();
     damage_pack(&data, "good");

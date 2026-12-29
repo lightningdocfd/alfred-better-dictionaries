@@ -398,8 +398,15 @@ fn a_pack_cut_short_is_damaged_and_a_newer_one_is_not() {
     assert!(header + first < pack.len(), "two blocks");
     assert!(marked_after_reindex(&data, &pack[..header + first]));
     assert!(marked_after_reindex(&data, &pack[..header - 6]));
-    let mut newer = pack;
-    newer[7] = b'3';
-    assert!(!marked_after_reindex(&data, &newer));
+    for (version, damaged) in [(b"03", false), (b"10", false), (b"0\xff", true)] {
+        let mut other = pack.clone();
+        other[6..8].copy_from_slice(version);
+        assert_eq!(
+            marked_after_reindex(&data, &other),
+            damaged,
+            "version {}",
+            version.escape_ascii()
+        );
+    }
     std::fs::remove_dir_all(data.path()).unwrap();
 }
