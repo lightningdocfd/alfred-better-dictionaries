@@ -63,7 +63,7 @@ fn a_new_backup_has_no_imported_dictionaries() {
         assert!(saved.contains(&both));
         assert!(others.iter().all(|uid| saved.contains(uid)));
         for uid in gone {
-            assert!(!saved.contains(&uid), "{torn:?} kept {uid}");
+            assert!(!saved.contains(&uid), "{torn:?} kept an imported object");
         }
     }
     run(&data, &wf).unwrap();
