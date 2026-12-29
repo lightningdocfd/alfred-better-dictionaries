@@ -272,6 +272,8 @@ fn result_lines_round_trip_and_their_table_is_checked() {
         let at = SECTION_TABLE + 6 * 16 + 8;
         let len = u64::from_le_bytes(le_bytes(b, at));
         b[at..at + 8].copy_from_slice(&(len - 1).to_le_bytes());
+        // the last section's last byte goes too: left over, it reads as a bad checksum trailer
+        b.pop();
     })
     .is_err());
 }
