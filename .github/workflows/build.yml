@@ -171,13 +171,9 @@ jobs:
         with:
           name: workflow
           path: dist
-      - name: Attest build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.alfredworkflow
-
-      - name: Publish release (skips, never overwrites, if the version exists)
+      # attested only after publishing: a failed publish must leave no attestation
+      - name: Check what to publish and attest
+        id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -185,9 +181,36 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$VERSION"
+          publish=false
+          attest=false
+          digest="sha256:$(shasum -a 256 dist/*.alfredworkflow | cut -d' ' -f1)"
           if gh release view "$VERSION" >/dev/null 2>&1 \
             || gh api "repos/$GH_REPO/git/ref/tags/$VERSION" >/dev/null 2>&1; then
-            echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
-            exit 0
+            # "Re-run failed jobs" after a failed attestation (a rebuild would differ).
+            # This endpoint returns published releases only, never drafts.
+            if gh api "repos/$GH_REPO/releases/tags/$VERSION" --jq '.assets[].digest' \
+              | grep -x "$digest" >/dev/null; then
+              attest=true
+              echo "::notice::Release $VERSION already holds this build; nothing published, attesting it."
+            else
+              echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
+            fi
+          else
+            publish=true
+            attest=true
           fi
-          gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "attest=$attest" >> "$GITHUB_OUTPUT"
+      - name: Publish release (never overwrites)
+        if: steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
+      - name: Attest build provenance
+        if: steps.check.outputs.attest == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.alfredworkflow
