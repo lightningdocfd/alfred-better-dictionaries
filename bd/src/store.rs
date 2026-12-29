@@ -367,7 +367,7 @@ fn registry_path(data: &DataDir) -> PathBuf {
 
 /// The registry; a missing file is an empty one, an unreadable or malformed one is an error
 /// (so a damaged list is reported, never silently replaced).
-fn read_registry(data: &DataDir) -> Result<Value> {
+pub fn read_registry(data: &DataDir) -> Result<Value> {
     let path = registry_path(data);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
