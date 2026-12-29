@@ -10,22 +10,41 @@ pub const MIGRATE_RETRY_SECS: u64 = 600;
 /// nothing about another.
 const FAILED_BY: &str = concat!("bd ", env!("CARGO_PKG_VERSION"), ": ");
 
+/// Left, empty, when the reason cannot be written: a full disk may still take a new file, and its
+/// name says which bd it was, which an empty `migrate.failed` (an older bd's too) does not.
+const UNEXPLAINED: &str = concat!("migrate.failed.", env!("CARGO_PKG_VERSION"));
+
 /// Record why a migration failed.
 pub fn record_migrate_failure(data: &DataDir, why: &str) -> anyhow::Result<()> {
-    // not write_atomic: on a full disk this still leaves an empty marker, so lookups back off
-    std::fs::write(Job::Migrate.failed_path(data), format!("{FAILED_BY}{why}"))?;
-    Ok(())
+    // not write_atomic: its temp file is never renamed into place on a full disk
+    let written = std::fs::write(Job::Migrate.failed_path(data), format!("{FAILED_BY}{why}"));
+    if written.is_err() {
+        // first free the file the failed write left: it may be the last one the disk had room for
+        let _ = std::fs::remove_file(Job::Migrate.failed_path(data));
+        std::fs::File::create(data.file(UNEXPLAINED))?;
+    }
+    Ok(written?)
+}
+
+/// Forget an earlier failure; a migration does so as it starts.
+pub fn clear_migrate_failure(data: &DataDir) {
+    let _ = std::fs::remove_file(Job::Migrate.failed_path(data));
+    let _ = std::fs::remove_file(data.file(UNEXPLAINED));
 }
 
 /// Why a migration by this version failed, if it did so too recently to try again.
 pub fn recent_migrate_failure(data: &DataDir) -> Option<String> {
+    let recent = |path: &PathBuf| modified_within(path, MIGRATE_RETRY_SECS);
     let failed = Job::Migrate.failed_path(data);
-    let text = std::fs::read_to_string(&failed).ok()?;
-    let why = match text.as_str() {
-        "" => "The reason could not be recorded (is the disk full?)",
-        _ => text.strip_prefix(FAILED_BY)?,
-    };
-    modified_within(&failed, MIGRATE_RETRY_SECS).then(|| why.trim().to_string())
+    // bytes: a write cut short may end inside a character
+    let text = std::fs::read(&failed).unwrap_or_default();
+    if let Some(why) = String::from_utf8_lossy(&text).strip_prefix(FAILED_BY) {
+        if recent(&failed) {
+            return Some(why.trim().to_string());
+        }
+    }
+    recent(&data.file(UNEXPLAINED))
+        .then(|| "The reason could not be recorded (is the disk full?)".to_string())
 }
 
 /// Marker a migration leaves while it runs, holding how many runs before it never finished.
