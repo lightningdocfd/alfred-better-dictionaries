@@ -296,6 +296,23 @@ mod tests {
         p
     }
 
+    /// An empty directory, without what an earlier run with the same pid left behind.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bd-say-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_scratch_dir_drops_what_an_earlier_run_left() {
+        let old = scratch_dir("leftover").join("old");
+        std::fs::write(&old, b"audio").unwrap();
+        let dir = scratch_dir("leftover");
+        assert!(!old.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn user_out_file_survives_the_guard() {
         let p = scratch("keep");
@@ -314,8 +331,7 @@ mod tests {
     #[test]
     fn the_download_url_goes_to_curl_on_stdin_only() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("bd-say-{}-curl", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("curl");
         let fake = dir.join("curl");
         let script = "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$d/args\"\ncat > \"$d/stdin\"\n";
         std::fs::write(&fake, script).unwrap();
@@ -377,8 +393,7 @@ mod tests {
     #[test]
     fn temp_download_never_writes_through_a_symlink() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("bd-say-{}-link", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("link");
         let (victim, from) = (dir.join("victim"), dir.join("from"));
         std::fs::write(&victim, b"precious").unwrap();
         std::fs::write(&from, b"audio").unwrap();
