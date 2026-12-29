@@ -95,7 +95,7 @@ pub struct Prepared {
 /// The DOM of `source`, or `None` when it nests too deep to parse in reasonable time.
 fn parse(source: &str) -> Option<Html> {
     let source = markup::expand_self_closed(source);
-    (!markup::too_deep(&source)).then(|| Html::parse_fragment(&source))
+    markup::parse(&source)
 }
 
 /// Length of the tag at the start of `rest`, up to its first unquoted `>`.

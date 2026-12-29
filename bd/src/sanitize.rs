@@ -1,5 +1,5 @@
 //! Rebuilds third-party dictionary markup from an allowlist, so a cached page is inert.
-use crate::markup::{expand_self_closed, too_deep};
+use crate::markup::{expand_self_closed, parse};
 use scraper::node::Element;
 use scraper::{Html, Node};
 use std::borrow::Cow;
@@ -127,10 +127,10 @@ const ATTRS: &[&str] = &[
 pub fn sanitize(html: &[u8]) -> String {
     let source = String::from_utf8_lossy(html);
     let source = expand_self_closed(&source);
-    if too_deep(&source) {
-        return format!("<p style=\"white-space:pre-wrap\">{}</p>", as_text(&source));
+    match parse(&source) {
+        Some(doc) => serialize(&doc),
+        None => format!("<p style=\"white-space:pre-wrap\">{}</p>", as_text(&source)),
     }
-    serialize(&Html::parse_fragment(&source))
 }
 
 /// A name that cannot end a tag or start another attribute.
@@ -476,6 +476,29 @@ mod tests {
         assert!(page.contains("a &amp; b 1 &lt; 2 &gt; 0\né"), "{page}");
         for s in ["<", "</", "<a x='", "<!--", "<style>", "é<é"] {
             let _ = as_text(s);
+        }
+    }
+
+    #[test]
+    fn depth_the_scan_cannot_see_is_refused_by_the_parse() {
+        let n = crate::markup::MAX_DEPTH;
+        let (open, close) = ("<div>".repeat(200), "</div>".repeat(200));
+        for s in [
+            // `</<` opens a comment to the next `>`
+            "<div></</div>".repeat(4 * n),
+            // void names are ordinary elements inside SVG and MathML
+            format!("<svg>{}", "<link>".repeat(4 * n)),
+            // "</script>" does not end a double-escaped script
+            format!("{open}<script><!--<script></script>{close}--><script></script>").repeat(6),
+            // HTML after SVG still reads a style as text
+            format!("<svg></svg>{open}<style><!--</style>").repeat(6),
+        ] {
+            let out = sanitize(s.as_bytes());
+            assert!(
+                out.starts_with("<p style=\"white-space:pre-wrap\">"),
+                "{}",
+                &s[..24]
+            );
         }
     }
 }
