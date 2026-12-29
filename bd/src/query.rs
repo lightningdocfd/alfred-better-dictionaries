@@ -11,7 +11,8 @@
 //!    40-48 every query word occurs in the definition text (+2 per query word that is a title word);
 //!          ties: the result line holds the query as written, then all its content words, then
 //!          neither; then common words before names and places; then the shorter definition.
-//!          Every entry holding all the words is ranked, however many there are.
+//!          Every entry found for all the words is ranked, however many there are (a partly
+//!          typed last word is still expanded to a limited number of terms).
 //!    20-39 some of the query words occur (only when nothing better exists)
 //! Tiers below 50 are comparable only within one dictionary (`lookup` takes turns between them).
 //! A query without letters or digits (`€`) finds only the entries titled exactly that.
