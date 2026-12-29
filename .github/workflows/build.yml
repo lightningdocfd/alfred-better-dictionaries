@@ -171,13 +171,9 @@ jobs:
         with:
           name: workflow
           path: dist
-      - name: Attest build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.alfredworkflow
-
-      - name: Publish release (skips, never overwrites, if the version exists)
+      # checked first: a build that is not published must not be attested either
+      - name: Check that the version is not released yet
+        id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -188,6 +184,21 @@ jobs:
           if gh release view "$VERSION" >/dev/null 2>&1 \
             || gh api "repos/$GH_REPO/git/ref/tags/$VERSION" >/dev/null 2>&1; then
             echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
-            exit 0
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-          gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
+      - name: Attest build provenance
+        if: steps.check.outputs.publish == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.alfredworkflow
+
+      - name: Publish release (never overwrites)
+        if: steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
