@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 mod identity;
-pub use identity::{import_id, storage_id};
+pub use identity::{has_namesake, import_id, storage_id};
 
 /// The folder holding every imported dictionary, its caches, locks and logs.
 /// Never empty, so a missing setting cannot turn into paths at the filesystem root.

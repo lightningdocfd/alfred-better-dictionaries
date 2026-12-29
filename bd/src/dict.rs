@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Apple's own English dictionaries and thesauri (US and UK), imported automatically.
@@ -136,6 +137,17 @@ pub fn source_of(info: &plist::Dictionary, path: &Path) -> Result<String> {
     ))
 }
 
+/// True if nothing is at `path`; an error, such as a denied permission, does not show that.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// True if both paths lead to one file or folder, however each is spelled.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    id(a).is_some_and(|found| id(b) == Some(found))
+}
+
 /// True if the recorded source of an earlier import may stand for this bundle although it differs:
 /// the identifier alone (as earlier versions recorded it), or the path a moved bundle has left.
 pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
@@ -143,14 +155,15 @@ pub fn is_earlier_source(info: &plist::Dictionary, path: &Path, recorded: &str) 
         Some(id) => recorded == format!("bundle:{id}"),
         None => recorded.strip_prefix("path:").is_some_and(|old| {
             let old = Path::new(old);
-            !old.exists() && bundle_name(old).ok() == bundle_name(path).ok()
+            is_gone(old) && bundle_name(old).ok() == bundle_name(path).ok()
         }),
     }
 }
 
 /// True if `recorded` may be where this bundle was before its folder was renamed: its identifier
-/// under some folder name, or without an identifier a path that has gone.
-pub fn is_renamed_source(info: &plist::Dictionary, recorded: &str) -> bool {
+/// under some folder name, or without an identifier a path that has gone, or one that still opens
+/// the bundle at `path` (as after a change of case on a volume that ignores it).
+pub fn is_renamed_source(info: &plist::Dictionary, path: &Path, recorded: &str) -> bool {
     match identifier(info) {
         Some(id) => recorded
             .strip_prefix("bundle:")
@@ -158,7 +171,8 @@ pub fn is_renamed_source(info: &plist::Dictionary, recorded: &str) -> bool {
             .is_some_and(|folder| folder.starts_with('/')),
         None => recorded
             .strip_prefix("path:")
-            .is_some_and(|old| !Path::new(old).exists()),
+            .map(Path::new)
+            .is_some_and(|old| is_gone(old) || same_file(old, path)),
     }
 }
 

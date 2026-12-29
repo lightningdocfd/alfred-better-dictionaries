@@ -4,7 +4,7 @@ use super::{is_safe_id, read_registry, DataDir};
 use crate::dict;
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The storage id for the bundle at `path`: [`dict::id_of`], except for a bundle without an
 /// identifier. That keeps the entry recording its path, or the shared `dict` entry an earlier
@@ -50,8 +50,13 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
 
 /// The id to import the bundle at `path` under: [`storage_id`], unless no entry records a bundle
 /// without an identifier and exactly one of its name records a path that has gone, as after its
-/// folder was renamed. Listings use `storage_id`, so the renamed bundle is still offered.
-pub fn import_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
+/// folder was renamed, and no `namesake` is installed that it could be instead.
+pub fn import_id(
+    data: &DataDir,
+    info: &plist::Dictionary,
+    path: &Path,
+    namesake: impl FnOnce() -> bool,
+) -> Result<String> {
     let name = dict::name_of(info);
     // "Dictionary" also stands for any bundle that names itself nothing
     if dict::is_unidentified(info) && !name.is_empty() && name != "Dictionary" {
@@ -62,15 +67,33 @@ pub fn import_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resul
                     i["title"] == name
                         && i["source"]
                             .as_str()
-                            .is_some_and(|r| dict::is_renamed_source(info, r))
+                            .is_some_and(|r| dict::is_renamed_source(info, path, r))
                 })
                 .filter_map(|i| i["arg"].as_str().filter(|id| is_safe_id(id)));
             if let (Some(id), None) = (left.next(), left.next()) {
-                return Ok(id.to_string());
+                if !namesake() {
+                    return Ok(id.to_string());
+                }
             }
         }
     }
     storage_id(data, info, path)
+}
+
+/// True if another bundle of `installed` without an identifier has the name of the one at `path`,
+/// so a renamed folder cannot be told from it.
+pub fn has_namesake(info: &plist::Dictionary, path: &Path, installed: &[PathBuf]) -> bool {
+    let name = dict::name_of(info);
+    let Ok(source) = dict::source_of(info, path) else {
+        return true;
+    };
+    installed.iter().any(|other| {
+        dict::read_info(other).is_ok_and(|info| {
+            dict::is_unidentified(&info)
+                && dict::name_of(&info) == name
+                && dict::source_of(&info, other).is_ok_and(|s| s != source)
+        })
+    })
 }
 
 fn entries(registry: &Value) -> impl Iterator<Item = &Value> {

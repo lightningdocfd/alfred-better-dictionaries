@@ -182,3 +182,109 @@ fn an_old_shared_entry_reimports_though_a_copy_is_installed_elsewhere() {
     assert_eq!(titles(&data), [("dict".into(), "Book".into())]);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_renamed_bundle_does_not_take_an_entry_while_a_namesake_is_installed() {
+    let root = template_in_tmp("no-id-namesake");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let skip = Objects::Skip;
+    let a = book(&root, "A.dictionary", "Book");
+    import(&data, &root, &a, skip).unwrap();
+    let pack = std::fs::read(data.pack(&titles(&data)[0].0)).unwrap();
+    let id = titles(&data)[0].0.clone();
+    std::fs::remove_dir_all(&a).unwrap();
+    let b = book(&root, "B.dictionary", "Book");
+    let c = book(&root, "C.dictionary", "Book");
+    let installed = || vec![b.clone(), c.clone()];
+    // neither copy can be told to be the renamed one, even after the other has its own entry
+    for copy in [&b, &c] {
+        import_with_paths(&data, &root, copy, skip, installed).unwrap();
+        assert_eq!(std::fs::read(data.pack(&id)).unwrap(), pack);
+    }
+    assert_eq!(titles(&data).len(), 3);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_link_in_a_renamed_folders_place_does_not_bypass_the_namesake() {
+    let root = template_in_tmp("no-id-link-namesake");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let v1 = book(&root, "v1.dictionary", "Book");
+    let v2 = book(&root, "v2.dictionary", "Book");
+    let other = book(&root, "other.dictionary", "Book");
+    let link = root.join("Link.dictionary");
+    std::os::unix::fs::symlink(&v1, &link).unwrap();
+    import(&data, &root, &link, Objects::Skip).unwrap();
+    let id = titles(&data)[0].0.clone();
+    let pack = std::fs::read(data.pack(&id)).unwrap();
+    std::fs::remove_dir_all(&v1).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&v2, &link).unwrap();
+    let installed = || vec![link.clone(), other.clone()];
+    import_with_paths(&data, &root, &link, Objects::Skip, installed).unwrap_err();
+    assert_eq!(std::fs::read(data.pack(&id)).unwrap(), pack);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_recorded_path_that_cannot_be_examined_has_not_gone() {
+    let root = template_in_tmp("no-id-unreadable");
+    // a link to itself: looking through it fails with an error other than "not found"
+    let shut = root.join("shut");
+    std::os::unix::fs::symlink(&shut, &shut).unwrap();
+    let info = plist::Dictionary::new();
+    let recorded = format!("path:{}", shut.join("A.dictionary").display());
+    let moved = root.join("A.dictionary");
+    let renamed = root.join("B.dictionary");
+    assert!(!dict::is_earlier_source(&info, &moved, &recorded));
+    assert!(!dict::is_renamed_source(&info, &renamed, &recorded));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_case_only_rename_keeps_its_one_entry() {
+    let root = template_in_tmp("no-id-case");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let old = book(&root, "First.dictionary", "Book");
+    import(&data, &root, &old, Objects::Skip).unwrap();
+    let entry = titles(&data);
+    let new = root.join("first.dictionary");
+    std::fs::rename(&old, &new).unwrap();
+    // a volume that ignores case still opens the old name; elsewhere a link stands in for that
+    if !old.exists() {
+        std::os::unix::fs::symlink(&new, &old).unwrap();
+    }
+    let installed = || vec![new.clone()];
+    import_with_paths(&data, &root, &new, Objects::Skip, installed).unwrap();
+    assert_eq!(titles(&data), entry);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn another_bundle_under_a_gone_folder_name_does_not_take_its_entry() {
+    let root = template_in_tmp("no-id-same-folder");
+    let data = DataDir::create(root.join("data")).unwrap();
+    for dir in ["u", "l"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let first = book(&root, "u/A.dictionary", "Book");
+    import(&data, &root, &first, Objects::Skip).unwrap();
+    let id = titles(&data)[0].0.clone();
+    let pack = std::fs::read(data.pack(&id)).unwrap();
+    let renamed = root.join("u/Old.dictionary");
+    std::fs::rename(&first, &renamed).unwrap();
+    // a namesake is installed elsewhere, or the name is not even the same
+    for name in ["Book", "Unrelated"] {
+        let other = book(&root, "l/A.dictionary", name);
+        let installed = || vec![renamed.clone(), other.clone()];
+        import_with_paths(&data, &root, &other, Objects::Skip, installed).unwrap_err();
+        assert_eq!(std::fs::read(data.pack(&id)).unwrap(), pack, "{name}");
+    }
+    // nor does a different name take it with the original uninstalled
+    std::fs::remove_dir_all(&renamed).unwrap();
+    let other = root.join("l/A.dictionary");
+    let installed = || vec![other.clone()];
+    import_with_paths(&data, &root, &other, Objects::Skip, installed).unwrap_err();
+    assert_eq!(std::fs::read(data.pack(&id)).unwrap(), pack);
+    std::fs::remove_dir_all(root).unwrap();
+}
