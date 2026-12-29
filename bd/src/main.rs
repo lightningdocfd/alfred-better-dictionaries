@@ -27,11 +27,12 @@ mod say;
 mod scope;
 mod setup;
 mod store;
+mod sweep;
 mod text;
 mod ui;
 
 fn main() {
-    if let Err(e) = cli::run(std::env::args().skip(1).collect()) {
+    if let Err(e) = cli::run(std::env::args_os().skip(1).collect()) {
         eprintln!("error: {e:?}");
         std::process::exit(1);
     }

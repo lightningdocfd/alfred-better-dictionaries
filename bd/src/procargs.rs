@@ -9,9 +9,12 @@ pub fn recorded_pid(text: &str) -> Option<c_int> {
     text.trim().parse().ok().filter(|pid| *pid > 0)
 }
 
-/// The arguments in a `KERN_PROCARGS2` buffer: argc, the executable path and its NUL padding,
+/// The path a process was started with, and its arguments.
+pub type Arguments = (Vec<u8>, Vec<Vec<u8>>);
+
+/// Both of those from a `KERN_PROCARGS2` buffer: argc, the executable path and its NUL padding,
 /// then argc NUL-terminated arguments followed by the environment.
-pub fn parse(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub fn parse(bytes: &[u8]) -> Option<Arguments> {
     let (argc, rest) = bytes.split_at_checked(size_of::<c_int>())?;
     let argc = usize::try_from(c_int::from_ne_bytes(argc.try_into().ok()?)).ok()?;
     if argc == 0 || argc > rest.len() {
@@ -25,7 +28,7 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
         .take(argc)
         .map(<[u8]>::to_vec)
         .collect();
-    (args.len() == argc).then_some(args)
+    (args.len() == argc).then(|| (rest[..end].to_vec(), args))
 }
 
 /// True if exactly one `--db-path` argument is an absolute path to one of `databases`.
@@ -84,6 +87,9 @@ mod tests {
         ];
         for (argc, rest, args) in cases {
             let parsed = parse(&buffer(*argc, rest));
+            let path = parsed.as_ref().map(|p| p.0.as_slice());
+            assert_eq!(path, Some(&b"/x/s"[..]), "{argc} {rest:?}");
+            let parsed = parsed.map(|p| p.1);
             assert_eq!(parsed, Some(strings(args)), "{argc} {rest:?}");
         }
     }
