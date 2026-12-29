@@ -618,9 +618,51 @@ mod tests {
     }
 
     #[test]
+    fn a_symlinked_backup_name_is_occupied() {
+        // to the live plist, so it compares equal; and to nothing
+        for target in ["info.plist", "gone"] {
+            let (root, wf, data) = workflow_with_data("linkbkp");
+            let link = wf.join("info.plist.bkp");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            run(&data, &wf).unwrap();
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(target));
+            assert_eq!(
+                std::fs::read_to_string(wf.join("info.plist.bkp-2")).unwrap(),
+                CHANGED,
+                "{target}"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unreadable_earlier_backup_does_not_stop_a_reset() {
+        use std::os::unix::fs::PermissionsExt;
+        // a directory cannot be read even by root; a file without permissions only by others
+        for is_dir in [false, true] {
+            let (root, wf, data) = workflow_with_data("unreadbkp");
+            let bak = wf.join("info.plist.bkp");
+            if is_dir {
+                std::fs::create_dir(&bak).unwrap();
+            } else {
+                std::fs::write(&bak, "older").unwrap();
+                std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            run(&data, &wf).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(wf.join("info.plist.bkp-2")).unwrap(),
+                CHANGED
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn a_plist_that_cannot_be_backed_up_deletes_nothing() {
         let (root, wf, data) = workflow_with_data("badbkp");
-        std::fs::create_dir_all(wf.join("info.plist.bkp").join("x")).unwrap();
+        // a directory where the backup's temp file goes makes the copy fail
+        let tmp = format!("info.plist.bkp.{}.tmp", std::process::id());
+        std::fs::create_dir_all(wf.join(tmp).join("x")).unwrap();
         assert!(run(&data, &wf).is_err());
         assert!(data.file("imported.json").exists());
         assert_eq!(
