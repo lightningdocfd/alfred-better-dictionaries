@@ -2,7 +2,7 @@
 use crate::pack::{
     group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
-use crate::retry::{end_migration, start_migration};
+use crate::retry::{clear_rebuild, end_migration, start_migration};
 use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
 use crate::ui;
 use anyhow::{bail, Context, Result};
@@ -59,6 +59,10 @@ pub fn run(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
 /// Run `work` between the markers that make a crash or a failure back off. Callers hold the
 /// migrate lock.
 fn run_recorded(data: &DataDir, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    // this run is the one any discarded index was waiting for
+    for id in imported_ids(data).unwrap_or_default() {
+        clear_rebuild(data, &id);
+    }
     if let Err(e) = start_migration(data) {
         ui::log_line(
             data,
@@ -90,6 +94,8 @@ enum Outcome {
 
 /// Bring one dictionary to the current layout.
 fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
+    // reached, so from here a crash backs off as usual
+    clear_rebuild(data, id);
     if index_ok(data, id) {
         return Ok(Outcome::Skipped);
     }
@@ -132,8 +138,19 @@ fn migrate_one(data: &DataDir, id: &str, backup: Backup) -> Result<Outcome> {
     Ok(Outcome::Upgraded)
 }
 
+/// Whether the recorded failure `why` is about all of `broken`. One it does not name among others
+/// of `all` it does, such as an index discarded after the migration had passed it, is a new fault.
+/// A failure that names no dictionary of `all` is about all of them.
+pub fn failure_covers<'a>(
+    why: &str,
+    all: impl IntoIterator<Item = &'a str>,
+    broken: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    !all.into_iter().any(|id| failed_on(why, id)) || broken.into_iter().all(|id| failed_on(why, id))
+}
+
 /// Whether the recorded failure `why` names dictionary `id`, as [`migrate_all`] writes it.
-pub fn failed_on(why: &str, id: &str) -> bool {
+fn failed_on(why: &str, id: &str) -> bool {
     let prefix = format!("{id}: ");
     why.starts_with(&prefix) || why.contains(&format!("; {prefix}"))
 }
@@ -573,5 +590,25 @@ mod tests {
         assert!(index_ok(&data, "dict"));
         assert!(!Job::Migrate.failed_path(&data).exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_clears_every_rebuild_mark_before_its_work() {
+        let dir = std::env::temp_dir().join(format!("bd-mark-{}", uuid::Uuid::new_v4()));
+        let data = DataDir::new(dir).unwrap();
+        std::fs::create_dir_all(data.dict_dir("a")).unwrap();
+        std::fs::write(
+            data.file("imported.json"),
+            r#"{"items":[{"title":"A","arg":"a"}]}"#,
+        )
+        .unwrap();
+        crate::retry::want_rebuild(&data, "a");
+        assert!(crate::retry::is_rebuild_wanted(&data, "a"));
+        run_recorded(&data, || {
+            assert!(!crate::retry::is_rebuild_wanted(&data, "a"));
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_dir_all(data.path()).unwrap();
     }
 }

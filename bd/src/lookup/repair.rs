@@ -2,8 +2,8 @@
 //! while it runs or after it fails.
 use super::rows::{message, message_rerun};
 use super::Spawn;
-use crate::migrate::failed_on;
-use crate::retry::{migrate_crashed, setup_attempt, MIGRATE_RETRY_SECS};
+use crate::migrate::failure_covers;
+use crate::retry::{is_rebuild_wanted, migrate_crashed, setup_attempt, MIGRATE_RETRY_SECS};
 use crate::store::{modified_within, DataDir, DictRef, Job};
 use serde_json::{json, Value};
 
@@ -76,14 +76,6 @@ pub(super) enum Repair {
     Failed(String),
 }
 
-/// Whether the failure `why` is about all of `broken`. One it does not name among others it does,
-/// such as an index discarded after the migration had passed it, is a new fault. A failure that
-/// names no dictionary of `dicts` is about all of them.
-fn covers(why: &str, dicts: &[DictRef], broken: &[DictRef]) -> bool {
-    let named = |d: &DictRef| failed_on(why, &d.id);
-    !dicts.iter().any(named) || broken.iter().all(named)
-}
-
 /// Start the upgrade of the `broken` indexes among `dicts`, unless it failed recently for them
 /// (then say why, and retry later).
 pub(super) fn start_repair(
@@ -96,13 +88,19 @@ pub(super) fn start_repair(
     match std::fs::read_to_string(&failed) {
         Ok(why)
             if modified_within(&failed, MIGRATE_RETRY_SECS)
-                && covers(why.trim(), dicts, broken) =>
+                && failure_covers(
+                    why.trim(),
+                    dicts.iter().map(|d| d.id.as_str()),
+                    broken.iter().map(|d| d.id.as_str()),
+                ) =>
         {
             return Repair::Failed(why.trim().to_string());
         }
         _ => {}
     }
-    if migrate_crashed(data) {
+    // a crash since an index was discarded may have been on another dictionary after the running
+    // migration had passed it: one more run is allowed for it
+    if migrate_crashed(data) && !broken.iter().any(|d| is_rebuild_wanted(data, &d.id)) {
         return Repair::Failed("The upgrade stopped before it finished".to_string());
     }
     spawn(data, Job::Migrate);

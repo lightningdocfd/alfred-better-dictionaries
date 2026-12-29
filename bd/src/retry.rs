@@ -34,6 +34,26 @@ pub fn migrate_crashed(data: &DataDir) -> bool {
         && !Job::Migrate.is_running(data)
 }
 
+/// Mark that dictionary `id`'s index was discarded and no migration has reached it since.
+fn rebuild_wanted(data: &DataDir, id: &str) -> PathBuf {
+    data.dict_dir(id).join("rebuild.wanted")
+}
+
+/// Record that the discarded index of `id` still needs a migration to reach it. Best effort.
+pub fn want_rebuild(data: &DataDir, id: &str) {
+    let _ = std::fs::write(rebuild_wanted(data, id), "");
+}
+
+/// Whether the mark is there. Only a migration clears it, so a spawn that is lost is tried again.
+pub fn is_rebuild_wanted(data: &DataDir, id: &str) -> bool {
+    rebuild_wanted(data, id).exists()
+}
+
+/// Clear the mark; callers hold the migrate lock.
+pub fn clear_rebuild(data: &DataDir, id: &str) {
+    let _ = std::fs::remove_file(rebuild_wanted(data, id));
+}
+
 /// Read the setup retry count if another attempt is due.
 pub fn setup_attempt(data: &DataDir, have_dicts: bool) -> Option<u32> {
     let tried = data.file("setup.tried");

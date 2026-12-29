@@ -95,7 +95,7 @@ pub fn index_ok(data: &DataDir, id: &str) -> bool {
 
 /// True if lookup's automatic repair cannot bring the dictionary back, so only a re-import can:
 /// its pack is known to be damaged, or its index does not open and there is no readable pack or
-/// legacy HTML folder to rebuild from, or a migration failed recently.
+/// legacy HTML folder to rebuild from, or a migration crashed, or failed on it, recently.
 pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
     if is_damaged(data, id) {
         return true;
@@ -104,12 +104,17 @@ pub fn needs_reimport(data: &DataDir, id: &str) -> bool {
         return false;
     }
     let rebuildable = File::open(data.pack(id)).is_ok() || data.legacy_html(id).is_dir();
-    !rebuildable
-        || crate::retry::migrate_crashed(data)
-        || crate::store::modified_within(
-            &crate::store::Job::Migrate.failed_path(data),
-            crate::retry::MIGRATE_RETRY_SECS,
-        )
+    !rebuildable || crate::retry::migrate_crashed(data) || failed_recently(data, id)
+}
+
+/// Whether a migration failed recently and what it recorded applies to `id`.
+fn failed_recently(data: &DataDir, id: &str) -> bool {
+    let failed = crate::store::Job::Migrate.failed_path(data);
+    let ids = crate::store::imported_ids(data).unwrap_or_default();
+    crate::store::modified_within(&failed, crate::retry::MIGRATE_RETRY_SECS)
+        && std::fs::read_to_string(&failed).map_or(true, |why| {
+            crate::migrate::failure_covers(why.trim(), ids.iter().map(String::as_str), [id])
+        })
 }
 
 /// Delete temp files a crashed build left in the dictionary's folder. Callers hold the

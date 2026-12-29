@@ -55,6 +55,7 @@ enum Damage {
 fn discard_index(data: &DataDir, id: &str, index: &Index) -> Damage {
     if let Ok(Some(_lock)) = try_lock_exclusive(&data.dict_lock(id)) {
         if index.is_file_at(&data.index(id)) && std::fs::remove_file(data.index(id)).is_ok() {
+            crate::retry::want_rebuild(data, id);
             return Damage::Discarded;
         }
     }

@@ -116,6 +116,62 @@ fn a_dictionary_the_failure_does_not_name_is_not_held_back_by_it() {
 }
 
 #[test]
+fn a_crash_after_the_migration_passed_a_discarded_index_allows_one_more_run() {
+    let panics = |_: &Index, _: &str, _: usize| -> Vec<Hit> { panic!("corrupt index") };
+    let data = data_with_good_dict();
+    let started = RefCell::new(vec![]);
+    let spawn = |_: &DataDir, job: Job| started.borrow_mut().push(job);
+    let wf = data.file("wf");
+    let again = || {
+        started.borrow_mut().clear();
+        lookup_with(&data, &wf, "word", &spawn, &query::search).unwrap()
+    };
+    lookup_with(&data, &wf, "word", &spawn, &panics).unwrap();
+    // the running migration had passed it, then crashed on another
+    crate::retry::start_migration(&data).unwrap();
+    let v = again();
+    assert_eq!(*started.borrow(), [Job::Migrate], "{v}");
+    let v = again();
+    assert_eq!(
+        *started.borrow(),
+        [Job::Migrate],
+        "a lost spawn is retried: {v}"
+    );
+    // a worker that starts clears the mark
+    crate::retry::clear_rebuild(&data, "good");
+    let v = again();
+    assert!(started.borrow().is_empty(), "{v}");
+    // a migration that reaches the dictionary leaves nothing to allow
+    crate::retry::end_migration(&data);
+    lookup_with(&data, &wf, "word", &spawn, &query::search).unwrap();
+    crate::migrate::run(&data, &wf, crate::migrate::Backup::Keep).unwrap();
+    pack_and_index(&data, "good", vec![("word".into(), vec![defn_of("word")])]).unwrap();
+    lookup_with(&data, &wf, "word", &spawn, &panics).unwrap();
+    crate::migrate::run(&data, &wf, crate::migrate::Backup::Keep).unwrap();
+    std::fs::remove_file(data.index("good")).unwrap();
+    crate::retry::start_migration(&data).unwrap();
+    let v = again();
+    assert!(started.borrow().is_empty(), "{v}");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn another_dictionarys_failure_does_not_call_for_a_reimport() {
+    let data = data_with_good_dict();
+    add_broken_dict(&data);
+    pack_and_index(&data, "bad", vec![("word".into(), vec![defn_of("word")])]).unwrap();
+    std::fs::remove_file(data.index("good")).unwrap();
+    let needs = |why: &str| {
+        std::fs::write(Job::Migrate.failed_path(&data), why).unwrap();
+        crate::pack::needs_reimport(&data, "good")
+    };
+    assert!(!needs("bad: boom"));
+    assert!(needs("bad: boom; good: full"));
+    assert!(needs("disk full"), "it names no dictionary");
+    std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
 fn one_broken_index_does_not_block_the_healthy_dictionaries() {
     let data = data_with_good_dict();
     add_broken_dict(&data);
