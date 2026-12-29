@@ -562,7 +562,7 @@ mod tests {
         let plist = std::fs::read_to_string(root.join("info.plist")).unwrap();
         assert!(plist.contains("search A B  C"));
         let forbidden =
-            |c: char| c < ' ' && !"\t\n\r".contains(c) || c >= '\u{fffe}' && c <= '\u{ffff}';
+            |c: char| !matches!(c, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..);
         assert!(!plist.contains(forbidden));
         std::fs::remove_dir_all(root).unwrap();
     }
