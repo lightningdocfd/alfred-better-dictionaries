@@ -1,4 +1,5 @@
 //! `bd factory-reset`: forget every import and restore the workflow's original `info.plist`.
+use crate::pkg::keep_copy;
 use crate::store::{
     copy_atomic, is_lock_file, try_own_data, write_atomic_with, DataDir, Durability, Job,
 };
@@ -120,10 +121,10 @@ pub fn save_original(wf_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Put the original workflow plist back (keeping the current one as `info.plist.bkp`), then empty
-/// the data folder. Refuses while a setup, upgrade or import is running; the plist is replaced
-/// first so a failure there deletes nothing, and lock files stay so their holders keep excluding
-/// each other.
+/// Put the original workflow plist back (keeping the current one as `info.plist.bkp`, or `.bkp-2`,
+/// `.bkp-3`, … so that no earlier backup is overwritten), then empty the data folder. Refuses while
+/// a setup, upgrade or import is running; the plist is replaced first so a failure there deletes
+/// nothing, and lock files stay so their holders keep excluding each other.
 pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
     let target = checked_target(data, wf_dir)?;
     let original = wf_dir.join("info.plist.orig");
@@ -150,7 +151,7 @@ pub fn run(data: &DataDir, wf_dir: &Path) -> Result<()> {
             .and_then(Value::as_string)
             .context("the live plist has no bundleid")?;
         let restored = checked_original(&original, bundle_id, live.has_object(graph::LOOKUP_UI))?;
-        copy_atomic(&plist, &wf_dir.join("info.plist.bkp"))?;
+        keep_copy(&plist, "bkp")?;
         write_atomic_with(&plist, Durability::Sync, |w| Ok(w.write_all(&restored)?))?;
     }
     clear_except_locks(&target)
@@ -346,6 +347,27 @@ mod tests {
             std::fs::read_to_string(wf.join("info.plist.bkp")).unwrap(),
             CHANGED
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_later_reset_keeps_the_earlier_plist_backups() {
+        let (root, wf, data) = workflow_with_data("bkp-twice");
+        let read = |name: &str| std::fs::read_to_string(wf.join(name)).unwrap();
+        // the second reset has only the restored plist to keep
+        run(&data, &wf).unwrap();
+        run(&data, &wf).unwrap();
+        assert_eq!(read("info.plist.bkp"), CHANGED);
+        assert_eq!(read("info.plist.bkp-2"), original());
+        // another edited plist gets its own name, and a repeated one reuses it
+        let edited = CHANGED.replace("</dict>", "<key>x</key><true/></dict>");
+        for _ in 0..2 {
+            std::fs::write(wf.join("info.plist"), &edited).unwrap();
+            run(&data, &wf).unwrap();
+        }
+        assert_eq!(read("info.plist.bkp"), CHANGED);
+        assert_eq!(read("info.plist.bkp-3"), edited);
+        assert!(!wf.join("info.plist.bkp-4").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -636,9 +658,51 @@ mod tests {
     }
 
     #[test]
+    fn a_symlinked_backup_name_is_occupied() {
+        // to the live plist, so it compares equal; and to nothing
+        for target in ["info.plist", "gone"] {
+            let (root, wf, data) = workflow_with_data("linkbkp");
+            let link = wf.join("info.plist.bkp");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            run(&data, &wf).unwrap();
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(target));
+            assert_eq!(
+                std::fs::read_to_string(wf.join("info.plist.bkp-2")).unwrap(),
+                CHANGED,
+                "{target}"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unreadable_earlier_backup_does_not_stop_a_reset() {
+        use std::os::unix::fs::PermissionsExt;
+        // a directory cannot be read even by root; a file without permissions only by others
+        for is_dir in [false, true] {
+            let (root, wf, data) = workflow_with_data("unreadbkp");
+            let bak = wf.join("info.plist.bkp");
+            if is_dir {
+                std::fs::create_dir(&bak).unwrap();
+            } else {
+                std::fs::write(&bak, "older").unwrap();
+                std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            run(&data, &wf).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(wf.join("info.plist.bkp-2")).unwrap(),
+                CHANGED
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn a_plist_that_cannot_be_backed_up_deletes_nothing() {
         let (root, wf, data) = workflow_with_data("badbkp");
-        std::fs::create_dir_all(wf.join("info.plist.bkp").join("x")).unwrap();
+        // a directory where the backup's temp file goes makes the copy fail
+        let tmp = format!("info.plist.bkp.{}.tmp", std::process::id());
+        std::fs::create_dir_all(wf.join(tmp).join("x")).unwrap();
         assert!(run(&data, &wf).is_err());
         assert!(data.file("imported.json").exists());
         assert_eq!(
