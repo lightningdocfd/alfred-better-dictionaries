@@ -2677,6 +2677,12 @@ html.apple_client-panel span.hwg > span.hgSub1
 	  margin-left: 1em;
 }
 
+/* Show one spelling of each pronunciation: the IPA, where there is one */
+span.ph.t_respell:has(+ span.ph.t_IPA)
+{
+	  display: none;
+}
+
 /* EN_GB */
 
 /* Hide US diacritical style pronunciation */
