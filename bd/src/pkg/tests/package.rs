@@ -100,6 +100,9 @@ fn package_refuses_dotdot_after_a_missing_folder() {
             assert!(error.starts_with("refusing to package into "), "{error}");
         }
     }
+    // an unset variable in a script: every file would be written into the current folder
+    let error = package(&repo, Path::new("")).unwrap_err().to_string();
+    assert_eq!(error, "refusing to package into an empty path");
     assert_eq!(std::fs::read(repo.join("lookup.sh")).unwrap(), script);
     assert!(unrelated.join("thesis.docx").exists());
     assert!(!unrelated.join(".bd-package").exists());

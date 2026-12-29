@@ -49,14 +49,23 @@ fn check_package_out(repo: &Path, out: &Path) -> Result<()> {
     let repo = repo
         .canonicalize()
         .with_context(|| format!("resolving {}", repo.display()))?;
-    let Ok(out_c) = out.canonicalize() else {
-        if climbs_out_of_missing(out) {
-            bail!(
-                "refusing to package into {}: `..` follows a folder that does not exist",
-                out.display()
-            );
+    // an empty path fails to resolve, but joining a file name to it names the current folder
+    if out.as_os_str().is_empty() {
+        bail!("refusing to package into an empty path");
+    }
+    let out_c = match out.canonicalize() {
+        Ok(out_c) => out_c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if climbs_out_of_missing(out) {
+                bail!(
+                    "refusing to package into {}: `..` follows a folder that does not exist",
+                    out.display()
+                );
+            }
+            return Ok(());
         }
-        return Ok(());
+        // not known to be missing, so it may be a folder that must not be emptied
+        Err(e) => return Err(e).with_context(|| format!("emptying {}", out.display())),
     };
     if repo.starts_with(&out_c) {
         bail!(
