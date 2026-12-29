@@ -168,6 +168,7 @@ dictionaries are kept.
 <br>
 
 - Stock lookup and dictionary filters become keywords that open the lookup window.
+- The workflow's description and About text are replaced with the new release's.
 - An edited `dict-entry.css` is kept as `dict-entry.css.pre-<version>`.
 - Coming from the Meilisearch version, `bd` builds its index from your existing data, then
   deletes the old server, database and Python files. `--keep-backup` keeps the database.
