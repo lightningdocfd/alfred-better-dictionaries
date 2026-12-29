@@ -170,6 +170,8 @@ fn among_exact_titles_the_one_spelled_as_typed_leads() {
         ("polish", "", "make shiny"),
         ("cafe", "", "a small restaurant"),
         ("café", "", "the same"),
+        ("S", "", "the letter"),
+        ("-s", "", "a plural ending"),
         ("R &amp; D", "", "research"),
         ("r &amp; d", "", "the same"),
     ]);
@@ -180,6 +182,8 @@ fn among_exact_titles_the_one_spelled_as_typed_leads() {
         ("c.", "c."),
         ("C", "C"),
         ("re-", "re-"),
+        ("-s", "-s"),
+        ("S", "S"),
         ("Polish", "Polish"),
         ("polish", "polish"),
         ("café", "café"),
