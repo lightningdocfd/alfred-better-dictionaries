@@ -40,7 +40,8 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
     };
     let mut id = own.clone();
     let mut n = 1;
-    while renamed_away(&id) {
+    // a link records its target, so a retargeted one must not look like a renamed folder
+    while !path.is_symlink() && renamed_away(&id) {
         n += 1;
         id = format!("{own}-{n}");
     }
@@ -53,7 +54,7 @@ pub fn storage_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Resu
 pub fn import_id(data: &DataDir, info: &plist::Dictionary, path: &Path) -> Result<String> {
     let name = dict::name_of(info);
     // "Dictionary" also stands for any bundle that names itself nothing
-    if dict::is_unidentified(info) && name != "Dictionary" {
+    if dict::is_unidentified(info) && !name.is_empty() && name != "Dictionary" {
         let registry = read_registry(data)?;
         if recording(&registry, &dict::source_of(info, path)?).is_none() {
             let mut left = entries(&registry)
@@ -82,3 +83,6 @@ fn recording<'a>(registry: &'a Value, source: &str) -> Option<&'a str> {
         .filter(|i| i["source"] == source)
         .find_map(|i| i["arg"].as_str().filter(|id| is_safe_id(id)))
 }
+
+#[cfg(test)]
+mod tests;

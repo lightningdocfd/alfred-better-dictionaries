@@ -1,0 +1,154 @@
+use crate::import::{import, import_with_paths, Objects};
+use crate::store::{imported_dicts, storage_id, DataDir};
+use crate::{appledict, dict};
+use std::path::{Path, PathBuf};
+
+fn template_in_tmp(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bd-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../info.plist"),
+        dir.join("info.plist"),
+    )
+    .unwrap();
+    dir
+}
+
+/// A bundle without an identifier that calls itself `name`.
+fn book(root: &Path, dir: &str, name: &str) -> PathBuf {
+    let path = root.join(dir);
+    appledict::test_bundle(&path, "x", name, "word");
+    let mut info = plist::Dictionary::new();
+    info.insert("CFBundleDisplayName".into(), name.into());
+    plist::Value::Dictionary(info)
+        .to_file_xml(path.join("Contents/Info.plist"))
+        .unwrap();
+    path
+}
+
+fn titles(data: &DataDir) -> Vec<(String, String)> {
+    imported_dicts(data)
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.id, d.title))
+        .collect()
+}
+
+#[test]
+fn a_renamed_folder_without_an_identifier_keeps_its_one_entry() {
+    let root = template_in_tmp("no-id-renamed");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let first = book(&root, "First.dictionary", "My Book");
+    import(&data, &root, &first, Objects::Create).unwrap();
+    let entry = titles(&data);
+    let plist = std::fs::read(root.join("info.plist")).unwrap();
+    let second = root.join("First v2.dictionary");
+    std::fs::rename(&first, &second).unwrap();
+    // the second time round, the entry is found by the path it now records
+    for _ in 0..2 {
+        import(&data, &root, &second, Objects::Create).unwrap();
+        assert_eq!(titles(&data), entry);
+        assert_eq!(std::fs::read(root.join("info.plist")).unwrap(), plist);
+    }
+    let info = dict::read_info(&second).unwrap();
+    assert_eq!(storage_id(&data, &info, &second).unwrap(), entry[0].0);
+
+    // renaming back and forth finds the entry again
+    for (from, to) in [(&second, &first), (&first, &second)] {
+        std::fs::rename(from, to).unwrap();
+        import(&data, &root, to, Objects::Skip).unwrap();
+        assert_eq!(titles(&data), entry);
+    }
+
+    // another book under the old folder name is not the renamed one
+    let new = book(&root, "First.dictionary", "Other");
+    let info = dict::read_info(&new).unwrap();
+    let id = storage_id(&data, &info, &new).unwrap();
+    assert_ne!(id, entry[0].0, "so .dict-import still offers it");
+    import(&data, &root, &new, Objects::Skip).unwrap();
+    assert_eq!(titles(&data).len(), 2);
+    assert_eq!(storage_id(&data, &info, &new).unwrap(), id);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_renamed_folder_is_not_guessed_between_two_entries_or_without_a_name() {
+    let root = template_in_tmp("no-id-ambiguous");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let skip = Objects::Skip;
+    let a = book(&root, "A.dictionary", "Same");
+    let b = book(&root, "B.dictionary", "Same");
+    import(&data, &root, &a, skip).unwrap();
+    import(&data, &root, &b, skip).unwrap();
+    std::fs::remove_dir_all(&a).unwrap();
+    std::fs::remove_dir_all(&b).unwrap();
+    let c = book(&root, "C.dictionary", "Same");
+    import(&data, &root, &c, skip).unwrap();
+    assert_eq!(titles(&data).len(), 3);
+
+    // "Dictionary" stands for any bundle that names itself nothing
+    let d = book(&root, "D.dictionary", "x");
+    let e = root.join("E.dictionary");
+    let unnamed = plist::Value::Dictionary(Default::default());
+    unnamed.to_file_xml(d.join("Contents/Info.plist")).unwrap();
+    import(&data, &root, &d, skip).unwrap();
+    std::fs::rename(&d, &e).unwrap();
+    import(&data, &root, &e, skip).unwrap();
+    assert_eq!(titles(&data).len(), 5);
+
+    // nor does an empty name say which bundle it was
+    let f = book(&root, "F.dictionary", "");
+    let g = root.join("G.dictionary");
+    import(&data, &root, &f, skip).unwrap();
+    std::fs::rename(&f, &g).unwrap();
+    import(&data, &root, &g, skip).unwrap();
+    assert_eq!(titles(&data).len(), 7);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_numbered_id_is_not_taken_from_another_installed_bundle() {
+    let root = template_in_tmp("no-id-numbered");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let skip = Objects::Skip;
+    let first = book(&root, "First.dictionary", "Book");
+    import(&data, &root, &first, skip).unwrap();
+    let second = root.join("Second.dictionary");
+    std::fs::rename(&first, &second).unwrap();
+    import(&data, &root, &second, skip).unwrap();
+    let new = book(&root, "First.dictionary", "Other");
+    import(&data, &root, &new, skip).unwrap();
+    std::fs::remove_dir_all(&new).unwrap();
+    for dir in ["x", "y"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let foo = book(&root, "x/First.dictionary", "Foo");
+    let other = book(&root, "y/First.dictionary", "Other");
+    let before = titles(&data);
+    let installed = || vec![foo.clone(), other.clone()];
+    let err = import_with_paths(&data, &root, &foo, skip, installed).unwrap_err();
+    assert!(err.to_string().contains("already used"), "{err}");
+    assert_eq!(titles(&data), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_retargeted_bundle_link_does_not_add_a_second_entry() {
+    let root = template_in_tmp("no-id-link");
+    let data = DataDir::create(root.join("data")).unwrap();
+    let v1 = book(&root, "v1.dictionary", "Book");
+    let v2 = book(&root, "v2.dictionary", "Book");
+    let link = root.join("Link.dictionary");
+    std::os::unix::fs::symlink(&v1, &link).unwrap();
+    import(&data, &root, &link, Objects::Skip).unwrap();
+    let entry = titles(&data);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&v2, &link).unwrap();
+    import(&data, &root, &link, Objects::Skip).unwrap_err();
+    assert_eq!(titles(&data), entry);
+    std::fs::remove_dir_all(&v1).unwrap();
+    import(&data, &root, &link, Objects::Skip).unwrap();
+    assert_eq!(titles(&data), entry);
+    std::fs::remove_dir_all(root).unwrap();
+}

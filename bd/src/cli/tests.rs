@@ -500,3 +500,27 @@ fn required_arguments_are_enforced() {
     assert!(parsed(&["package", "repo"]).is_err());
     assert_eq!(parsed(&["version"]).unwrap(), Command::Version);
 }
+
+#[test]
+fn a_renamed_bundle_without_an_identifier_is_offered_until_reimported() {
+    let root = std::env::temp_dir().join(format!("bd-picker-renamed-{}", uuid::Uuid::new_v4()));
+    let data = DataDir::create(root.join("data")).unwrap();
+    let first = root.join("First.dictionary");
+    let second = root.join("Second.dictionary");
+    crate::appledict::test_bundle(&first, "x", "Book", "word");
+    let info = plist::Value::Dictionary(plist::Dictionary::from_iter([(
+        "CFBundleDisplayName".to_string(),
+        plist::Value::String("Book".into()),
+    )]));
+    info.to_file_xml(first.join("Contents/Info.plist")).unwrap();
+    import::import(&data, &root, &first, import::Objects::Skip).unwrap();
+    std::fs::rename(&first, &second).unwrap();
+    let offered = || {
+        let out = list_unimported(&data, &root, vec![second.clone()]).unwrap();
+        out["items"].as_array().unwrap().len()
+    };
+    assert_eq!(offered(), 1);
+    import::import(&data, &root, &second, import::Objects::Skip).unwrap();
+    assert_eq!(offered(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
