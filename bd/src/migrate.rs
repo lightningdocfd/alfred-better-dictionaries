@@ -1,6 +1,6 @@
 //! `bd migrate`: bring every imported dictionary to the current pack-and-index layout.
 use crate::pack::{
-    group_by_title, index_ok, pack_and_index_if_unpacked, reindex_from_pack, title_of,
+    group_by_title, index_ok, is_damaged, pack_and_index_if_unpacked, reindex_from_pack, title_of,
 };
 use crate::retry::{end_migration, start_migration};
 use crate::store::{has_registry, imported_ids, share_data, DataDir, Job};
@@ -152,8 +152,9 @@ fn migrate_all(data: &DataDir, wf_dir: &Path, backup: Backup) -> Result<()> {
     if !done_any {
         println!("Nothing to migrate.");
     }
-    // the old data goes only once every listed dictionary is known to be converted
-    let converted = has_registry(data) && imported_ids(data)?.iter().all(|id| index_ok(data, id));
+    // the old data goes only once every listed dictionary is converted, with no pack known damaged
+    let usable = |id: &String| index_ok(data, id) && !is_damaged(data, id);
+    let converted = has_registry(data) && imported_ids(data)?.iter().all(usable);
     if !converted {
         println!("Some dictionaries could not be verified; the old database is kept.");
     }
@@ -466,6 +467,25 @@ mod tests {
     fn the_old_database_is_kept_when_a_listed_dictionary_has_no_data() {
         let (dir, data) = old_database("nodata");
         crate::store::register_dict(&data, "Gone", "gone").unwrap();
+        run(&data, &dir, Backup::Discard).unwrap();
+        assert!(data.file("db").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_old_database_is_kept_while_a_pack_is_known_to_be_damaged() {
+        let (dir, data) = old_database("damageddb");
+        let d = "<d:entry d:title=\"a\">x</d:entry>".to_string();
+        pack_and_index(&data, "dict", vec![("a".into(), vec![d])]).unwrap();
+        crate::store::register_dict(&data, "Dict", "dict").unwrap();
+        // the last bytes are the block's checksum, so the index still pairs with the pack
+        let mut pack = std::fs::read(data.pack("dict")).unwrap();
+        let at = pack.len() - 6;
+        pack[at] ^= 0xff;
+        std::fs::write(data.pack("dict"), pack).unwrap();
+        let open = std::fs::File::open(data.pack("dict")).unwrap();
+        assert!(crate::pack::check_damaged(&data, "dict", &open));
+        assert!(index_ok(&data, "dict"));
         run(&data, &dir, Backup::Discard).unwrap();
         assert!(data.file("db").exists());
         std::fs::remove_dir_all(&dir).unwrap();

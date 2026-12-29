@@ -3,6 +3,14 @@
 Every release of this fork. Downloads are on the
 [releases page](https://github.com/lightningdocfd/alfred-better-dictionaries/releases).
 
+## 0.12.2 (2026-12-29)
+
+- Previews show each pronunciation once, in IPA, instead of two spellings run together.
+- A dictionary file whose contents are out of order is reported as damaged and offered for
+  re-import, instead of all its entries becoming unavailable.
+- Upgrading keeps the old database while any dictionary is known to be damaged.
+- A dictionary file written by a much newer version is no longer mistaken for a damaged one.
+
 ## 0.12.1 (2026-12-29)
 
 ### Search

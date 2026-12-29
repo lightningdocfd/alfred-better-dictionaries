@@ -67,6 +67,22 @@ pub(super) fn blocks_id(blocks: &[u8]) -> u32 {
     crc.sum().max(1)
 }
 
+/// Whether the blocks of a whole version 2 pack are those its generation id was computed from,
+/// in the same order. True for a pack that records no id.
+pub(super) fn id_matches(pack: &[u8]) -> bool {
+    let id = pack_id(pack);
+    id == 0 || id == blocks_id(&pack[PACK_HEADER_LEN..])
+}
+
+/// Whether `pack` starts with the magic of a later version: `BDPACK` and two digits above 02.
+pub(super) fn is_later_version(pack: &[u8]) -> bool {
+    pack.get(..PACK_MAGIC.len()).is_some_and(|magic| {
+        magic.starts_with(b"BDPACK")
+            && magic[6..].iter().all(u8::is_ascii_digit)
+            && magic > PACK_MAGIC.as_slice()
+    })
+}
+
 /// The definitions of an inflated block, each with its position in it. A block with none, or
 /// with a record that runs past its end, is damage.
 pub(super) fn split_block(block: &[u8]) -> Result<Vec<(usize, &[u8])>> {
