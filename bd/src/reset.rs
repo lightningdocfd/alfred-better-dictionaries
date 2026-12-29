@@ -346,19 +346,22 @@ mod tests {
     }
 
     #[test]
-    fn reset_refuses_a_copy_of_the_data_folder_kept_elsewhere() {
+    fn reset_refuses_a_bundle_named_folder_not_directly_inside_workflow_data() {
         let (root, wf, _data) = workflow_with_data("copy");
-        // Named for the bundle id, so only its parent tells it from the real data folder.
-        let copy = DataDir::create(root.join("Documents").join("com.example.bd")).unwrap();
-        std::fs::write(copy.file("keep.txt"), "mine").unwrap();
-        let res = run(&copy, &wf);
-        assert!(copy.file("keep.txt").exists(), "the copy was emptied");
-        let err = res.unwrap_err();
-        assert!(format!("{err}").contains("not a folder inside"), "{err}");
-        assert_eq!(
-            std::fs::read_to_string(wf.join("info.plist")).unwrap(),
-            CHANGED
-        );
+        let nested = Path::new(ALFRED_DATA_PARENT).join("backup");
+        // Named for the bundle id, so only the parent tells these from the real data folder.
+        for parent in [Path::new("Documents"), &nested] {
+            let copy = DataDir::create(root.join(parent).join("com.example.bd")).unwrap();
+            std::fs::write(copy.file("keep.txt"), "mine").unwrap();
+            let res = run(&copy, &wf);
+            assert!(copy.file("keep.txt").exists(), "emptied under {parent:?}");
+            let err = res.unwrap_err();
+            assert!(format!("{err}").contains("not a folder inside"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(wf.join("info.plist")).unwrap(),
+                CHANGED
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
