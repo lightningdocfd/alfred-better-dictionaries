@@ -5,11 +5,17 @@
 use flate2::{write::ZlibEncoder, Compression};
 use serde_json::Value;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const PLIST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../info.plist");
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+/// Data folders written by earlier releases, and the dictionary they imported.
+const RELEASES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/releases");
+
+#[path = "commands/earlier.rs"]
+mod earlier;
 
 /// A workflow folder and a data folder of its own, deleted when dropped.
 struct Sandbox(PathBuf);
