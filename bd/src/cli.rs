@@ -1,8 +1,11 @@
 //! Command-line parsing and dispatch. Each subcommand does its work in its own module.
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
-use crate::store::{imported_ids, share_data, storage_id, DataDir, Job, OlderBdClaim};
-use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, ui};
+use crate::store::{
+    has_namesake, import_id, imported_ids, read_registry, share_data, storage_id, DataDir, Job,
+    OlderBdClaim,
+};
+use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, sweep, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::ffi::OsString;
@@ -313,7 +316,9 @@ fn execute(command: Command) -> Result<()> {
             announced(&data, "Factory reset", r)
         }
         Command::Prune { data } => {
-            lookup::prune_cache(&data_dir(data, &wf_dir)?);
+            let data = data_dir(data, &wf_dir)?;
+            lookup::prune_cache(&data);
+            sweep::data_folder(&data);
             Ok(())
         }
         Command::Package { repo, out } => pkg::package(&repo, &out),
@@ -328,6 +333,11 @@ fn execute(command: Command) -> Result<()> {
             |dest| {
                 let data = env::data_dir(dest)?;
                 let upgrading = prepare_upgrade(&data, backup)?;
+                // before the graph is patched, which converts only a search that names an id
+                // so a failure stops the upgrade: its keyword would never be converted afterwards
+                migrate::adopt_empty_id(&data, dest).context(
+                    "keeping a dictionary stored under an empty id; nothing was upgraded",
+                )?;
                 Ok((data, upgrading))
             },
             |dest, (data, _upgrading)| {
@@ -460,28 +470,51 @@ fn script_filter(
     json!({"items": [{"title": title, "subtitle": format!("{err:#}"), "valid": false}]})
 }
 
-/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, and imported
-/// ones whose pack and index are unusable or whose per-dictionary keyword is missing.
+/// Alfred JSON listing the dictionaries at `paths` whose id is not imported yet, imported ones
+/// whose pack and index are unusable or whose per-dictionary keyword is missing, and other
+/// bundles (such as a new edition) with an imported identifier under another folder name, under
+/// the recorded one with another title, or under another title than an entry from before folder
+/// names were recorded.
 fn list_unimported(
     data: &DataDir,
     wf_dir: &Path,
     paths: Vec<PathBuf>,
 ) -> Result<serde_json::Value> {
     let imported = imported_ids(data)?;
+    let registry = read_registry(data)?;
+    let listed: Vec<(String, String)> = paths
+        .iter()
+        .filter_map(|p| {
+            let info = dict::read_info(p).ok()?;
+            Some((dict::id_of(&info, p), dict::source_of(&info, p).ok()?))
+        })
+        .collect();
     let wf = graph::Graph::load(wf_dir.join("info.plist")).ok();
     let unwired =
         |id: &str| !dict::is_builtin(id) && wf.as_ref().is_some_and(|g| !g.has_search_for(id));
     let mut items = vec![];
-    for p in paths {
-        match dict::read_info(&p) {
+    for p in &paths {
+        match dict::read_info(p) {
             Ok(info) => {
                 let (id, name, arg) = (
-                    storage_id(data, &info, &p).unwrap_or_else(|_| dict::id_of(&info, &p)),
+                    storage_id(data, &info, p).unwrap_or_else(|_| dict::id_of(&info, p)),
                     dict::name_of(&info),
                     p.to_string_lossy(),
                 );
+                // a renamed dictionary that import would give an entry other than `id`
+                let renamed = import_id(data, &info, p, || has_namesake(&info, p, &paths))
+                    .is_ok_and(|to| to != id);
                 if !imported.contains(&id) {
                     items.push(json!({"title": name, "arg": arg}));
+                } else if renamed {
+                    let sub = "Imported under its old folder name: select to update";
+                    items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
+                } else if let Some((sub, valid)) = registry["items"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|e| e["arg"] == *id))
+                    .and_then(|e| other_bundle(e, &info, p, &id, &listed))
+                {
+                    items.push(json!({"title": name, "subtitle": sub, "arg": arg, "valid": valid}));
                 } else if crate::pack::needs_reimport(data, &id) {
                     let sub = "Imported, but its search data is unavailable: select to re-import";
                     items.push(json!({"title": name, "subtitle": sub, "arg": arg}));
@@ -495,6 +528,66 @@ fn list_unimported(
         }
     }
     Ok(json!({"items": items}))
+}
+
+/// For a bundle that is not the one `entry` records: the picker's subtitle, and whether import
+/// would let it take the entry over. `listed` holds the id and source of every listed bundle.
+fn other_bundle(
+    entry: &serde_json::Value,
+    info: &plist::Dictionary,
+    path: &Path,
+    id: &str,
+    listed: &[(String, String)],
+) -> Option<(String, bool)> {
+    // import refuses these, whatever the entry records
+    if dict::is_impostor(info, path) {
+        return None;
+    }
+    let source = dict::source_of(info, path).ok()?;
+    let written = entry["title"].as_str()?;
+    let title = dict::clean_name(written).unwrap_or_else(|| "Dictionary".to_string());
+    let recorded = entry["source"].as_str();
+    if recorded == Some(source.as_str()) {
+        // a new edition under the same folder name; another copy may still be installed
+        return (written != dict::written_name_of(info)).then(|| {
+            let sub = format!("Same folder name as \"{title}\", new title: select to replace it");
+            (sub, true)
+        });
+    }
+    let in_the_way = match recorded.filter(|r| dict::is_renamed_source(info, path, r)) {
+        Some(recorded) => {
+            // import also looks beside this bundle, where discovery may not have listed it
+            let beside = dict::old_bundle_beside(path, recorded).is_some_and(|old| {
+                dict::read_info(&old)
+                    .and_then(|i| dict::source_of(&i, &old))
+                    .is_ok_and(|s| s == recorded)
+            });
+            (beside || listed.iter().any(|(_, s)| s == recorded))
+                .then(|| recorded.rsplit('/').next().unwrap_or(recorded))
+        }
+        // an older entry does not say which folder: only a new title tells a new edition apart
+        None => {
+            if written == dict::written_name_of(info)
+                || recorded.is_some_and(|r| !dict::is_earlier_source(info, path, r))
+            {
+                return None;
+            }
+            listed
+                .iter()
+                .any(|(other, s)| other == id && *s != source)
+                .then_some("the other one")
+        }
+    };
+    Some(match in_the_way {
+        Some(what) => (
+            format!("Same identifier as \"{title}\": remove {what} to import this instead"),
+            false,
+        ),
+        None => (
+            format!("Replaces \"{title}\", whose bundle is no longer installed"),
+            true,
+        ),
+    })
 }
 
 #[cfg(test)]
