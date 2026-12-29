@@ -17,3 +17,67 @@ fn default_branch_runs_neither_wait_for_nor_replace_each_other() {
         assert!(workflow.contains(&queued), "`{group}` jobs must queue");
     }
 }
+
+/// Runs the release step's script with a stub `gh`, which filters made-up API answers with
+/// `jq` as `gh --jq` would. No release or tag exists yet. This is run 7; `other` is the number
+/// and status of another push run, `theirs` its version, `release` its Release job's status.
+#[cfg(unix)]
+fn publishes(other: (u32, &str), theirs: &str, release: Option<&str>) -> bool {
+    use std::process::Command;
+
+    let workflow = include_str!("../../.github/workflows/build.yml");
+    let step = workflow.split("- name: Publish release").nth(1).unwrap();
+    let script: String = step
+        .split_once("run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .map(|line| format!("{}\n", line.trim_start()))
+        .collect();
+    let stub = r#"gh() {
+        case "$*" in
+            "release create"*) echo PUBLISHED ;;
+            *actions/workflows*) echo "$RUNS" | jq -r "$4" ;;
+            *actions/runs/11/jobs*) echo "$JOBS" | jq -r "$4" ;;
+            *contents/info.plist?ref=abc123*) printf '<plist><dict><key>version</key><string>%s</string></dict></plist>' "$THEIRS" ;;
+            *) return 1 ;;
+        esac
+    }
+    "#;
+    let (number, status) = other;
+    let runs = format!(
+        r#"{{"workflow_runs":[{{"id":11,"run_number":{number},"status":"{status}","head_sha":"abc123"}}]}}"#
+    );
+    let job = release.map_or(String::new(), |status| {
+        format!(r#",{{"name":"Release","status":"{status}"}}"#)
+    });
+    let out = Command::new("bash")
+        .args(["-c", &format!("{stub}{script}")])
+        .env("RUNS", runs)
+        .env(
+            "JOBS",
+            format!(r#"{{"jobs":[{{"name":"Lint","status":"completed"}}{job}]}}"#),
+        )
+        .env("THEIRS", theirs)
+        .env("VERSION", "1.2.0")
+        .env("GH_REPO", "o/r")
+        .env("GITHUB_REF_NAME", "main")
+        .env("GITHUB_RUN_NUMBER", "7")
+        .env("GITHUB_SHA", "def456")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).contains("PUBLISHED")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_later_push_leaves_the_release_to_an_earlier_one_still_to_release() {
+    let earlier = (6, "in_progress");
+    assert!(!publishes(earlier, "1.2.0", None));
+    assert!(!publishes(earlier, "1.2.0", Some("queued")));
+    assert!(publishes(earlier, "1.2.0", Some("completed")));
+    assert!(publishes(earlier, "1.1.0", None));
+    assert!(publishes((6, "completed"), "1.2.0", None));
+    assert!(publishes((8, "in_progress"), "1.2.0", None));
+}

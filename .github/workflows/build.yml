@@ -99,7 +99,7 @@ jobs:
     needs: [lint, test, deny, shellcheck]
     runs-on: macos-26-intel
     timeout-minutes: 45
-    # one at a time, so releases follow push order (not guaranteed for pushes seconds apart)
+    # one at a time, in the order the jobs started waiting, which need not be push order
     concurrency:
       group: build-${{ github.ref }}
       queue: max
@@ -173,6 +173,7 @@ jobs:
       group: release
       queue: max
     permissions:
+      actions: read # to find earlier runs that are still going
       contents: write
       id-token: write
       attestations: write
@@ -200,4 +201,21 @@ jobs:
             echo "::notice::Release $VERSION already exists; nothing published. Bump the version in bd/Cargo.toml and info.plist to release."
             exit 0
           fi
+          # A later push can get here first. Leave the version's tag to an earlier push run that
+          # carries it and whose Release job is still to come. A run can stay unfinished long
+          # after that job ended (arm64 waiting for a runner), so the run's status is not enough.
+          earlier=$(gh api "repos/$GH_REPO/actions/workflows/build.yml/runs?branch=$GITHUB_REF_NAME&event=push&per_page=100" \
+            --jq ".workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER and .status != \"completed\") | \"\\(.id):\\(.head_sha)\"")
+          for run in $earlier; do
+            sha=${run#*:}
+            theirs=$(gh api "repos/$GH_REPO/contents/info.plist?ref=$sha" -H 'Accept: application/vnd.github.raw+json' \
+              | python3 -c 'import plistlib,sys;print(plistlib.loads(sys.stdin.buffer.read())["version"])')
+            [ "$theirs" = "$VERSION" ] || continue
+            ended=$(gh api "repos/$GH_REPO/actions/runs/${run%:*}/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "Release" and .status == "completed")] | length')
+            if [ "$ended" = 0 ]; then
+              echo "::notice::Release $VERSION is left to the run for $sha, pushed earlier and yet to reach its release. If it publishes nothing, re-run it, or re-run this job, once it has ended."
+              exit 0
+            fi
+          done
           gh release create "$VERSION" dist/*.alfredworkflow dist/*.alfredworkflow.sha256 --title "$VERSION" --target "$GITHUB_SHA"
