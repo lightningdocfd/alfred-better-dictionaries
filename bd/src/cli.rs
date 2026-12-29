@@ -2,7 +2,7 @@
 use crate::import::{self, Objects};
 use crate::migrate::{self, Backup};
 use crate::store::{imported_ids, share_data, storage_id, DataDir, Job, OlderBdClaim};
-use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, ui};
+use crate::{dict, env, graph, jobs, lookup, pkg, reset, say, setup, sweep, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -296,7 +296,9 @@ fn execute(command: Command) -> Result<()> {
             announced(&data, "Factory reset", r)
         }
         Command::Prune { data } => {
-            lookup::prune_cache(&data_dir(data, &wf_dir)?);
+            let data = data_dir(data, &wf_dir)?;
+            lookup::prune_cache(&data);
+            sweep::data_folder(&data);
             Ok(())
         }
         Command::Package { repo, out } => pkg::package(Path::new(&repo), Path::new(&out)),

@@ -206,7 +206,9 @@ fn data_lock_path(data: &DataDir) -> PathBuf {
 
 /// Hold the data folder for writing alongside other writers; waits while a factory reset runs.
 pub fn share_data(data: &DataDir) -> Result<File> {
-    lock_shared(&data_lock_path(data))
+    let lock = lock_shared(&data_lock_path(data))?;
+    crate::sweep::data_folder(data);
+    Ok(lock)
 }
 
 /// Hold the data folder alone, or `None` while an import or upgrade is writing to it.

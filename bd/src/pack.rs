@@ -19,7 +19,7 @@ pub use format::{read_from_pack, MAX_DEFINITION_BYTES};
 pub use reindex::reindex_from_pack;
 pub use titles::{group_by_title, title_of};
 
-use crate::store::{lock_exclusive, DataDir};
+use crate::store::{lock_exclusive, try_lock_exclusive, DataDir};
 use crate::{index, item, ui};
 use anyhow::{bail, Result};
 use publish::{sync, Publish, PUBLISH};
@@ -125,6 +125,27 @@ fn remove_stale_temps(data: &DataDir, id: &str) {
         let is_file = e.file_type().is_ok_and(|t| t.is_file());
         if is_file && (name.ends_with(".tmp") || name.starts_with("index.bin.new")) {
             let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Clear a crashed build's leftovers from the folder `id`, unless a writer holds it. Only a
+/// folder with a half-built pack or index is touched, so `cache/` and old data never are.
+pub fn sweep_temps(data: &DataDir, id: &str) {
+    let left = std::fs::read_dir(data.dict_dir(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("index.bin.new")
+                || name.ends_with(".tmp")
+                    && (name.starts_with("defs.pack.") || name.starts_with("index.bin."))
+        });
+    if left {
+        if let Ok(Some(_lock)) = try_lock_exclusive(&data.dict_lock(id)) {
+            remove_stale_temps(data, id);
         }
     }
 }

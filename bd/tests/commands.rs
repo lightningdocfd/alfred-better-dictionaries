@@ -318,3 +318,47 @@ fn a_keyword_search_has_old_pages_pruned_by_another_process() {
     }
     assert!(!page.exists());
 }
+
+#[test]
+fn a_killed_writers_temp_files_are_cleared_by_later_runs() {
+    let s = Sandbox::new();
+    // above any pid the system hands out, so no process has it
+    let dead = |name: &str| s.path(&format!("{name}.999999999.tmp"));
+    let live = s.path(&format!("data/imported.json.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(s.path("data/gone")).unwrap();
+    // a dictionary that is never written again, as a killed first import leaves it
+    let in_data = [
+        dead("data/imported.json"),
+        dead("data/gone/defs.pack"),
+        s.path("data/gone/index.bin.new"),
+    ];
+    let in_workflow = [dead("wf/info.plist"), dead("wf/bd")];
+    for path in in_data.iter().chain(&in_workflow).chain([&live]) {
+        std::fs::write(path, "half").unwrap();
+    }
+
+    let writing = std::fs::File::create(s.path("data/gone.lock")).unwrap();
+    writing.lock().unwrap();
+    assert!(s.bd(&["prune"]).status.success());
+    assert!(
+        in_data[2].exists(),
+        "a locked dictionary's build was removed"
+    );
+    drop(writing);
+    assert!(s.bd(&["prune"]).status.success());
+    for path in &in_data {
+        assert!(!path.exists(), "prune left {}", path.display());
+    }
+    assert!(live.exists(), "a running writer's temp file was removed");
+
+    for path in &in_data {
+        std::fs::write(path, "half").unwrap();
+    }
+    let book = s.dictionary("a-book", "word");
+    let out = s.bd(&["import", book.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    for path in in_data.iter().chain(&in_workflow) {
+        assert!(!path.exists(), "import left {}", path.display());
+    }
+    assert!(live.exists(), "a running writer's temp file was removed");
+}
