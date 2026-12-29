@@ -115,7 +115,8 @@ enum Labels {
 /// Order merged hits best first, across dictionaries.
 ///
 /// Matches by title, forms or typos (tier 50 and up) compare across dictionaries: tier and title
-/// length (`key >> 32`) first, then dictionary order, then the in-dictionary key. Definition-text
+/// length (for exact titles, how closely they are spelled as typed), both in `key >> 32`, first,
+/// then dictionary order, then the in-dictionary key. Definition-text
 /// hits below them are scored against their own dictionary's words and entries, so the
 /// dictionaries take turns, each in its own order: otherwise one full of synonym lists pushes
 /// the other's entries out. A thesaurus entry with only some of the words matched them in

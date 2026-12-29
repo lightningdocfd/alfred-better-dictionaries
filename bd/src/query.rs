@@ -1,7 +1,7 @@
 //! Query engine over a memory-mapped [`Index`].
 //!
 //! Ranking, best first (ties: shorter title, then dictionary order; tiers 40-48 differ, below):
-//!   100 title is exactly the query
+//!   100 title is exactly the query; ties: the title spelled as typed, then differing only in case
 //!    90 the query is one of the entry's inflected forms (a whole form, not a word inside one)
 //!    80 title starts with the query
 //!    70 every query word is a word of the title (last one may be a prefix)
@@ -20,6 +20,7 @@ use crate::index::{fold_key, Index, Terms};
 use crate::text::{ascii_words, tokens, unescape_entities};
 use std::collections::HashMap;
 use typos::{fuzzy_terms, typo_distance};
+use unicode_normalization::UnicodeNormalization;
 
 pub const T_EXACT: u64 = 100;
 pub const T_FORM: u64 = 90;
@@ -107,6 +108,23 @@ fn words_match<W: AsRef<str>>(
     u64::from(content.peek().is_some() && content.all(|q| words.iter().any(|w| same(w, q))))
 }
 
+/// How an exact title is spelled next to the query as typed (trimmed and composed): 2 the same,
+/// 1 the same but for case, 0 alike only once folded (`C` for `C++`).
+fn spelling(title: &str, typed: &str) -> u64 {
+    let title: String = unescape_entities(title).trim().nfc().collect();
+    if title == typed {
+        2
+    } else {
+        u64::from(title.to_lowercase() == typed.to_lowercase())
+    }
+}
+
+/// Exact-title key: `spelling` (bits 32-33), then lower doc id. Exact titles all fold to the query,
+/// so their folded length could not tell them apart.
+fn mk_exact_key(spelling: u64, doc: u32) -> u64 {
+    (T_EXACT << 48) | (spelling << 32) | (u32::MAX - doc) as u64
+}
+
 fn mk_key(tier: u64, title_chars: usize, doc: u32) -> u64 {
     (tier << 48) | ((0xFFFF - title_chars.min(0xFFFF)) as u64) << 32 | (u32::MAX - doc) as u64
 }
@@ -147,22 +165,21 @@ fn is_form(forms: &str, qt: &[String]) -> bool {
 }
 
 /// Tier a document earns for the query (whatever route found it).
-fn classify(ix: &Index, doc: u32, qt: &[String], qn: &str) -> u64 {
+fn classify(ix: &Index, doc: u32, qt: &[String], qn: &str, typed: &str) -> u64 {
     let d = ix.doc(doc);
     let tt = tokens(d.title);
     let tn = tt.join(" ");
-    let tier = if tn == qn {
-        T_EXACT
+    if tn == qn {
+        return mk_exact_key(spelling(d.title, typed), doc);
+    }
+    let tier = if is_form(d.forms, qt) {
+        T_FORM
+    } else if tn.starts_with(qn) {
+        T_PREFIX
+    } else if all_match(qt, &tt) {
+        T_TITLE_WORDS
     } else {
-        if is_form(d.forms, qt) {
-            T_FORM
-        } else if tn.starts_with(qn) {
-            T_PREFIX
-        } else if all_match(qt, &tt) {
-            T_TITLE_WORDS
-        } else {
-            T_HEAD_WORDS
-        }
+        T_HEAD_WORDS
     };
     mk_key(tier, tn.chars().count(), doc)
 }
@@ -270,6 +287,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         return symbol_hits(ix, q.trim(), limit);
     }
     let qn = qt.join(" ");
+    let typed: String = q.trim().nfc().collect();
     let last = qt.len() - 1;
     let mut best: HashMap<u32, u64> = HashMap::new();
     let head = ix.head();
@@ -283,7 +301,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         if !fold_key(ix.doc(doc).title).starts_with(&qn) {
             break;
         }
-        put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
+        put(ix, &mut best, doc, classify(ix, doc, &qt, &qn, &typed));
         i += 1;
         scanned += 1;
     }
@@ -299,7 +317,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         cand.sort_by_key(|&(_, in_title)| !in_title); // stable: title matches first
         for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
             if !best.contains_key(&doc) {
-                put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
+                put(ix, &mut best, doc, classify(ix, doc, &qt, &qn, &typed));
             }
         }
     }

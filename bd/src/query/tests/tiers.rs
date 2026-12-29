@@ -157,3 +157,40 @@ fn a_part_of_the_query_beats_a_full_list_of_typo_matches() {
         hit("atrial flutter", T_PHRASE + 2)
     );
 }
+
+#[test]
+fn among_exact_titles_the_one_spelled_as_typed_leads() {
+    let (_d, ix) = build(&[
+        ("C", "", "the third letter"),
+        ("c.", "", "century"),
+        ("C++", "", "a programming language"),
+        ("re", "", "about"),
+        ("re-", "", "again"),
+        ("Polish", "", "of Poland"),
+        ("polish", "", "make shiny"),
+        ("cafe", "", "a small restaurant"),
+        ("café", "", "the same"),
+        ("R &amp; D", "", "research"),
+        ("r &amp; d", "", "the same"),
+    ]);
+    for (query, first) in [
+        ("C++", "C++"),
+        ("c++", "C++"),
+        (" C++ ", "C++"),
+        ("c.", "c."),
+        ("C", "C"),
+        ("re-", "re-"),
+        ("Polish", "Polish"),
+        ("polish", "polish"),
+        ("café", "café"),
+        // as macOS may pass it, the accent apart from its letter
+        ("cafe\u{301}", "café"),
+        ("r & d", "r &amp; d"),
+    ] {
+        let best = ranked(&ix, query);
+        assert_eq!(best[0], hit(first, T_EXACT), "{query}: {best:?}");
+    }
+    // the rank also decides what survives a short list
+    let one = search(&ix, "C++", 1);
+    assert_eq!(ix.doc(one[0].doc).title, "C++");
+}
