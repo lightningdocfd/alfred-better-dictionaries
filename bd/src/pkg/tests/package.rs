@@ -1,5 +1,6 @@
 //! `bd package`.
 use super::*;
+use crate::pkg::export::{check_package_out, empty_out};
 
 #[test]
 fn package_exports_the_ui_and_stock_graph_without_the_pane_or_local_searches() {
@@ -110,4 +111,35 @@ fn package_refuses_dotdot_after_a_missing_folder() {
     // `..` after folders that exist, and missing folders without it, still work
     package(&repo, &unrelated.join("../new/build")).unwrap();
     assert!(t.0.join("new/build/bd").is_file());
+}
+
+#[test]
+fn package_does_not_empty_a_folder_that_appeared_after_the_check() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let out = t.0.join("new/build");
+    let existed = check_package_out(&repo, &out).unwrap();
+    assert!(!existed);
+    // another process gets there before the build does
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("thesis.docx"), "years of work").unwrap();
+    let error = empty_out(&out, existed).unwrap_err().to_string();
+    assert!(error.starts_with("creating "), "{error}");
+    assert!(out.join("thesis.docx").exists());
+    // the same for a `..` path, whose missing folder appeared before it was looked for
+    std::fs::create_dir(t.0.join("missing")).unwrap();
+    assert!(empty_out(&t.0.join("missing/../new/build"), false).is_err());
+    assert!(out.join("thesis.docx").exists());
+}
+
+#[test]
+fn package_rebuilds_a_build_named_through_its_own_dotdot() {
+    let t = Tmp::new();
+    let repo = make_repo(&t.0, "new");
+    let out = t.0.join("build");
+    package(&repo, &out).unwrap();
+    for spelling in ["../build", "lookup.alfredui/.."] {
+        package(&repo, &out.join(spelling)).unwrap();
+        assert!(out.join("bd").is_file());
+    }
 }
