@@ -19,7 +19,7 @@ mod typos;
 
 use crate::index::{fold_key, Index, Terms};
 use crate::text::{ascii_words, tokens, unescape_entities};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use typos::{fuzzy_terms, typo_distance};
 
 pub const T_EXACT: u64 = 100;
@@ -238,32 +238,60 @@ fn intersect_head(mut lists: Vec<Vec<(u32, bool)>>) -> Vec<(u32, bool)> {
     acc
 }
 
-/// Docs holding every query word. `lists` has one list per word, the last word's built from at
-/// most `TERM_EXPANSION_CAP` of the terms starting with it. If there are more, a doc that holds
-/// the earlier words is also checked for the last one in its own title and forms.
+/// Docs holding every query word, title matches first, for the caller to score. `lists` has one
+/// list per word, the last word's built from at most `TERM_EXPANSION_CAP` of the terms starting
+/// with it. If there are more, the postings of the rest are intersected with the earlier words'
+/// docs, and what only they find gets a cap of its own, so it pushes out nothing from `lists`.
 fn head_candidates(
     ix: &Index,
     head: &Terms<'_>,
     mut lists: Vec<Vec<(u32, bool)>>,
     last_word: &str,
-) -> Vec<(u32, bool)> {
+) -> Vec<u32> {
     let (lo, hi) = head.prefix_range(last_word.as_bytes());
-    if lists.len() < 2 || hi - lo <= TERM_EXPANSION_CAP {
-        return intersect_head(lists);
-    }
-    let listed = lists.pop().unwrap_or_default();
-    let begins = |s: &str| tokens(s).iter().any(|t| t.starts_with(last_word));
-    intersect_head(lists)
-        .into_iter()
-        .filter_map(|(doc, in_title)| {
-            let found = listed.binary_search_by_key(&doc, |x| x.0).ok();
-            let d = ix.doc(doc);
-            if found.is_some_and(|k| listed[k].1) || begins(d.title) {
-                Some((doc, in_title))
-            } else {
-                (found.is_some() || begins(d.forms)).then_some((doc, false))
+    let mut recovered = vec![];
+    if lists.len() > 1 && hi - lo > TERM_EXPANSION_CAP {
+        let listed = lists.pop().unwrap_or_default();
+        let earlier = intersect_head(std::mem::take(&mut lists));
+        // per earlier doc: whether a later term has it, and whether one has it in the title
+        let mut later: Vec<Option<bool>> = vec![None; earlier.len()];
+        let past_cap = if earlier.is_empty() {
+            hi
+        } else {
+            lo + TERM_EXPANSION_CAP
+        };
+        for term in past_cap..hi {
+            for x in head.postings(term) {
+                if let Ok(k) = earlier.binary_search_by_key(&(x >> 1), |e| e.0) {
+                    *later[k].get_or_insert(false) |= x & 1 == 1;
+                }
             }
-        })
+        }
+        recovered = earlier
+            .iter()
+            .zip(later)
+            .filter_map(|(&(doc, earlier_title), in_title)| {
+                in_title.map(|t| (doc, t && earlier_title))
+            })
+            .collect();
+        lists = vec![earlier, listed];
+    }
+    let mut cand = intersect_head(lists);
+    cand.sort_by_key(|&(_, in_title)| !in_title); // stable: title matches first
+    cand.truncate(CANDIDATE_CAP);
+    if recovered.len() > CANDIDATE_CAP {
+        // those already listed take none of its places
+        let kept: HashSet<u32> = cand.iter().map(|x| x.0).collect();
+        recovered.retain(|x| !kept.contains(&x.0));
+        // without scoring every one: title matches first, then shorter titles
+        recovered.sort_by_cached_key(|&(doc, in_title)| {
+            (!in_title, fold_key(ix.doc(doc).title).chars().count(), doc)
+        });
+        recovered.truncate(CANDIDATE_CAP);
+    }
+    cand.into_iter()
+        .chain(recovered)
+        .map(|(doc, _)| doc)
         .collect()
 }
 
@@ -324,9 +352,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
         .enumerate()
         .map(|(j, t)| head_docs(&head, t, j == last))
         .collect();
-    let mut cand = head_candidates(ix, &head, lists, &qt[last]);
-    cand.sort_by_key(|&(_, in_title)| !in_title); // stable: title matches first
-    for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
+    for doc in head_candidates(ix, &head, lists, &qt[last]) {
         if !best.contains_key(&doc) {
             put(ix, &mut best, doc, classify(ix, doc, &qt, &qn));
         }
@@ -354,9 +380,7 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
             terms.dedup();
             lists.push(collect_head(&head, terms.into_iter()));
         }
-        let mut cand = head_candidates(ix, &head, lists, &qt[last]);
-        cand.sort_by_key(|&(_, in_title)| !in_title);
-        for (doc, _) in cand.into_iter().take(CANDIDATE_CAP) {
+        for doc in head_candidates(ix, &head, lists, &qt[last]) {
             if !best.contains_key(&doc) {
                 let tn = fold_key(ix.doc(doc).title);
                 let dist = typo_distance(ix, doc, &qt);
@@ -446,10 +470,10 @@ pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<Hit> {
     if best.len() < limit && qt.len() >= 2 {
         let full = ix.full();
         let mut scores: HashMap<u32, f64> = HashMap::new();
-        let mut content: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut content: HashSet<u32> = HashSet::new();
         let all_function_words = qt.iter().all(|t| STOPWORDS.contains(&t.as_str()));
         let mut total = 0.0;
-        let mut scored_terms = std::collections::HashSet::new();
+        let mut scored_terms = HashSet::new();
         for t in &qt {
             if !scored_terms.insert(t) {
                 continue;
