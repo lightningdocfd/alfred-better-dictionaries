@@ -55,8 +55,15 @@ pub(super) fn item_json(
     item
 }
 
-/// Convert the shared lookup results into one Alfred UI action.
-pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
+/// Convert the shared lookup results into one Alfred UI action. `shown` is the `bd_rows` of the
+/// rows already on screen, which only the pulse passes back: the same rows are not sent again, as
+/// that would move the selection to the first one.
+pub fn ui_action(
+    data: Option<&DataDir>,
+    query: &str,
+    result: &Value,
+    shown: Option<&str>,
+) -> Value {
     let items = result["items"]
         .as_array()
         .map(Vec::as_slice)
@@ -102,7 +109,7 @@ pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
         .unwrap_or(&blank);
     let pulse = match result["rerun"].as_u64() {
         Some(secs) => {
-            json!({"src": "./ui.sh", "args": ["{var:bd_query}"], "intervalmode": "regular", "interval": secs})
+            json!({"src": "./ui.sh", "args": ["{var:bd_query}", "{var:bd_rows}"], "intervalmode": "regular", "interval": secs})
         }
         None => json!({"interval": 0}),
     };
@@ -112,11 +119,15 @@ pub fn ui_action(data: Option<&DataDir>, query: &str, result: &Value) -> Value {
     if !preview.is_empty() {
         ids["preview"] = json!({"src": preview});
     }
-    json!({
-        "variables": {"bd_query": query},
-        "update": {"ids": ids},
+    let hash = format!("{:016x}", content_hash(ids.to_string().as_bytes()));
+    let mut action = json!({
+        "variables": {"bd_query": query, "bd_rows": hash},
         "pulse": pulse
-    })
+    });
+    if shown != Some(hash.as_str()) {
+        action["update"] = json!({"ids": ids});
+    }
+    action
 }
 
 /// A script-filter result that only shows a message.

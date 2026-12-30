@@ -137,11 +137,20 @@ fn ui_takes_one_raw_query() {
         assert_eq!(
             parsed(&["ui", query]).unwrap(),
             Command::Ui {
-                query: query.into()
+                query: query.into(),
+                shown: None,
             }
         );
     }
-    assert!(parsed(&["ui", "word", "extra"]).is_err());
+    // the second argument is what a pulse passes back
+    assert_eq!(
+        parsed(&["ui", "word", "0123abcd"]).unwrap(),
+        Command::Ui {
+            query: "word".into(),
+            shown: Some("0123abcd".into()),
+        }
+    );
+    assert!(parsed(&["ui", "word", "0123abcd", "extra"]).is_err());
 }
 
 #[test]

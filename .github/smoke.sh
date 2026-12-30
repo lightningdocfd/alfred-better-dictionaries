@@ -55,16 +55,16 @@ def response(name):
     return json.loads(pathlib.Path(sys.argv[1], name).read_text())
 
 setup_pulse = {
-    "src": "./ui.sh", "args": ["{var:bd_query}"], "intervalmode": "regular", "interval": 1,
+    "src": "./ui.sh", "args": ["{var:bd_query}", "{var:bd_rows}"], "intervalmode": "regular", "interval": 1,
 }
 for name, query in [("initial.json", ""), ("changed.json", ' d: "café" ')]:
     result = response(name)
-    assert result["variables"] == {"bd_query": query}, result
+    assert result["variables"]["bd_query"] == query, result
     assert result["pulse"] == setup_pulse, result
 
 def first(name, query, title, text):
     result = response(name)
-    assert result["variables"] == {"bd_query": query}, result
+    assert result["variables"]["bd_query"] == query, result
     assert result["pulse"]["interval"] == 0, result
     row = result["update"]["ids"]["results"]["data"]["src"][0]
     assert row["title.text"] == title and text in row["subtitle.text"], row

@@ -18,6 +18,7 @@ fn ui_rows_keep_the_result_actions_and_start_the_preview() {
             "arg": "/a path/w.html",
             "mods": {"cmd": {"arg": "wɜrd"}}
         }]}),
+        None,
     );
     let ids = &out["update"]["ids"];
     assert_eq!(
@@ -43,8 +44,9 @@ fn ui_messages_show_a_blank_page_and_pulse_with_the_latest_query() {
         Some(&data),
         "word",
         &message_rerun("Waiting", "Progress", 2),
+        None,
     );
-    assert_eq!(out["variables"], json!({"bd_query": "word"}));
+    assert_eq!(out["variables"]["bd_query"], "word");
     let ids = &out["update"]["ids"];
     let row = &ids["results"]["data"]["src"][0];
     assert_eq!(row["title.text"], "Waiting");
@@ -59,15 +61,16 @@ fn ui_messages_show_a_blank_page_and_pulse_with_the_latest_query() {
         .contains("<body></body>"));
     assert_eq!(
         out["pulse"],
-        json!({"src": "./ui.sh", "args": ["{var:bd_query}"], "intervalmode": "regular", "interval": 2}),
+        json!({"src": "./ui.sh", "args": ["{var:bd_query}", "{var:bd_rows}"], "intervalmode": "regular", "interval": 2}),
     );
 
     let out = ui_action(
         None,
         "new word",
         &message("Error", "Data folder unavailable"),
+        None,
     );
-    assert_eq!(out["variables"], json!({"bd_query": "new word"}));
+    assert_eq!(out["variables"]["bd_query"], "new word");
     assert_eq!(
         out["update"]["ids"]["results"]["data"]["src"][0]["page"],
         ""
@@ -81,7 +84,7 @@ fn ui_messages_show_a_blank_page_and_pulse_with_the_latest_query() {
 fn ui_keeps_repair_messages_within_the_row_limit() {
     let mut items = vec![json!({"title": "word", "arg": "/word.html"}); LIMIT];
     items.push(json!({"title": "Index repair", "valid": false}));
-    let out = ui_action(None, "word", &json!({"items": items}));
+    let out = ui_action(None, "word", &json!({"items": items}), None);
     let rows = out["update"]["ids"]["results"]["data"]["src"]
         .as_array()
         .unwrap();
@@ -92,7 +95,7 @@ fn ui_keeps_repair_messages_within_the_row_limit() {
 #[test]
 fn ui_never_shows_more_rows_than_the_limit_even_of_messages() {
     let items = vec![json!({"title": "files are missing", "valid": false}); LIMIT + 3];
-    let out = ui_action(None, "word", &json!({"items": items}));
+    let out = ui_action(None, "word", &json!({"items": items}), None);
     let rows = out["update"]["ids"]["results"]["data"]["src"]
         .as_array()
         .unwrap();
@@ -103,9 +106,9 @@ fn ui_never_shows_more_rows_than_the_limit_even_of_messages() {
 fn ui_writes_the_blank_page_only_for_a_row_without_one() {
     let data = temp();
     let items = json!({"items": [{"title": "word", "arg": "/word.html"}]});
-    ui_action(Some(&data), "word", &items);
+    ui_action(Some(&data), "word", &items, None);
     assert!(!data.cache().join("blank.html").exists());
-    ui_action(Some(&data), "zzz", &json!({"items": []}));
+    ui_action(Some(&data), "zzz", &json!({"items": []}), None);
     assert!(data.cache().join("blank.html").exists());
     std::fs::remove_dir_all(data.path()).unwrap();
 }
@@ -360,4 +363,22 @@ fn a_precomputed_line_for_other_pack_bytes_is_not_shown() {
     let v = item_json(&sel, &pages, "d1", &pack, &ix.doc(0), &right, None);
     assert_eq!(v["subtitle"], "stale line");
     std::fs::remove_dir_all(data.path()).unwrap();
+}
+
+#[test]
+fn a_pulse_leaves_unchanged_rows_and_their_selection_alone() {
+    let result = |title: &str| json!({"items": [{"title": title, "arg": "/p"}], "rerun": 1});
+    let typed = ui_action(None, "word", &result("one"), None);
+    let shown = typed["variables"]["bd_rows"].as_str().unwrap();
+    let tick = ui_action(None, "word", &result("one"), Some(shown));
+    assert!(tick.get("update").is_none(), "{tick}");
+    assert_eq!(tick["variables"], typed["variables"]);
+    assert_eq!(tick["pulse"], typed["pulse"]);
+    let changed = ui_action(None, "word", &result("two"), Some(shown));
+    assert_eq!(changed["update"]["ids"]["results"]["select"], "row-1");
+    assert_ne!(changed["variables"]["bd_rows"], shown);
+    // a keystroke passes no hash, so it selects the first row even when the rows are the same
+    assert!(ui_action(None, "word", &result("one"), Some(""))
+        .get("update")
+        .is_some());
 }
