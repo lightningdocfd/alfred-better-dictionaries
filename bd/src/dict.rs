@@ -666,7 +666,8 @@ mod tests {
             bytes.extend(n.to_be_bytes());
         }
         std::fs::write(root.join("Contents/Info.plist"), bytes).unwrap();
-        assert!(read_info(&root).is_err());
+        let error = read_info(&root).unwrap_err().to_string();
+        assert!(error.contains("cannot be read"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
