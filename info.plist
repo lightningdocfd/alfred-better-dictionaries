@@ -730,7 +730,7 @@ Icon credits: icon8 and flaticon.</string>
 	<key>variablesdontexport</key>
 	<array/>
 	<key>version</key>
-	<string>0.12.2</string>
+	<string>0.12.3</string>
 	<key>webaddress</key>
 	<string>https://github.com/lightningdocfd/alfred-better-dictionaries</string>
 </dict>
