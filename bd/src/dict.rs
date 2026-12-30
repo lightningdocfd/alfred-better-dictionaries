@@ -1,5 +1,5 @@
 //! Finding and describing the dictionaries installed on this Mac.
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::io::Read;
@@ -362,10 +362,14 @@ pub fn read_info(dict_path: &Path) -> Result<plist::Dictionary> {
         bail!("Info.plist is larger than {INFO_MAX_BYTES} bytes");
     }
     let bytes = crate::graph::without_cdata(&bytes);
-    plist::from_reader::<_, Checked>(std::io::Cursor::new(&bytes))?;
-    plist::Value::from_reader(std::io::Cursor::new(&bytes))?
-        .into_dictionary()
-        .context("Info.plist is not a dictionary")
+    // the plist crate panics on some values, such as a date before the year 0
+    std::panic::catch_unwind(|| {
+        plist::from_reader::<_, Checked>(std::io::Cursor::new(&bytes))?;
+        plist::Value::from_reader(std::io::Cursor::new(&bytes))
+    })
+    .map_err(|_| anyhow!("Info.plist holds a value that cannot be read"))??
+    .into_dictionary()
+    .context("Info.plist is not a dictionary")
 }
 
 /// The bundle's `Body.data`, if it has one.
@@ -646,6 +650,24 @@ mod tests {
             write(value, 100);
             assert!(read_info(&root).is_err());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_date_the_plist_crate_cannot_hold_is_an_error_not_a_panic() {
+        let root = temp("date");
+        std::fs::create_dir_all(root.join("Contents")).unwrap();
+        // a binary plist {"k": <date>}, the date some 3000 years before 2001
+        let mut bytes = b"bplist00\xd1\x01\x02\x51k\x33".to_vec();
+        bytes.extend((-1e11f64).to_be_bytes());
+        bytes.extend([8, 11, 13]);
+        bytes.extend([0, 0, 0, 0, 0, 0, 1, 1]);
+        for n in [3u64, 0, 22] {
+            bytes.extend(n.to_be_bytes());
+        }
+        std::fs::write(root.join("Contents/Info.plist"), bytes).unwrap();
+        let error = read_info(&root).unwrap_err().to_string();
+        assert!(error.contains("cannot be read"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
