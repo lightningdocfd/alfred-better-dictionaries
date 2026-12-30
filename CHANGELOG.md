@@ -3,6 +3,28 @@
 Every release of this fork. Downloads are on the
 [releases page](https://github.com/lightningdocfd/alfred-better-dictionaries/releases).
 
+## 0.12.3 (2026-12-29)
+
+### Dictionaries and search
+- A new edition of a dictionary, or a renamed dictionary folder, replaces the old import.
+- The exact title spelled as you typed it comes first, and searches no longer miss matches in
+  very large candidate lists.
+- Cyrillic letters such as й are kept distinct.
+- The selected result stays put while setup runs in the background.
+- Deleted or disconnected keywords and hotkeys are reconnected on re-import.
+- Search indexes from earlier versions are rebuilt automatically on the next lookup.
+
+### Safety
+- Hostile or malformed dictionary files can no longer exhaust memory, hang or crash `bd`.
+- Upgrading from older versions keeps the old database and the dictionaries stored in it.
+- Factory reset keeps earlier settings backups, and repairs a backup that cannot be read.
+
+### Reliability
+- Failed background setup, upgrades and repairs back off and say why.
+- Temporary files left by interrupted runs are cleared.
+- Installing works on drives that cannot swap folders, and `upgrade.sh` accepts relative paths.
+- The workflow shows its own About text, refreshed on upgrade.
+
 ## 0.12.2 (2026-12-29)
 
 - Previews show each pronunciation once, in IPA, instead of two spellings run together.
