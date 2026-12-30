@@ -9,7 +9,7 @@ fi
 if [ ! -e .setup-ok ] && ./setup.sh >/dev/null 2>&1; then
   touch .setup-ok || true
 fi
-if action=$(./bd ui "${1:-}") && [ -n "$action" ]; then
+if action=$(./bd ui "${1:-}" ${2:+"$2"}) && [ -n "$action" ]; then
   printf '%s\n' "$action"
 else
   cat <<'JSON'
